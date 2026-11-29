@@ -383,6 +383,23 @@ pub unsafe fn sanitize_no_proxy_env() -> Vec<String> {
     proxy::check_env()
 }
 
+#[cfg(unix)]
+static DETACH_EXEC_PLUGINS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
+#[cfg(unix)]
+pub(crate) fn should_detach_exec_plugins() -> bool {
+    DETACH_EXEC_PLUGINS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Keep exec auth plugins in the current process group instead of calling
+/// `setsid()` per plugin. Used by the completion worker, which already runs
+/// inside its own detached session and kills `-pgid` on timeout/exit.
+#[cfg(unix)]
+pub fn keep_exec_plugins_in_process_group() {
+    DETACH_EXEC_PLUGINS.store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Retained for startup call-site compatibility; exec auth plugins now detach
 /// directly via Unix `pre_exec(setsid)` without re-execing the sofka binary.
 pub fn detach_exec_plugins(_exe: std::path::PathBuf) {}

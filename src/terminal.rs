@@ -13,6 +13,14 @@ pub struct Termination {
     term: tokio::signal::unix::Signal,
     #[cfg(unix)]
     hup: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    int: tokio::signal::unix::Signal,
+    #[cfg(windows)]
+    ctrl_c: tokio::signal::windows::CtrlC,
+    #[cfg(windows)]
+    ctrl_break: tokio::signal::windows::CtrlBreak,
+    #[cfg(windows)]
+    ctrl_close: tokio::signal::windows::CtrlClose,
 }
 
 impl Termination {
@@ -23,6 +31,14 @@ impl Termination {
             term: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?,
             #[cfg(unix)]
             hup: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?,
+            #[cfg(unix)]
+            int: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?,
+            #[cfg(windows)]
+            ctrl_c: tokio::signal::windows::ctrl_c()?,
+            #[cfg(windows)]
+            ctrl_break: tokio::signal::windows::ctrl_break()?,
+            #[cfg(windows)]
+            ctrl_close: tokio::signal::windows::ctrl_close()?,
         })
     }
 
@@ -30,6 +46,9 @@ impl Termination {
         self.requested
     }
 
+    /// Wait for any external termination signal while the TUI owns the
+    /// terminal in raw mode (including external `SIGINT` on Unix and `Ctrl-C`
+    /// console control events on Windows).
     pub async fn wait(&mut self) {
         if self.requested {
             return;
@@ -38,10 +57,48 @@ impl Termination {
         tokio::select! {
             _ = self.term.recv() => {},
             _ = self.hup.recv() => {},
+            _ = self.int.recv() => {},
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        tokio::select! {
+            _ = self.ctrl_c.recv() => {},
+            _ = self.ctrl_break.recv() => {},
+            _ = self.ctrl_close.recv() => {},
+        }
+        #[cfg(not(any(unix, windows)))]
         std::future::pending::<()>().await;
         self.requested = true;
+    }
+
+    /// Wait for termination while the TUI is suspended for a foreground child
+    /// or job-control stop. Keyboard `Ctrl-C` belongs to the foreground child
+    /// or shell there, so only unconditional termination signals apply.
+    pub async fn wait_suspended(&mut self) {
+        if self.requested {
+            return;
+        }
+        #[cfg(unix)]
+        tokio::select! {
+            _ = self.term.recv() => {},
+            _ = self.hup.recv() => {},
+        }
+        #[cfg(windows)]
+        tokio::select! {
+            _ = self.ctrl_break.recv() => {},
+            _ = self.ctrl_close.recv() => {},
+        }
+        #[cfg(not(any(unix, windows)))]
+        std::future::pending::<()>().await;
+        self.requested = true;
+    }
+
+    /// Discard any `CTRL_C_EVENT` that arrived while a suspended child owned
+    /// the Windows console so it does not terminate the TUI upon return.
+    #[cfg(windows)]
+    fn drain_ctrl_c(&mut self) {
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        let _ = self.ctrl_c.poll_recv(&mut cx);
     }
 }
 
@@ -56,7 +113,10 @@ pub async fn suspend_and_run(
     if argv.is_empty() {
         return Ok(());
     }
-    suspend_and_await(terminal, captured, run_command_async(argv, termination)).await?
+    suspend_and_await(terminal, captured, termination, async |termination| {
+        run_command_async(argv, termination).await
+    })
+    .await?
 }
 
 /// Run `context`'s exec auth plugin with the TUI suspended so it can prompt,
@@ -69,11 +129,10 @@ pub async fn authenticate(
     captured: bool,
     termination: &mut Termination,
 ) {
-    let result = suspend_and_await(
-        terminal,
-        captured,
-        crate::k8s::authenticate_interactively_until(Some(&context), termination.wait()),
-    )
+    let result = suspend_and_await(terminal, captured, termination, async |termination| {
+        crate::k8s::authenticate_interactively_until(Some(&context), termination.wait_suspended())
+            .await
+    })
     .await
     .map_err(anyhow::Error::from)
     .and_then(|result| result)
@@ -83,19 +142,25 @@ pub async fn authenticate(
     }
 }
 
-/// Suspend the TUI, give the terminal to whatever `future` runs, then restore
-/// the terminal modes. Use the same rules as [`suspend_and_run`].
+/// Suspend the TUI, give the terminal to whatever `run` executes, then restore
+/// the terminal modes unless termination was requested. Use the same rules as
+/// [`suspend_and_run`].
 pub async fn suspend_and_await<T>(
     terminal: &mut ratatui::DefaultTerminal,
     captured: bool,
-    future: impl std::future::Future<Output = T>,
+    termination: &mut Termination,
+    run: impl AsyncFnOnce(&mut Termination) -> T,
 ) -> io::Result<T> {
     // Protect the parent before normal terminal input can generate signals.
     #[cfg(unix)]
     let _signals = SignalGuard::new()?;
     release(captured);
-    let result = future.await;
-    restore(terminal, captured);
+    let result = run(termination).await;
+    if !termination.requested() {
+        #[cfg(windows)]
+        termination.drain_ctrl_c();
+        restore(terminal, captured);
+    }
     Ok(result)
 }
 
@@ -110,6 +175,31 @@ const STOP_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
 #[cfg(unix)]
 const FOREGROUND_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 
+/// Drop the active `EventStream` and synchronize with crossterm's internal
+/// event reader mutex so its background reader thread has exited `poll_internal`
+/// before the terminal is handed to a child process or job-control shell.
+pub fn stop_event_stream(reader: &mut Option<crossterm::event::EventStream>) {
+    if reader.take().is_some() {
+        // `EventStream::drop` signals the waker without joining its thread.
+        // Constructing a temporary `EventStream` synchronously acquires
+        // crossterm's `INTERNAL_EVENT_READER` lock (without polling stdin),
+        // blocking until the dropped stream's thread leaves `poll_internal`.
+        drop(crossterm::event::EventStream::new());
+    }
+}
+
+/// Outcome of [`stop`].
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopOutcome {
+    /// The job returned to the foreground and the TUI restored the terminal.
+    Resumed,
+    /// Termination arrived while the job was stopped or backgrounded; the
+    /// terminal was already released before stopping and must not be written to
+    /// again during teardown.
+    TerminatedReleased,
+}
+
 /// Release the terminal and stop with `SIGTSTP`, as the terminal's suspend key
 /// would, then take the terminal back once the process runs in the foreground
 /// again. Use the same rules as [`suspend_and_run`].
@@ -118,7 +208,11 @@ const FOREGROUND_POLL: std::time::Duration = std::time::Duration::from_millis(10
 /// sends: `kubectl port-forward` children pause too, and a wrapper such as
 /// `cargo run` stops with sofka, so the shell sees the job stop.
 #[cfg(unix)]
-pub async fn stop(terminal: &mut ratatui::DefaultTerminal, captured: bool) -> io::Result<()> {
+pub async fn stop(
+    terminal: &mut ratatui::DefaultTerminal,
+    captured: bool,
+    termination: &mut Termination,
+) -> io::Result<StopOutcome> {
     use tokio::signal::unix::{SignalKind, signal};
 
     if signal_action(libc::SIGTSTP)?.sa_sigaction == libc::SIG_IGN {
@@ -143,16 +237,30 @@ pub async fn stop(terminal: &mut ratatui::DefaultTerminal, captured: bool) -> io
     };
     if sent.is_ok() {
         // Another thread can take the stop after `kill` returns.
-        let _ = tokio::time::timeout(STOP_GRACE, resumed.recv()).await;
+        tokio::select! {
+            biased;
+            _ = termination.wait_suspended() => {}
+            _ = tokio::time::timeout(STOP_GRACE, resumed.recv()) => {}
+        }
         // `bg` resumes the job while the shell keeps the terminal. Restoring
-        // then would change the shell's terminal modes, so wait for `fg`.
-        while controlling.as_ref().is_some_and(|tty| !foreground(tty)) {
-            let _ = tokio::time::timeout(FOREGROUND_POLL, resumed.recv()).await;
+        // then would change the shell's terminal modes, so wait for `fg` —
+        // unless a termination signal arrives while stopped/backgrounded.
+        while !termination.requested() && controlling.as_ref().is_some_and(|tty| !foreground(tty)) {
+            tokio::select! {
+                biased;
+                _ = termination.wait_suspended() => break,
+                _ = tokio::time::timeout(FOREGROUND_POLL, resumed.recv()) => {}
+            }
         }
     }
-    restore(terminal, captured);
+    let outcome = if termination.requested() {
+        StopOutcome::TerminatedReleased
+    } else {
+        restore(terminal, captured);
+        StopOutcome::Resumed
+    };
     drop(signals);
-    sent
+    sent.map(|()| outcome)
 }
 
 /// Hand the terminal back to the shell: no mouse capture, cooked input, the
@@ -195,7 +303,7 @@ async fn run_command_async(argv: &[String], termination: &mut Termination) -> io
     let status = loop {
         tokio::select! {
             biased;
-            _ = termination.wait() => {
+            _ = termination.wait_suspended() => {
                 child.kill().await?;
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "Command stopped."));
             }

@@ -29,6 +29,8 @@ pub fn try_complete() -> bool {
     };
     let mut args: Vec<OsString> = std::env::args_os().collect();
     if std::env::var_os(WORKER).is_some() {
+        #[cfg(unix)]
+        k8s::keep_exec_plugins_in_process_group();
         #[cfg(windows)]
         if !windows::wait_for_parent() {
             return true;
@@ -69,41 +71,139 @@ pub fn try_complete() -> bool {
             .enable_all()
             .build()
             .ok()?;
-        runtime.block_on(async {
-            let mut child = tokio::process::Command::new(exe);
-            #[cfg(unix)]
-            child.process_group(0);
-            child
+        let output = runtime.block_on(async {
+            let mut command = tokio::process::Command::new(exe);
+            command
                 .args(&args[1..])
                 .env(WORKER, "1")
                 .stdin(Stdio::null())
                 .stderr(Stdio::null())
+                .stdout(Stdio::piped())
                 .kill_on_drop(true);
-            child.stdout(Stdio::piped());
-            #[cfg(windows)]
-            child.stdin(Stdio::piped());
-            let child = child.spawn().ok()?;
-            #[cfg(windows)]
-            let (_job, child) = windows::start_worker(child).await.ok()?;
             #[cfg(unix)]
-            let pid = child.id();
-            let result = tokio::time::timeout(TIMEOUT, child.wait_with_output()).await;
+            configure_unix_worker(&mut command);
+            #[cfg(windows)]
+            command.stdin(Stdio::piped());
+            let child = command.spawn().ok()?;
             #[cfg(unix)]
-            if result.is_err()
-                && let Some(pid) = pid
             {
-                // SAFETY: the child starts a new process group with this PID.
-                unsafe {
-                    libc::kill(-(pid as i32), libc::SIGKILL);
-                }
+                run_unix_worker(child, TIMEOUT).await
             }
-            result.ok()?.ok()
-        })
+            #[cfg(windows)]
+            {
+                tokio::time::timeout(TIMEOUT, async {
+                    let (_job, child) = windows::start_worker(child).await?;
+                    child.wait_with_output().await
+                })
+                .await
+                .ok()?
+                .ok()
+            }
+            #[cfg(not(any(unix, windows)))]
+            {
+                tokio::time::timeout(TIMEOUT, child.wait_with_output())
+                    .await
+                    .ok()?
+                    .ok()
+            }
+        });
+        runtime.shutdown_timeout(Duration::from_millis(200));
+        output
     })();
     if let Some(output) = result.filter(|o| o.status.success()) {
         let _ = std::io::stdout().lock().write_all(&output.stdout);
     }
     true
+}
+
+#[cfg(unix)]
+fn configure_unix_worker(command: &mut tokio::process::Command) {
+    // SAFETY: `setsid` is async-signal-safe. Creating a new session detaches
+    // the completion worker from any controlling terminal while making its PID
+    // the leader of a new process group (`pgid == pid`), so exec credential
+    // helpers stay in the same process group and die with `kill(-pgid)`.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(unix)]
+fn wait_unreaped(pid: u32) -> std::io::Result<()> {
+    // SAFETY: `siginfo_t` is zero-initialized and populated by the kernel.
+    // `WEXITED | WNOWAIT` waits for the child to become a zombie without
+    // reaping it, keeping `pid` reserved until after `kill(-pgid, SIGKILL)`.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        loop {
+            let rc = libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            );
+            if rc == 0 {
+                return Ok(());
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn run_unix_worker(
+    mut child: tokio::process::Child,
+    timeout: Duration,
+) -> Option<std::process::Output> {
+    use tokio::io::AsyncReadExt as _;
+
+    let pid = child.id()?;
+    let mut stdout = child.stdout.take()?;
+    let mut read_stdout = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf).await;
+        buf
+    });
+    let mut exited = tokio::task::spawn_blocking(move || wait_unreaped(pid));
+    let timed_out = tokio::time::timeout(timeout, &mut exited).await.is_err();
+    // Kill the entire worker process group BEFORE reaping `child` so PID reuse
+    // cannot hit an unrelated process group and any surviving credential
+    // helpers are terminated on both timeout and normal exit.
+    // SAFETY: `child` leads its own process group (`pgid == pid`) and has not
+    // been reaped yet.
+    unsafe {
+        libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+    }
+    if timed_out {
+        let _ = exited.await;
+    }
+    let Ok(status) = child.wait().await else {
+        read_stdout.abort();
+        return None;
+    };
+    if timed_out {
+        read_stdout.abort();
+        return None;
+    }
+    let stdout = match tokio::time::timeout(Duration::from_millis(100), &mut read_stdout).await {
+        Ok(Ok(buf)) => buf,
+        _ => {
+            read_stdout.abort();
+            return None;
+        }
+    };
+    Some(std::process::Output {
+        status,
+        stdout,
+        stderr: Vec::new(),
+    })
 }
 
 fn normalize_bash_words(words: &mut Vec<OsString>, index: &mut usize) {
@@ -434,5 +534,188 @@ mod tests {
             .map(|c| c.get_value().to_str().unwrap())
             .collect();
         assert_eq!(values, ["prod one", "prod two"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_worker_kills_process_group_descendants_on_exit_and_timeout() {
+        let dir = std::env::temp_dir().join(format!(
+            "sofka-completion-pgid-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        for (case, exit_early) in [("normal-exit", true), ("timeout", false)] {
+            let pid_file = dir.join(format!("{case}.pid"));
+            let script = if exit_early {
+                // Spawn a long-lived descendant that stays in our process group,
+                // write its PID, emit stdout, and exit cleanly.
+                "sleep 30 >/dev/null 2>&1 </dev/null & echo $! > \"$PID_FILE\"; printf 'ok\\n'; exit 0"
+            } else {
+                // Spawn a long-lived descendant and wait past the timeout.
+                "sleep 30 >/dev/null 2>&1 </dev/null & echo $! > \"$PID_FILE\"; sleep 30"
+            };
+            let mut command = tokio::process::Command::new("/bin/sh");
+            command
+                .args(["-c", script])
+                .env("PID_FILE", &pid_file)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true);
+            configure_unix_worker(&mut command);
+            let child = command.spawn().unwrap();
+            let output = run_unix_worker(child, Duration::from_millis(300)).await;
+            if exit_early {
+                let output = output.expect("normal exit must return stdout");
+                assert!(output.status.success(), "{case}: {:?}", output.status);
+                assert_eq!(output.stdout, b"ok\n");
+            } else {
+                assert!(output.is_none(), "{case}: timeout must return None");
+            }
+            let pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+                .expect("descendant pid file written")
+                .trim()
+                .parse()
+                .unwrap();
+            // Give the kernel a brief moment to finish reaping the killed descendant.
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                // SAFETY: signal 0 probes existence of the test's own descendant PID.
+                if unsafe { libc::kill(pid, 0) } == -1
+                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+                {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{case}: descendant {pid} survived worker teardown"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_worker_does_not_hang_when_detached_grandchild_holds_stdout() {
+        use std::io::Write as _;
+        use std::os::unix::process::CommandExt as _;
+
+        const ROLE_ENV: &str = "SOFKA_COMPLETION_DETACHED_ROLE";
+        const MODE_ENV: &str = "SOFKA_COMPLETION_DETACHED_MODE";
+        const TEST_NAME: &str =
+            "completion::tests::unix_worker_does_not_hang_when_detached_grandchild_holds_stdout";
+
+        match std::env::var(ROLE_ENV).as_deref() {
+            Ok("grandchild") => {
+                std::thread::sleep(Duration::from_secs(30));
+                return;
+            }
+            Ok("worker") => {
+                let mut grandchild = std::process::Command::new(std::env::current_exe().unwrap());
+                grandchild
+                    .args(["--exact", TEST_NAME, "--nocapture"])
+                    .env(ROLE_ENV, "grandchild")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::inherit())
+                    .stderr(Stdio::null());
+                // SAFETY: `setsid` is async-signal-safe and detaches the
+                // grandchild into its own session/process group.
+                unsafe {
+                    grandchild.pre_exec(|| {
+                        if libc::setsid() == -1 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
+                }
+                // Intentionally detached so it outlives the worker and keeps
+                // stdout open; the parent test kills its PID on cleanup.
+                #[allow(clippy::zombie_processes)]
+                let spawned = grandchild.spawn().unwrap();
+                let pid_file = std::env::var_os("PID_FILE").unwrap();
+                std::fs::write(pid_file, spawned.id().to_string()).unwrap();
+                if std::env::var(MODE_ENV).as_deref() == Ok("exit") {
+                    let mut out = std::io::stdout();
+                    let _ = out.write_all(b"ok\n");
+                    let _ = out.flush();
+                } else {
+                    std::thread::sleep(Duration::from_secs(30));
+                }
+                return;
+            }
+            _ => {}
+        }
+
+        struct KillPid(Option<libc::pid_t>);
+        impl Drop for KillPid {
+            fn drop(&mut self) {
+                if let Some(pid) = self.0 {
+                    // SAFETY: Terminates only the detached test grandchild.
+                    unsafe {
+                        libc::kill(pid, libc::SIGKILL);
+                    }
+                }
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "sofka-completion-detached-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        for mode in ["exit", "timeout"] {
+            let pid_file = dir.join(format!("{mode}.pid"));
+            let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args(["--exact", TEST_NAME, "--nocapture"])
+                .env(ROLE_ENV, "worker")
+                .env(MODE_ENV, mode)
+                .env("PID_FILE", &pid_file)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true);
+            configure_unix_worker(&mut command);
+
+            let start = std::time::Instant::now();
+            let output = runtime.block_on(async {
+                let child = command.spawn().unwrap();
+                run_unix_worker(child, Duration::from_millis(400)).await
+            });
+            let elapsed = start.elapsed();
+
+            let _cleanup = KillPid(
+                std::fs::read_to_string(&pid_file)
+                    .ok()
+                    .and_then(|s| s.trim().parse::<libc::pid_t>().ok()),
+            );
+            assert!(
+                output.is_none(),
+                "{mode}: escaped grandchild holding stdout must abort read and return None"
+            );
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "{mode}: run_unix_worker hung waiting for detached stdout: {elapsed:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

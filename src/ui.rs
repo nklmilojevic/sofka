@@ -282,12 +282,45 @@ pub fn present<W: std::io::Write>(
     terminal: &mut ratatui::Terminal<ratatui::backend::CrosstermBackend<W>>,
     app: &mut App,
 ) -> std::io::Result<()> {
+    present_with(terminal, |frame| draw(frame, app))
+}
+
+/// Run `render` inside a synchronized terminal update with an RAII drop guard
+/// so even a panic mid-frame emits `EndSynchronizedUpdate` and flushes.
+pub fn present_with<W: std::io::Write>(
+    terminal: &mut ratatui::Terminal<ratatui::backend::CrosstermBackend<W>>,
+    render: impl FnOnce(&mut Frame),
+) -> std::io::Result<()> {
     use crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
 
+    struct SyncUpdateGuard<'a, W: std::io::Write> {
+        terminal: &'a mut ratatui::Terminal<ratatui::backend::CrosstermBackend<W>>,
+        ended: bool,
+    }
+
+    impl<W: std::io::Write> SyncUpdateGuard<'_, W> {
+        fn finish(mut self) -> std::io::Result<()> {
+            self.ended = true;
+            crossterm::execute!(self.terminal.backend_mut(), EndSynchronizedUpdate)
+        }
+    }
+
+    impl<W: std::io::Write> Drop for SyncUpdateGuard<'_, W> {
+        fn drop(&mut self) {
+            if !self.ended {
+                let _ = crossterm::execute!(self.terminal.backend_mut(), EndSynchronizedUpdate);
+            }
+        }
+    }
+
     crossterm::queue!(terminal.backend_mut(), BeginSynchronizedUpdate)?;
-    let drawn = terminal.draw(|frame| draw(frame, app)).map(|_| ());
+    let guard = SyncUpdateGuard {
+        terminal,
+        ended: false,
+    };
+    let drawn = guard.terminal.draw(render).map(|_| ());
     // Attempt to release the screen even if the draw failed.
-    let ended = crossterm::execute!(terminal.backend_mut(), EndSynchronizedUpdate);
+    let ended = guard.finish();
     drawn.and(ended)
 }
 

@@ -32,24 +32,180 @@ pub fn build_line() -> String {
     )
 }
 
-/// Base state directory: `$XDG_STATE_HOME/sofka`, else `~/.local/state/sofka`,
-/// else a temp fallback. Snapshots, logs, and the small UI-state files live
-/// under it.
+struct StateDirEnv {
+    windows: bool,
+    xdg_state: Option<std::ffi::OsString>,
+    local_app_data: Option<std::ffi::OsString>,
+    app_data: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+    user_profile: Option<std::ffi::OsString>,
+    xdg_runtime: Option<std::ffi::OsString>,
+    #[cfg(any(not(unix), test))]
+    user_tag: Option<String>,
+    temp_dir: PathBuf,
+}
+
+fn configured_state_dir(env: &StateDirEnv) -> Option<PathBuf> {
+    let non_empty =
+        |v: &Option<std::ffi::OsString>| v.as_deref().filter(|p| !p.is_empty()).map(PathBuf::from);
+    if let Some(dir) = non_empty(&env.xdg_state) {
+        return Some(dir.join("sofka"));
+    }
+    if env.windows {
+        if let Some(dir) = non_empty(&env.local_app_data) {
+            return Some(dir.join("sofka"));
+        }
+        if let Some(dir) = non_empty(&env.app_data) {
+            return Some(dir.join("sofka"));
+        }
+        if let Some(home) = non_empty(&env.home).or_else(|| non_empty(&env.user_profile)) {
+            return Some(home.join(".local").join("state").join("sofka"));
+        }
+    } else {
+        if let Some(home) = non_empty(&env.home) {
+            return Some(home.join(".local").join("state").join("sofka"));
+        }
+        if let Some(dir) = non_empty(&env.xdg_runtime) {
+            return Some(dir.join("sofka"));
+        }
+    }
+    None
+}
+
+#[cfg(any(not(unix), test))]
+fn state_dir_from(env: StateDirEnv) -> PathBuf {
+    if let Some(dir) = configured_state_dir(&env) {
+        return dir;
+    }
+    // Never fall back to a predictable shared `<temp>/sofka` directory.
+    let suffix = env
+        .user_tag
+        .filter(|tag| !tag.is_empty())
+        .unwrap_or_else(|| format!("pid-{}", std::process::id()));
+    env.temp_dir.join(format!("sofka-{suffix}"))
+}
+
+#[cfg(unix)]
+fn verify_private_unix_dir(path: &std::path::Path, expected_uid: u32) -> bool {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != expected_uid {
+        return false;
+    }
+    if meta.mode() & 0o077 != 0 {
+        if std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).is_err() {
+            return false;
+        }
+        let Ok(recheck) = std::fs::symlink_metadata(path) else {
+            return false;
+        };
+        if recheck.file_type().is_symlink()
+            || !recheck.is_dir()
+            || recheck.uid() != expected_uid
+            || recheck.mode() & 0o077 != 0
+        {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(unix)]
+fn ensure_private_unix_temp_dir(base: &std::path::Path, expected_uid: u32) -> PathBuf {
+    use std::os::unix::fs::DirBuilderExt as _;
+
+    let primary = base.join(format!("sofka-uid-{expected_uid}"));
+    let mut builder = std::fs::DirBuilder::new();
+    builder.mode(0o700);
+    match builder.create(&primary) {
+        Ok(()) => return primary,
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            if verify_private_unix_dir(&primary, expected_uid) {
+                return primary;
+            }
+        }
+        Err(_) => {}
+    }
+
+    // Primary path was pre-created by another user, symlinked, or is not a
+    // private directory: fall back to a process-scoped 0o700 directory.
+    let pid = std::process::id();
+    for attempt in 0u32..32 {
+        let candidate = if attempt == 0 {
+            base.join(format!("sofka-uid-{expected_uid}-pid-{pid}"))
+        } else {
+            base.join(format!("sofka-uid-{expected_uid}-pid-{pid}-{attempt}"))
+        };
+        match builder.create(&candidate) {
+            Ok(()) => return candidate,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                if verify_private_unix_dir(&candidate, expected_uid) {
+                    return candidate;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    base.join(format!("sofka-uid-{expected_uid}-pid-{pid}"))
+}
+
+/// Base state directory: `$XDG_STATE_HOME/sofka`, else `%LOCALAPPDATA%\sofka`
+/// / `%APPDATA%\sofka` on Windows or `~/.local/state/sofka` (then
+/// `$XDG_RUNTIME_DIR/sofka`) on Unix, else a user-scoped fallback under the
+/// temp directory. Snapshots, logs, and the small UI-state files live under it.
 pub fn state_dir() -> PathBuf {
-    if let Ok(x) = std::env::var("XDG_STATE_HOME")
-        && !x.is_empty()
+    #[cfg(unix)]
     {
-        return PathBuf::from(x).join("sofka");
+        // SAFETY: `geteuid` has no preconditions and always succeeds.
+        let uid = unsafe { libc::geteuid() };
+        let env = StateDirEnv {
+            windows: false,
+            xdg_state: std::env::var_os("XDG_STATE_HOME"),
+            local_app_data: None,
+            app_data: None,
+            home: std::env::var_os("HOME"),
+            user_profile: None,
+            xdg_runtime: std::env::var_os("XDG_RUNTIME_DIR"),
+            #[cfg(test)]
+            user_tag: None,
+            temp_dir: std::env::temp_dir(),
+        };
+        configured_state_dir(&env)
+            .unwrap_or_else(|| ensure_private_unix_temp_dir(&env.temp_dir, uid))
     }
-    if let Ok(home) = std::env::var("HOME")
-        && !home.is_empty()
+    #[cfg(not(unix))]
     {
-        return PathBuf::from(home)
-            .join(".local")
-            .join("state")
-            .join("sofka");
+        let user_tag = std::env::var("USERNAME")
+            .ok()
+            .filter(|u| !u.is_empty())
+            .map(|u| {
+                let clean: String = u
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect();
+                format!("user-{clean}")
+            });
+        state_dir_from(StateDirEnv {
+            windows: cfg!(windows),
+            xdg_state: std::env::var_os("XDG_STATE_HOME"),
+            local_app_data: std::env::var_os("LOCALAPPDATA"),
+            app_data: std::env::var_os("APPDATA"),
+            home: std::env::var_os("HOME"),
+            user_profile: std::env::var_os("USERPROFILE"),
+            xdg_runtime: std::env::var_os("XDG_RUNTIME_DIR"),
+            user_tag,
+            temp_dir: std::env::temp_dir(),
+        })
     }
-    std::env::temp_dir().join("sofka")
 }
 
 /// Where the structured application log is written.
@@ -872,5 +1028,146 @@ mod tests {
         assert!(pos(&user_base) < pos(&user_dropin));
 
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn state_dir_uses_windows_appdata_and_avoids_shared_tmp_fallback() {
+        let env = |windows: bool| StateDirEnv {
+            windows,
+            xdg_state: None,
+            local_app_data: None,
+            app_data: None,
+            home: None,
+            user_profile: None,
+            xdg_runtime: None,
+            user_tag: Some("uid-1000".into()),
+            temp_dir: PathBuf::from("/tmp"),
+        };
+
+        // Windows prefers XDG_STATE_HOME, then LOCALAPPDATA, then APPDATA, then USERPROFILE.
+        assert_eq!(
+            state_dir_from(StateDirEnv {
+                local_app_data: Some("C:\\Users\\alice\\AppData\\Local".into()),
+                app_data: Some("C:\\Users\\alice\\AppData\\Roaming".into()),
+                ..env(true)
+            }),
+            PathBuf::from("C:\\Users\\alice\\AppData\\Local").join("sofka")
+        );
+        assert_eq!(
+            state_dir_from(StateDirEnv {
+                local_app_data: Some("".into()),
+                app_data: Some("C:\\Users\\alice\\AppData\\Roaming".into()),
+                ..env(true)
+            }),
+            PathBuf::from("C:\\Users\\alice\\AppData\\Roaming").join("sofka")
+        );
+        assert_eq!(
+            state_dir_from(StateDirEnv {
+                user_profile: Some("C:\\Users\\alice".into()),
+                ..env(true)
+            }),
+            PathBuf::from("C:\\Users\\alice")
+                .join(".local")
+                .join("state")
+                .join("sofka")
+        );
+
+        // Unix uses XDG_STATE_HOME, then HOME, then XDG_RUNTIME_DIR, then user-scoped temp.
+        assert_eq!(
+            state_dir_from(StateDirEnv {
+                xdg_runtime: Some("/run/user/1000".into()),
+                ..env(false)
+            }),
+            PathBuf::from("/run/user/1000/sofka")
+        );
+        let fallback = state_dir_from(env(false));
+        assert_ne!(fallback, PathBuf::from("/tmp/sofka"));
+        assert_eq!(fallback, PathBuf::from("/tmp/sofka-uid-1000"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_temp_state_dir_enforces_0700_ownership_and_rejects_symlinks() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
+
+        let root = std::env::temp_dir().join(format!(
+            "sofka-diag-state-dir-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        // SAFETY: `geteuid` always succeeds.
+        let uid = unsafe { libc::geteuid() };
+
+        // 1. Fresh creation produces a 0o700 directory owned by geteuid().
+        let fresh_base = root.join("fresh");
+        std::fs::create_dir_all(&fresh_base).unwrap();
+        let created = ensure_private_unix_temp_dir(&fresh_base, uid);
+        assert_eq!(created, fresh_base.join(format!("sofka-uid-{uid}")));
+        let meta = std::fs::symlink_metadata(&created).unwrap();
+        assert!(meta.is_dir() && !meta.file_type().is_symlink());
+        assert_eq!(meta.uid(), uid);
+        assert_eq!(meta.mode() & 0o777, 0o700);
+
+        // 2. Existing directory with loose permissions owned by us is tightened to 0o700.
+        std::fs::set_permissions(&created, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let tightened = ensure_private_unix_temp_dir(&fresh_base, uid);
+        assert_eq!(tightened, created);
+        assert_eq!(
+            std::fs::symlink_metadata(&tightened).unwrap().mode() & 0o777,
+            0o700
+        );
+
+        // 3. Symlink at primary path is rejected and falls back to a PID-scoped 0o700 dir.
+        let sym_base = root.join("symlink");
+        let decoy = root.join("decoy");
+        std::fs::create_dir_all(&sym_base).unwrap();
+        std::fs::create_dir_all(&decoy).unwrap();
+        let primary_sym = sym_base.join(format!("sofka-uid-{uid}"));
+        symlink(&decoy, &primary_sym).unwrap();
+        let fallback = ensure_private_unix_temp_dir(&sym_base, uid);
+        assert_ne!(fallback, primary_sym);
+        assert_eq!(
+            fallback,
+            sym_base.join(format!("sofka-uid-{uid}-pid-{}", std::process::id()))
+        );
+        let fb_meta = std::fs::symlink_metadata(&fallback).unwrap();
+        assert!(fb_meta.is_dir() && !fb_meta.file_type().is_symlink());
+        assert_eq!(fb_meta.mode() & 0o777, 0o700);
+
+        // 4. Pre-created regular file at primary path also falls back to a PID-scoped 0o700 dir.
+        let file_base = root.join("file");
+        std::fs::create_dir_all(&file_base).unwrap();
+        let primary_file = file_base.join(format!("sofka-uid-{uid}"));
+        std::fs::write(&primary_file, b"occupied").unwrap();
+        let fallback_file = ensure_private_unix_temp_dir(&file_base, uid);
+        assert_ne!(fallback_file, primary_file);
+        assert_eq!(
+            std::fs::symlink_metadata(&fallback_file).unwrap().mode() & 0o777,
+            0o700
+        );
+
+        // 5. Directory pre-created by a different UID is rejected and falls back.
+        let other_uid = uid.wrapping_add(1);
+        let other_base = root.join("other-uid");
+        std::fs::create_dir_all(&other_base).unwrap();
+        let foreign_primary = other_base.join(format!("sofka-uid-{other_uid}"));
+        std::fs::create_dir(&foreign_primary).unwrap();
+        assert!(!verify_private_unix_dir(&foreign_primary, other_uid));
+        let fallback_other = ensure_private_unix_temp_dir(&other_base, other_uid);
+        assert_ne!(fallback_other, foreign_primary);
+        assert_eq!(
+            fallback_other,
+            other_base.join(format!("sofka-uid-{other_uid}-pid-{}", std::process::id()))
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&fallback_other).unwrap().mode() & 0o777,
+            0o700
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

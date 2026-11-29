@@ -41,23 +41,34 @@ impl NamespaceMemory {
         crate::diagnostics::state_dir().join("namespaces.toml")
     }
 
+    /// Read and parse `path`. A missing file is empty state; any other read or
+    /// parse error is returned so [`Self::save`] never overwrites an unreadable
+    /// or hand-mangled file with an empty map.
+    fn try_load(path: &Path) -> Result<Self, String> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => {
+                toml::from_str(&text).map_err(|e| format!("parsing {}: {e}", path.display()))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(format!("reading {}: {e}", path.display())),
+        }
+    }
+
     /// Load persisted namespaces. A missing or unparsable file is an empty
     /// set — startup must not fail over hand-mangled state.
     pub fn load(path: &Path) -> Self {
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|s| toml::from_str(&s).ok())
-            .unwrap_or_default()
+        Self::try_load(path).unwrap_or_default()
     }
 
     /// Merge changed keys into the current file and replace it atomically.
     /// Simultaneous saves from separate processes can still lose changes
-    /// between the read and the write. The file is always complete.
+    /// between the read and the write. The file is always complete, and a
+    /// corrupted or unreadable existing file is never silently wiped.
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        let mut merged = Self::load(path);
+        let mut merged = Self::try_load(path)?;
         merged.merge_pending(self);
         let text = toml::to_string(&merged).map_err(|e| e.to_string())?;
-        crate::atomicfile::write(path, &text)?;
+        crate::atomicfile::write_private(path, &text)?;
         for saved in self.dirty.values() {
             saved.store(true, Ordering::Relaxed);
         }
@@ -327,5 +338,30 @@ mod tests {
             NamespaceMemory::load(Path::new("/nonexistent/namespaces.toml")),
             NamespaceMemory::default()
         );
+    }
+
+    #[test]
+    fn save_refuses_to_overwrite_corrupt_state_file() {
+        let dir = scratch("corrupt");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("namespaces.toml");
+        let broken = "[contexts\nprod = \"payments\"\n";
+        std::fs::write(&path, broken).unwrap();
+
+        assert_eq!(NamespaceMemory::load(&path), NamespaceMemory::default());
+        let mut mem = NamespaceMemory::load(&path);
+        mem.set("staging", "web");
+        let err = mem.snapshot().save(&path).unwrap_err();
+        assert!(err.contains("parsing"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            broken,
+            "corrupt file must be preserved untouched"
+        );
+        assert!(
+            !mem.snapshot().dirty.is_empty(),
+            "failed save must not mark pending edits as persisted"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

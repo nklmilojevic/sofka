@@ -22,6 +22,9 @@ mod completion;
 mod terminal_title;
 
 const EVENT_CHANNEL_CAP: usize = 4096;
+/// Maximum queued cluster/background messages drained in a single event-loop
+/// turn so bursty watches or log floods never starve keyboard input or redraws.
+const MAX_MSG_BATCH: usize = 256;
 
 /// sofka: navigate, observe, and inspect your Kubernetes clusters.
 #[derive(Parser, Debug)]
@@ -164,16 +167,20 @@ fn main() -> Result<()> {
             eprintln!("sofka: cannot run exec auth plugin: {error}");
             std::process::exit(127);
         }
-        if let Ok(exe) = std::env::current_exe() {
-            sofka::k8s::detach_exec_plugins(exe);
-        }
     }
     // Inspect NO_PROXY without mutating the environment so child processes keep
     // their original settings; warnings are reported by `run_main` so
     // completion output stays clean.
     let proxy_warnings = sofka::k8s::check_no_proxy_env();
+    // Run completion before detaching exec plugins: the completion worker
+    // starts its own session/process group killed as `-pgid`, so its exec
+    // credential helpers must remain in that group instead of calling `setsid`.
     if completion::try_complete() {
         return Ok(());
+    }
+    #[cfg(unix)]
+    if let Ok(exe) = std::env::current_exe() {
+        sofka::k8s::detach_exec_plugins(exe);
     }
     #[cfg(feature = "dhat-heap")]
     let _profiler = dhat::Profiler::new_heap();
@@ -196,11 +203,14 @@ fn main() -> Result<()> {
     if let Some(path) = &args.kubeconfig {
         unsafe { std::env::set_var("KUBECONFIG", path) };
     }
-    tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-        .context("starting tokio runtime")?
-        .block_on(run_main(args, proxy_warnings))
+        .context("starting tokio runtime")?;
+    let result = runtime.block_on(run_main(args, proxy_warnings));
+    // Bound teardown so a wedged `spawn_blocking` task cannot hang exit forever.
+    runtime.shutdown_timeout(Duration::from_millis(500));
+    result
 }
 
 impl Args {
@@ -311,7 +321,7 @@ async fn run_main(args: Args, proxy_warnings: Vec<String>) -> Result<()> {
             .await
             .map_err(anyhow::Error::msg)?;
         for line in check_update_lines(&release, sofka::update::InstallMethod::current()) {
-            println!("{line}");
+            println!("{}", diagnostics::printable(&line));
         }
         return Ok(());
     }
@@ -324,7 +334,7 @@ async fn run_main(args: Args, proxy_warnings: Vec<String>) -> Result<()> {
     let base = loader.resolve_read_only("", "").config;
     start_logging(&base.logging, &mut config_warnings);
     for w in proxy_warnings {
-        eprintln!("warning: {w}");
+        eprintln!("warning: {}", diagnostics::printable(&w));
         sofka::log_warn!("proxy.no_proxy", warning = w);
         config_warnings.push(w);
     }
@@ -422,46 +432,11 @@ async fn run_main(args: Args, proxy_warnings: Vec<String>) -> Result<()> {
 
     if args.check {
         for w in &resolved.warnings {
-            eprintln!("warning: {w}");
+            eprintln!("warning: {}", diagnostics::printable(w));
         }
         let cfg = resolved.config;
         cluster.set_user_aliases(&cfg.aliases);
-        println!("✓ connected");
-        println!("  context:    {}", cluster.context);
-        println!("  cluster:    {}", cluster.cluster_name);
-        println!("  server:     {}", cluster.cluster_url);
-        println!(
-            "  k8s rev:    {}",
-            if cluster.server_version.is_empty() {
-                "unknown"
-            } else {
-                &cluster.server_version
-            }
-        );
-        println!("  namespace:  {}", cluster.default_namespace);
-        println!(
-            "  kinds:      {} resource types discovered",
-            cluster.catalog.len()
-        );
-        let not_read = cluster.discovery_warnings.len();
-        if not_read > 0 {
-            let noun = if not_read == 1 { "group" } else { "groups" };
-            println!("  not read:   {not_read} API {noun}. Refer to the warnings above.");
-        }
-        for alias in ["pods", "po", "dp", "svc", "no", "ns", "cm"] {
-            match cluster.resolve(alias) {
-                Some(k) => println!(
-                    "  resolve {alias:<5} → {} (namespaced={})",
-                    k.title(),
-                    k.namespaced
-                ),
-                None => println!("  resolve {alias:<5} → <unresolved>"),
-            }
-        }
-        match cluster.namespaces().await {
-            Ok(ns) => println!("  namespaces: {}", ns.len()),
-            Err(e) => println!("  namespaces: error: {e}"),
-        }
+        let namespaces = cluster.namespaces().await.map(|ns| ns.len());
         let resource = args.launch_resource(cfg.default_resource.as_deref());
         let namespace = starting_namespace(
             &args,
@@ -469,20 +444,10 @@ async fn run_main(args: Args, proxy_warnings: Vec<String>) -> Result<()> {
             &cluster.context,
             Some(cluster.default_namespace.clone()),
         );
-        println!(
-            "  watch:      {resource} in {}",
-            if namespace.is_empty() {
-                "all namespaces"
-            } else {
-                &namespace
-            }
-        );
         let probe = cluster
             .probe_watch(&resource, &namespace, diagnostics::WATCH_PROBE_TIMEOUT)
             .await;
-        for line in
-            diagnostics::watch_probe_lines(&probe, &resource, diagnostics::WATCH_PROBE_TIMEOUT)
-        {
+        for line in check_summary_lines(&cluster, &namespaces, &resource, &namespace, &probe) {
             println!("{line}");
         }
         applog::shutdown();
@@ -520,7 +485,10 @@ async fn run_main(args: Args, proxy_warnings: Vec<String>) -> Result<()> {
     match sofka::state_writer::StateWriter::new(app.tx.clone()) {
         Ok(writer) => app.state_writer = Some(writer),
         Err(e) => {
-            eprintln!("warning: {e}; state writes will run synchronously");
+            eprintln!(
+                "warning: {}; state writes will run synchronously",
+                diagnostics::printable(&e)
+            );
             config_warnings.push(e);
         }
     }
@@ -545,7 +513,7 @@ async fn run_main(args: Args, proxy_warnings: Vec<String>) -> Result<()> {
     match Cluster::list_contexts() {
         Ok(contexts) => app.all_contexts = contexts,
         Err(e) => {
-            eprintln!("warning: {e}");
+            eprintln!("warning: {}", diagnostics::printable(&e));
             config_warnings.push(e);
         }
     }
@@ -567,7 +535,7 @@ async fn run_main(args: Args, proxy_warnings: Vec<String>) -> Result<()> {
     // Keep initial-load validation problems visible in-app (`:config`), not
     // just on the stderr that the alternate screen is about to cover.
     for w in &applied.warnings {
-        eprintln!("warning: {w}");
+        eprintln!("warning: {}", diagnostics::printable(w));
     }
     config_warnings.extend(applied.warnings);
     app.config_warnings = config_warnings;
@@ -610,29 +578,97 @@ async fn run_main(args: Args, proxy_warnings: Vec<String>) -> Result<()> {
     if app.update_check {
         app.start_update_check(false);
     }
-    let mut terminal = ratatui::init();
+    let panic_guard = PanicHookGuard::save_current();
+    let mut terminal = match ratatui::try_init() {
+        Ok(terminal) => terminal,
+        Err(error) => {
+            let _ = ratatui::try_restore();
+            applog::shutdown();
+            return Err(error).context("initializing terminal");
+        }
+    };
     if app.wants_mouse_capture() {
         let _ = crossterm::execute!(std::io::stdout(), crossterm::event::EnableMouseCapture);
     }
     install_panic_hook(panic_tx);
-    let result = run(&mut terminal, &mut app, &mut rx).await;
+    let (result, teardown) = match run(&mut terminal, &mut app, &mut rx).await {
+        Ok(teardown) => (Ok(()), teardown),
+        Err(error) => (Err(error), TerminalTeardown::Restore),
+    };
+    restore_terminal(terminal, teardown);
+    // Uninstall our TUI panic hook (and drop its `panic_tx` clone) now that
+    // the terminal is back to normal.
+    drop(panic_guard);
     // Still inside the runtime, so this actually completes — a spawned delete
     // would not, and the helper pod would sit out its TTL holding the volume.
     let _ = tokio::time::timeout(Duration::from_secs(5), app.shutdown_pvc_helper()).await;
-    // Disable before leaving the alternate screen so the shell never sees
-    // mouse-report sequences (harmless if capture was never enabled).
+    if let Some(error) = app.journal.shutdown() {
+        eprintln!("warning: {}", diagnostics::printable(&error));
+    }
+    sofka::log_info!("shutdown", quit = app.should_quit);
+    applog::shutdown();
+    result
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TerminalTeardown {
+    /// Terminal modes are still active (or owned in the foreground) and must
+    /// be restored before async cleanup runs.
+    Restore,
+    /// Terminal was already released before job-control stop and termination
+    /// arrived while out of the foreground; do not write restore escapes or
+    /// mutate termios while backgrounded.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    AlreadyReleased,
+}
+
+fn restore_terminal(terminal: ratatui::DefaultTerminal, teardown: TerminalTeardown) {
+    if teardown == TerminalTeardown::AlreadyReleased {
+        // `ratatui::Terminal::drop` writes `cursor::Show` to stdout when
+        // `hidden_cursor` is set; skip its Drop so a backgrounded process
+        // exiting on SIGTERM/SIGHUP never writes escape sequences to the shell.
+        std::mem::forget(terminal);
+        return;
+    }
+    // Restore the terminal BEFORE awaiting async cleanup so a slow or hung
+    // helper-pod delete never leaves the shell trapped in raw mode or alt screen.
+    // Disable mouse capture before leaving the alternate screen so the shell
+    // never sees mouse-report sequences (harmless if capture was never enabled).
     let _ = crossterm::execute!(std::io::stdout(), crossterm::event::DisableMouseCapture);
     terminal_title::clear();
     ratatui::restore();
     // `restore()` leaves the alternate screen but never re-shows the cursor
     // that `draw` hid, so without this the user's shell prompt has no cursor.
     let _ = crossterm::execute!(std::io::stdout(), crossterm::cursor::Show);
-    if let Some(error) = app.journal.shutdown() {
-        eprintln!("warning: {error}");
+    drop(terminal);
+}
+
+type PanicHook = std::sync::Arc<dyn Fn(&std::panic::PanicHookInfo<'_>) + Sync + Send>;
+
+/// Restores the panic hook installed before TUI initialization on drop so
+/// normal teardown (or a failed `ratatui::try_init`) never leaves our TUI
+/// panic hook or its `mpsc::Sender` installed.
+struct PanicHookGuard {
+    restore: Option<PanicHook>,
+}
+
+impl PanicHookGuard {
+    fn save_current() -> Self {
+        let orig: PanicHook = std::sync::Arc::from(std::panic::take_hook());
+        let forward = std::sync::Arc::clone(&orig);
+        std::panic::set_hook(Box::new(move |info| forward(info)));
+        Self {
+            restore: Some(orig),
+        }
     }
-    sofka::log_info!("shutdown", quit = app.should_quit);
-    applog::shutdown();
-    result
+}
+
+impl Drop for PanicHookGuard {
+    fn drop(&mut self) {
+        if let Some(orig) = self.restore.take() {
+            std::panic::set_hook(Box::new(move |info| orig(info)));
+        }
+    }
 }
 
 /// Route background-task panics into the TUI instead of through ratatui's
@@ -643,7 +679,7 @@ async fn run_main(args: Args, proxy_warnings: Vec<String>) -> Result<()> {
 /// A main-thread panic is fatal, so there the ratatui hook (restore + default
 /// report) is right; we only add the cursor it forgets.
 ///
-/// Must be installed after `ratatui::init()` so the previous hook is ratatui's.
+/// Must be installed after `ratatui::try_init()` so the previous hook is ratatui's.
 fn install_panic_hook(tx: mpsc::Sender<store::Msg>) {
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -667,12 +703,6 @@ async fn snapshot(app: &mut App, rx: &mut mpsc::Receiver<store::Msg>) -> Result<
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
-    match std::env::var("PUP_DEMO").as_deref() {
-        Ok("pulse") => app.open_pulse(),
-        Ok("xray") => app.open_xray(),
-        _ => {}
-    }
-
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     while tokio::time::Instant::now() < deadline {
         match tokio::time::timeout(Duration::from_millis(250), rx.recv()).await {
@@ -680,102 +710,6 @@ async fn snapshot(app: &mut App, rx: &mut mpsc::Receiver<store::Msg>) -> Result<
             Ok(None) => break,
             Err(_) => {} // keep polling until the deadline (let metrics arrive)
         }
-    }
-
-    // Optional overlay demo for headless visual verification of popups.
-    match std::env::var("PUP_DEMO").as_deref() {
-        Ok("prompt") => {
-            app.prompt_label = "Scale sherlock to replicas (current 1):".into();
-            app.prompt_input = "3".into();
-            app.mode = app::Mode::Prompt;
-        }
-        Ok("ns") => {
-            app.ns_list = vec![
-                "<all>".into(),
-                "default".into(),
-                "kube-system".into(),
-                "sherlock".into(),
-            ];
-            app.ns_state.select(Some(0));
-            app.mode = app::Mode::Namespaces;
-        }
-        Ok("logs") => {
-            app.logs.view.title = "sherlock — logs".into();
-            app.logs.view.lines = (1..=40)
-                .map(|i| {
-                    format!(
-                        "2026-06-15T12:0{}:00Z [info] request {i} handled in {}ms",
-                        i % 6,
-                        i * 3
-                    )
-                })
-                .collect();
-            app.logs.follow = true;
-            app.mode = app::Mode::Logs;
-        }
-        Ok("diff") => {
-            // Try a real diff; fall back to synthetic content to show the view.
-            app.table_state.select(Some(0));
-            app.open_diff();
-            if app.mode != app::Mode::Diff {
-                app.detail = app::Scrollable::doc(
-                    "web — diff (last-applied → live)".into(),
-                    vec![
-                        " spec:".into(),
-                        "   replicas: 3".into(),
-                        "-  image: web:v1.2.0".into(),
-                        "+  image: web:v1.3.0".into(),
-                        "   ports:".into(),
-                        "-  - containerPort: 8080".into(),
-                        "+  - containerPort: 9090".into(),
-                    ],
-                );
-                app.mode = app::Mode::Diff;
-            }
-        }
-        Ok("argocd") => {
-            app.table_state.select(Some(0));
-            app.open_argocd();
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
-            while app.argocd_items.is_empty() && tokio::time::Instant::now() < deadline {
-                match tokio::time::timeout(Duration::from_millis(250), rx.recv()).await {
-                    Ok(Some(msg)) => app.handle_msg(msg),
-                    Ok(None) => break,
-                    Err(_) => {}
-                }
-            }
-        }
-        // Built last so the latency table has the session's real requests in
-        // it — the numbers are half of what this view is for.
-        Ok("info") => app.open_info(),
-        Ok("palette") => {
-            app.command = "de".into();
-            app.cmd_suggestions = [
-                "deployments",
-                "daemonsets",
-                "endpoints",
-                "endpointslices",
-                "events",
-            ]
-            .into_iter()
-            .map(|s| app::Suggestion {
-                label: s.into(),
-                kind: app::SuggestKind::Resource,
-            })
-            .collect();
-            app.cmd_sel = 0;
-            app.mode = app::Mode::Command;
-        }
-        Ok("image") => {
-            app.container_list = vec!["app".into(), "istio-proxy".into()];
-            app.image_values = vec![
-                "registry.litehub.io/sherlock:v2.4.1".into(),
-                "docker.io/istio/proxyv2:1.22.0".into(),
-            ];
-            app.container_state.select(Some(0));
-            app.mode = app::Mode::SetImage;
-        }
-        _ => {}
     }
 
     let mut terminal = Terminal::new(TestBackend::new(120, 32))?;
@@ -786,9 +720,15 @@ async fn snapshot(app: &mut App, rx: &mut mpsc::Receiver<store::Msg>) -> Result<
         for x in 0..buffer.area.width {
             line.push_str(buffer[(x, y)].symbol());
         }
-        println!("{}", line.trim_end());
+        println!("{}", diagnostics::printable(line.trim_end()));
     }
     Ok(())
+}
+
+/// Emit a queued OSC 52 clipboard escape sequence on the main terminal loop
+/// so it never races ratatui's synchronized frame writes.
+fn emit_osc52(seq: &str) {
+    let _ = crossterm::execute!(std::io::stdout(), crossterm::style::Print(seq));
 }
 
 /// Emit the configured bell + desktop-notification sequences for a `:notify`
@@ -820,16 +760,16 @@ fn info_request(args: &Args) -> Option<InfoArgs> {
 /// failed launch: a log sofka cannot write is not a reason to refuse to run.
 fn start_logging(cfg: &config::LoggingConfig, warnings: &mut Vec<String>) {
     for w in config::logging_warnings(cfg) {
-        eprintln!("warning: {w}");
+        eprintln!("warning: {}", diagnostics::printable(&w));
         warnings.push(w);
     }
     let (level, env_warning) = applog::resolve_level(&cfg.level);
     if let Some(w) = env_warning {
-        eprintln!("warning: {w}");
+        eprintln!("warning: {}", diagnostics::printable(&w));
         warnings.push(w);
     }
     if let Err(e) = applog::init(level, cfg.path(), cfg.max_bytes()) {
-        eprintln!("warning: {e}");
+        eprintln!("warning: {}", diagnostics::printable(&e));
         warnings.push(e);
         return;
     }
@@ -839,6 +779,74 @@ fn start_logging(cfg: &config::LoggingConfig, warnings: &mut Vec<String>) {
         build = diagnostics::build_line(),
         logging = level.as_str()
     );
+}
+
+/// Format the `--check` summary lines, redacting credentials and neutralizing
+/// control/escape/bidirectional characters from cluster or kubeconfig values.
+fn check_summary_lines(
+    cluster: &Cluster,
+    namespaces: &std::result::Result<usize, impl std::fmt::Display>,
+    resource: &str,
+    namespace: &str,
+    probe: &k8s::WatchProbe,
+) -> Vec<String> {
+    let mut lines = vec![
+        "✓ connected".to_string(),
+        format!("  context:    {}", cluster.context),
+        format!("  cluster:    {}", cluster.cluster_name),
+        format!("  server:     {}", cluster.cluster_url),
+        format!(
+            "  k8s rev:    {}",
+            if cluster.server_version.is_empty() {
+                "unknown"
+            } else {
+                &cluster.server_version
+            }
+        ),
+        format!("  namespace:  {}", cluster.default_namespace),
+        format!(
+            "  kinds:      {} resource types discovered",
+            cluster.catalog.len()
+        ),
+    ];
+    let not_read = cluster.discovery_warnings.len();
+    if not_read > 0 {
+        let noun = if not_read == 1 { "group" } else { "groups" };
+        lines.push(format!(
+            "  not read:   {not_read} API {noun}. Refer to the warnings above."
+        ));
+    }
+    for alias in ["pods", "po", "dp", "svc", "no", "ns", "cm"] {
+        match cluster.resolve(alias) {
+            Some(k) => lines.push(format!(
+                "  resolve {alias:<5} → {} (namespaced={})",
+                k.title(),
+                k.namespaced
+            )),
+            None => lines.push(format!("  resolve {alias:<5} → <unresolved>")),
+        }
+    }
+    match namespaces {
+        Ok(count) => lines.push(format!("  namespaces: {count}")),
+        Err(e) => lines.push(format!("  namespaces: error: {e}")),
+    }
+    lines.push(format!(
+        "  watch:      {resource} in {}",
+        if namespace.is_empty() {
+            "all namespaces"
+        } else {
+            namespace
+        }
+    ));
+    lines.extend(diagnostics::watch_probe_lines(
+        probe,
+        resource,
+        diagnostics::WATCH_PROBE_TIMEOUT,
+    ));
+    lines
+        .into_iter()
+        .map(|line| diagnostics::printable(&line))
+        .collect()
 }
 
 /// `sofka info`: runtime diagnostics to stdout.
@@ -854,7 +862,7 @@ fn check_update_lines(
     release: &sofka::update::Release,
     method: sofka::update::InstallMethod,
 ) -> Vec<String> {
-    if release.is_newer() {
+    let lines = if release.is_newer() {
         vec![
             format!(
                 "sofka v{} is available (running v{})",
@@ -870,7 +878,11 @@ fn check_update_lines(
             diagnostics::VERSION,
             release.version
         )]
-    }
+    };
+    lines
+        .into_iter()
+        .map(|line| diagnostics::printable(&line))
+        .collect()
 }
 
 async fn run_info(
@@ -893,7 +905,7 @@ async fn run_info(
         .inspect_err(|e| {
             eprintln!(
                 "\x1b[33mwarning:\x1b[0m {}",
-                diagnostics::safe(&format!("{e:#}"))
+                diagnostics::printable(&format!("{e:#}"))
             )
         })
         .ok()
@@ -1104,7 +1116,7 @@ async fn run_info(
     lines.extend(diagnostics::warning_lines(warnings));
 
     for line in lines {
-        println!("{}", diagnostics::safe(&line));
+        println!("{}", diagnostics::printable(&line));
     }
     Ok(())
 }
@@ -1131,18 +1143,43 @@ fn starting_namespace(
     )
 }
 
+/// Accept both initial key presses and terminal key-repeat events (Windows
+/// Console API and Kitty keyboard protocol terminals send `Repeat` when a key
+/// is held down), while ignoring `Release`.
+fn accept_key_event(kind: KeyEventKind) -> bool {
+    matches!(kind, KeyEventKind::Press | KeyEventKind::Repeat)
+}
+
+/// Drain `first` plus up to `max.saturating_sub(1)` additional queued messages
+/// from `rx` so a flood of background events cannot starve input or redraws.
+fn drain_msg_batch<T>(first: T, rx: &mut mpsc::Receiver<T>, max: usize) -> Vec<T> {
+    let extra = max.saturating_sub(1);
+    let mut batch = Vec::with_capacity(1);
+    batch.push(first);
+    for _ in 0..extra {
+        match rx.try_recv() {
+            Ok(msg) => batch.push(msg),
+            Err(_) => break,
+        }
+    }
+    batch
+}
+
 /// Feed keys to the app and redraw, unless more input is already waiting.
 /// Drawing after every key let a fast wheel burst queue up faster than it was
 /// drawn, and the backlog delayed the next change of direction. `dirty` is
 /// left set when the redraw is owed to the frame tick, and cleared when the
 /// frame was drawn here. No keys leaves it untouched.
+#[allow(clippy::too_many_arguments)]
 async fn dispatch(
     terminal: &mut ratatui::DefaultTerminal,
     app: &mut App,
     keys: Vec<crossterm::event::KeyEvent>,
+    reader: &mut Option<crossterm::event::EventStream>,
     captured: bool,
     dirty: &mut bool,
     termination: &mut terminal::Termination,
+    teardown: &mut TerminalTeardown,
 ) -> Result<()> {
     if keys.is_empty() {
         return Ok(());
@@ -1151,8 +1188,8 @@ async fn dispatch(
     for key in keys {
         let mode = app.mode;
         app.handle_key(key)?;
-        take_suspend(terminal, app, captured, termination).await;
-        if app.should_quit {
+        take_suspend(terminal, app, reader, captured, termination, teardown).await;
+        if app.should_quit || termination.requested() {
             return Ok(());
         }
         // A new popup or view learns its scroll limits when drawn. Draw it
@@ -1184,9 +1221,20 @@ async fn dispatch(
 async fn take_suspend(
     terminal: &mut ratatui::DefaultTerminal,
     app: &mut App,
+    reader: &mut Option<crossterm::event::EventStream>,
     captured: bool,
     termination: &mut terminal::Termination,
+    teardown: &mut TerminalTeardown,
 ) {
+    if app.pending.is_none() {
+        return;
+    }
+    // Drop `EventStream` and synchronize with crossterm's reader lock before
+    // releasing the terminal so its background thread cannot steal keystrokes
+    // from `$EDITOR`, `kubectl exec`, `kubectl attach`, or the shell on `Ctrl-Z`.
+    terminal::stop_event_stream(reader);
+    #[cfg(not(unix))]
+    let _ = teardown;
     while let Some(command) = app.pending.take() {
         let (argv, recovery) = match command {
             app::Suspend::Shell(argv) => (argv, None),
@@ -1204,8 +1252,18 @@ async fn take_suspend(
                 // The shell owns the terminal until `fg`, so drop sofka's title.
                 terminal_title::clear();
                 #[cfg(unix)]
-                if let Err(error) = terminal::stop(terminal, captured).await {
-                    app.stop_failed(&error);
+                match terminal::stop(terminal, captured, termination).await {
+                    Ok(terminal::StopOutcome::Resumed) => {}
+                    Ok(terminal::StopOutcome::TerminatedReleased) => {
+                        *teardown = TerminalTeardown::AlreadyReleased;
+                        app.should_quit = true;
+                        return;
+                    }
+                    Err(error) => app.stop_failed(&error),
+                }
+                if termination.requested() {
+                    app.should_quit = true;
+                    return;
                 }
                 terminal_title::set(app.terminal_title().as_deref());
                 continue;
@@ -1221,15 +1279,19 @@ async fn take_suspend(
         app.after_suspend();
         terminal_title::set(app.terminal_title().as_deref());
     }
+    if !app.should_quit && !termination.requested() {
+        *reader = Some(crossterm::event::EventStream::new());
+    }
 }
 
 async fn run(
     terminal: &mut ratatui::DefaultTerminal,
     app: &mut App,
     rx: &mut mpsc::Receiver<store::Msg>,
-) -> Result<()> {
+) -> Result<TerminalTeardown> {
     let mut termination = terminal::Termination::new()?;
-    let mut reader = crossterm::event::EventStream::new();
+    let mut teardown = TerminalTeardown::Restore;
+    let mut reader = Some(crossterm::event::EventStream::new());
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let mut activity_frame = tokio::time::interval(Duration::from_millis(100));
     activity_frame.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1247,12 +1309,13 @@ async fn run(
     // Reassembles cursor-key escape sequences split mid-read; only ever fed
     // while capture is released, which is the only time they can arrive.
     let mut repair = altscroll::Repair::default();
+    let mut repair_deadline: Option<tokio::time::Instant> = None;
 
     let mut title = terminal_title::Title::default();
     ui::present(terminal, app)?;
     loop {
-        if app.should_quit {
-            return Ok(());
+        if app.should_quit || termination.requested() {
+            return Ok(teardown);
         }
 
         title.update(app.terminal_title());
@@ -1268,43 +1331,78 @@ async fn run(
             }
             // No more alternate-scroll sequences either way: release any Esc
             // still waiting for a tail that can no longer come.
+            repair_deadline = None;
             dispatch(
                 terminal,
                 app,
                 repair.flush(),
+                &mut reader,
                 captured,
                 &mut dirty,
                 &mut termination,
+                &mut teardown,
             )
             .await?;
+            if app.should_quit || termination.requested() {
+                return Ok(teardown);
+            }
+        }
+
+        if reader.is_none() {
+            reader = Some(crossterm::event::EventStream::new());
         }
 
         tokio::select! {
             _ = termination.wait() => {
                 app.should_quit = true;
-                return Ok(());
+                return Ok(teardown);
             }
-            maybe_event = reader.next() => {
+            maybe_event = async { reader.as_mut().expect("event stream").next().await } => {
                 match maybe_event {
-                    Some(Ok(Event::Key(key))) if key.kind == KeyEventKind::Press => {
+                    Some(Ok(Event::Key(key))) if accept_key_event(key.kind) => {
                         // With capture released the wheel reaches us as
                         // cursor-key escape sequences, and a fast burst can
                         // split one across reads; `altscroll` puts those back
                         // together. Nothing to repair while capture is on, so
                         // the key goes straight through.
+                        let was_pending = repair.pending();
                         let keys = if captured {
                             vec![key]
                         } else {
                             repair.push(key)
                         };
-                        dispatch(terminal, app, keys, captured, &mut dirty, &mut termination).await?;
+                        if !repair.pending() {
+                            repair_deadline = None;
+                        } else if !was_pending || !keys.is_empty() {
+                            repair_deadline =
+                                Some(tokio::time::Instant::now() + altscroll::Repair::TIMEOUT);
+                        }
+                        dispatch(
+                            terminal,
+                            app,
+                            keys,
+                            &mut reader,
+                            captured,
+                            &mut dirty,
+                            &mut termination,
+                            &mut teardown,
+                        )
+                        .await?;
                     }
                     Some(Ok(Event::Mouse(m))) if captured => {
                         app.handle_mouse(m)?;
-                        take_suspend(terminal, app, captured, &mut termination).await;
+                        take_suspend(
+                            terminal,
+                            app,
+                            &mut reader,
+                            captured,
+                            &mut termination,
+                            &mut teardown,
+                        )
+                        .await;
                         dirty = true;
                     }
-                    Some(Err(_)) | None => return Ok(()),
+                    Some(Err(_)) | None => return Ok(teardown),
                     Some(Ok(Event::Resize(_, _))) => {
                         ui::present(terminal, app)?;
                         dirty = false;
@@ -1313,15 +1411,25 @@ async fn run(
                 }
             }
             Some(msg) = rx.recv() => {
-                // Batch any other queued updates before the next redraw.
-                app.handle_msgs(
-                    std::iter::once(msg).chain(std::iter::from_fn(|| rx.try_recv().ok())),
-                );
+                // Batch queued updates up to `MAX_MSG_BATCH` so a watch storm
+                // cannot starve keyboard input or frame ticks.
+                app.handle_msgs(drain_msg_batch(msg, rx, MAX_MSG_BATCH));
+                if let Some(seq) = app.take_osc52() {
+                    emit_osc52(&seq);
+                }
                 if let Some(text) = app.take_notification() {
                     app.run_notify_command(&text);
                     ring_notification(&text, &app.notify_cfg);
                 }
-                take_suspend(terminal, app, captured, &mut termination).await;
+                take_suspend(
+                    terminal,
+                    app,
+                    &mut reader,
+                    captured,
+                    &mut termination,
+                    &mut teardown,
+                )
+                .await;
                 dirty = true;
             }
             _ = activity_frame.tick(), if app.plugin_activity_visible() => {
@@ -1344,9 +1452,27 @@ async fn run(
                 dirty = true;
             }
             // A held Esc was a real keypress after all, not the head of a
-            // split escape sequence: act on it.
-            _ = tokio::time::sleep(altscroll::Repair::TIMEOUT), if repair.pending() => {
-                dispatch(terminal, app, repair.flush(), captured, &mut dirty, &mut termination).await?;
+            // split escape sequence: act on it once its fixed deadline expires,
+            // even under continuous watch traffic.
+            _ = async {
+                if let Some(deadline) = repair_deadline {
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            }, if repair_deadline.is_some() => {
+                repair_deadline = None;
+                dispatch(
+                    terminal,
+                    app,
+                    repair.flush(),
+                    &mut reader,
+                    captured,
+                    &mut dirty,
+                    &mut termination,
+                    &mut teardown,
+                )
+                .await?;
             }
         }
     }
@@ -1572,5 +1698,361 @@ mod tests {
         ])
         .unwrap();
         assert!(args.allow_v1_client_cert);
+    }
+
+    #[test]
+    fn check_update_lines_sanitize_control_and_escape_sequences() {
+        let malicious = sofka::update::Release {
+            version: "999.0.0\x1b[31m\r\u{202e}".into(),
+            url: "https://user:secret@example.com/release\x1b]0;pwn\x07".into(),
+        };
+        let lines = check_update_lines(&malicious, sofka::update::InstallMethod::Homebrew);
+        let joined = lines.join("\n");
+        assert!(!joined.contains('\x1b'), "{joined:?}");
+        assert!(!joined.contains('\r'), "{joined:?}");
+        assert!(!joined.contains('\x07'), "{joined:?}");
+        assert!(!joined.contains('\u{202e}'), "{joined:?}");
+        assert!(!joined.contains("secret"), "{joined:?}");
+    }
+
+    #[tokio::test]
+    async fn check_summary_lines_sanitize_and_redact_cluster_fields() {
+        let mut cluster = Cluster::disconnected(Some("prod\x1b[2J"));
+        cluster.cluster_name = "eu\r\u{202e}prod".into();
+        cluster.cluster_url = "https://admin:hunter2@api.example.com:6443/\x1b[31m".into();
+        cluster.server_version = "v1.31.0\x1b]52;c;YQ==\x07".into();
+        cluster.default_namespace = "default\x07".into();
+        let probe = k8s::WatchProbe::Ran {
+            synced: None,
+            objects: 0,
+            polling: false,
+            errors: 1,
+            last_error: Some("Bearer supersecret\x1b[31m".into()),
+        };
+        let namespaces: std::result::Result<usize, &str> = Err("denied\x1b[2J Bearer othersecret");
+        let lines = check_summary_lines(&cluster, &namespaces, "pods\x1b[0m", "ns\r", &probe);
+        let joined = lines.join("\n");
+        assert!(!joined.contains('\x1b'), "{joined:?}");
+        assert!(!joined.contains('\r'), "{joined:?}");
+        assert!(!joined.contains('\x07'), "{joined:?}");
+        assert!(!joined.contains('\u{202e}'), "{joined:?}");
+        assert!(!joined.contains("hunter2"), "{joined:?}");
+        assert!(!joined.contains("supersecret"), "{joined:?}");
+        assert!(!joined.contains("othersecret"), "{joined:?}");
+    }
+
+    #[test]
+    fn accept_key_event_handles_press_and_repeat_only() {
+        assert!(accept_key_event(KeyEventKind::Press));
+        assert!(accept_key_event(KeyEventKind::Repeat));
+        assert!(!accept_key_event(KeyEventKind::Release));
+    }
+
+    #[tokio::test]
+    async fn drain_msg_batch_caps_per_turn_and_preserves_remainder() {
+        let (tx, mut rx) = mpsc::channel(512);
+        for i in 0..300usize {
+            tx.send(i).await.unwrap();
+        }
+        let first = rx.recv().await.unwrap();
+        let batch = drain_msg_batch(first, &mut rx, MAX_MSG_BATCH);
+        assert_eq!(batch.len(), MAX_MSG_BATCH);
+        assert_eq!(batch.first().copied(), Some(0));
+        assert_eq!(batch.last().copied(), Some(MAX_MSG_BATCH - 1));
+
+        let next = rx.recv().await.unwrap();
+        let rest = drain_msg_batch(next, &mut rx, MAX_MSG_BATCH);
+        assert_eq!(rest.len(), 300 - MAX_MSG_BATCH);
+        assert_eq!(rest.first().copied(), Some(MAX_MSG_BATCH));
+        assert_eq!(rest.last().copied(), Some(299));
+    }
+
+    #[test]
+    fn panic_hook_guard_restores_previous_hook_on_drop() {
+        const CHILD_ENV: &str = "SOFKA_PANIC_HOOK_GUARD_CHILD";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            use std::sync::Arc;
+            use std::sync::atomic::{AtomicUsize, Ordering};
+
+            let orig_calls = Arc::new(AtomicUsize::new(0));
+            let orig_seen = Arc::clone(&orig_calls);
+            std::panic::set_hook(Box::new(move |_| {
+                orig_seen.fetch_add(1, Ordering::SeqCst);
+            }));
+
+            let guard = PanicHookGuard::save_current();
+            let (tx, _rx) = mpsc::channel(4);
+            install_panic_hook(tx);
+            drop(guard);
+
+            let _ = std::panic::catch_unwind(|| panic!("after guard drop"));
+            assert_eq!(orig_calls.load(Ordering::SeqCst), 1);
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::panic_hook_guard_restores_previous_hook_on_drop",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_ctrl_z_bg_sigterm_skips_terminal_restore_writes() {
+        use std::fs::File;
+        use std::io::{self, Read, Write};
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+        use std::time::Instant;
+
+        const ROLE_ENV: &str = "SOFKA_MAIN_BG_TERM_ROLE";
+        const TEST_NAME: &str = "tests::run_ctrl_z_bg_sigterm_skips_terminal_restore_writes";
+
+        fn cooked() -> bool {
+            // SAFETY: tcgetattr writes the settings of stdin.
+            let mut settings: libc::termios = unsafe { std::mem::zeroed() };
+            assert_eq!(unsafe { libc::tcgetattr(0, &mut settings) }, 0);
+            settings.c_lflag & (libc::ICANON | libc::ECHO) == (libc::ICANON | libc::ECHO)
+        }
+
+        match std::env::var(ROLE_ENV).as_deref() {
+            Ok("child") => {
+                let runtime = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                runtime.block_on(async {
+                    let (tx, mut rx) = mpsc::channel(32);
+                    let mut app = App::new(Cluster::disconnected(None), tx);
+                    let cfg: config::Config = toml::from_str(
+                        "[keys.global]\nsuspend = 'ctrl-z'\n[keys.table]\nfaults = 'Z'\n[keys.logs]\nlog_warnings = 'Z'\n[keys.events]\nfaults = 'Z'",
+                    )
+                    .unwrap();
+                    app.keymap = keymap::Keymap::compile(&cfg.keys).unwrap();
+                    app.mouse_enabled = true;
+                    app.terminal_title = true;
+                    let mut terminal = ratatui::try_init().unwrap();
+                    crossterm::execute!(
+                        io::stdout(),
+                        crossterm::event::EnableMouseCapture
+                    )
+                    .unwrap();
+                    let teardown = run(&mut terminal, &mut app, &mut rx).await.unwrap();
+                    assert_eq!(teardown, TerminalTeardown::AlreadyReleased);
+                    restore_terminal(terminal, teardown);
+                    assert!(cooked(), "restore_terminal mutated cooked background tty");
+                });
+                return;
+            }
+            Ok("shell") => {
+                // SAFETY: Ignoring SIGTTOU lets this test shell manage foreground pgrp.
+                unsafe { libc::signal(libc::SIGTTOU, libc::SIG_IGN) };
+                let mut cmd = Command::new(std::env::current_exe().unwrap());
+                cmd.args(["--exact", TEST_NAME, "--nocapture"])
+                    .env(ROLE_ENV, "child");
+                // SAFETY: Only async-signal-safe calls before exec.
+                unsafe {
+                    cmd.pre_exec(|| {
+                        libc::signal(libc::SIGTTOU, libc::SIG_DFL);
+                        if libc::setpgid(0, 0) == -1 {
+                            return Err(io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
+                }
+                let job = cmd.spawn().unwrap().id() as libc::pid_t;
+                // SAFETY: Plain integers for this isolated session.
+                unsafe {
+                    libc::setpgid(job, job);
+                    assert_eq!(libc::tcsetpgrp(0, job), 0);
+                }
+                let mut status = 0;
+                // SAFETY: Reap stop status of our child.
+                assert_eq!(
+                    unsafe { libc::waitpid(job, &mut status, libc::WUNTRACED) },
+                    job
+                );
+                assert!(libc::WIFSTOPPED(status) && libc::WSTOPSIG(status) == libc::SIGTSTP);
+                // SAFETY: Take back terminal and resume child in background.
+                unsafe {
+                    assert_eq!(libc::tcsetpgrp(0, libc::getpgrp()), 0);
+                    assert_eq!(libc::kill(-job, libc::SIGCONT), 0);
+                }
+                assert!(cooked(), "stopped TUI left terminal in raw mode");
+                println!("JOB_STOPPED");
+                io::stdout().flush().unwrap();
+                std::thread::sleep(Duration::from_millis(100));
+                // SAFETY: Terminate the backgrounded TUI.
+                unsafe {
+                    assert_eq!(libc::kill(job, libc::SIGTERM), 0);
+                }
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    let rc = unsafe { libc::waitpid(job, &mut status, libc::WNOHANG) };
+                    if rc == job {
+                        assert!(
+                            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+                            "backgrounded run() did not exit cleanly: {status}"
+                        );
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "backgrounded run() hung after SIGTERM"
+                    );
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                assert!(cooked(), "backgrounded teardown altered terminal mode");
+                println!("BG_TERM_DONE");
+                io::stdout().flush().unwrap();
+                return;
+            }
+            _ => {}
+        }
+
+        let (mut master, mut slave) = (-1, -1);
+        let mut size = libc::winsize {
+            ws_row: 30,
+            ws_col: 100,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: Output pointers and winsize are valid.
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &raw mut size,
+                )
+            },
+            0
+        );
+        // SAFETY: Each descriptor receives one owner.
+        let (mut master, slave) = unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
+        // SAFETY: F_SETFD accepts FD_CLOEXEC for these valid descriptors.
+        for fd in [master.as_raw_fd(), slave.as_raw_fd()] {
+            assert_ne!(
+                unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) },
+                -1
+            );
+        }
+        struct ChildGuard(std::process::Child);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                if self.0.try_wait().ok().flatten().is_none() {
+                    // SAFETY: Terminates only this test's isolated session leader.
+                    unsafe {
+                        libc::kill(-(self.0.id() as libc::pid_t), libc::SIGKILL);
+                    }
+                    let _ = self.0.wait();
+                }
+            }
+        }
+        let mut child = ChildGuard({
+            let mut cmd = Command::new(std::env::current_exe().unwrap());
+            cmd.args(["--exact", TEST_NAME, "--nocapture"])
+                .env(ROLE_ENV, "shell")
+                .stdin(Stdio::from(slave.try_clone().unwrap()))
+                .stdout(Stdio::from(slave.try_clone().unwrap()))
+                .stderr(Stdio::from(slave));
+            // SAFETY: Only async-signal-safe calls before exec.
+            unsafe {
+                cmd.pre_exec(|| {
+                    if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            cmd.spawn().unwrap()
+        });
+        let mut out = Vec::new();
+        let read_until = |master: &mut File, out: &mut Vec<u8>, needle: &[u8]| -> Vec<u8> {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                if let Some(pos) = out.windows(needle.len()).position(|w| w == needle) {
+                    let end = pos + needle.len();
+                    let prefix = out[..pos].to_vec();
+                    out.drain(..end);
+                    return prefix;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for {:?}; got {:?}",
+                    String::from_utf8_lossy(needle),
+                    String::from_utf8_lossy(out)
+                );
+                let mut pfd = libc::pollfd {
+                    fd: master.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: Valid pollfd.
+                if unsafe { libc::poll(&mut pfd, 1, 50) } > 0 {
+                    let mut buf = [0u8; 4096];
+                    match master.read(&mut buf) {
+                        Ok(0) => panic!(
+                            "PTY closed before {:?}; got {:?}",
+                            String::from_utf8_lossy(needle),
+                            String::from_utf8_lossy(out)
+                        ),
+                        Ok(n) => out.extend_from_slice(&buf[..n]),
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(err) => panic!(
+                            "PTY read failed ({err}) before {:?}; got {:?}",
+                            String::from_utf8_lossy(needle),
+                            String::from_utf8_lossy(out)
+                        ),
+                    }
+                }
+            }
+        };
+
+        read_until(&mut master, &mut out, b"\x1b[?2026l");
+        master.write_all(b"\x1a").unwrap();
+        read_until(&mut master, &mut out, b"JOB_STOPPED");
+        let after_stop = read_until(&mut master, &mut out, b"BG_TERM_DONE");
+        assert!(
+            !after_stop.contains(&0x1b),
+            "backgrounded teardown wrote escape bytes: {:?}",
+            String::from_utf8_lossy(&after_stop)
+        );
+        // Drain remaining PTY output while waiting so macOS PTY close cannot
+        // deadlock on unread test-harness trailer output.
+        let finish_deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = child.0.try_wait().unwrap() {
+                break status;
+            }
+            assert!(
+                Instant::now() < finish_deadline,
+                "shell helper did not exit in time"
+            );
+            let mut pfd = libc::pollfd {
+                fd: master.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: Valid pollfd.
+            if unsafe { libc::poll(&mut pfd, 1, 10) } > 0 && pfd.revents & libc::POLLIN != 0 {
+                let _ = master.read(&mut [0u8; 4096]);
+            }
+        };
+        assert!(status.success(), "shell helper failed: {status}");
     }
 }

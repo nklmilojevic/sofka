@@ -28,8 +28,9 @@ enum State {
     Idle,
     /// A bare `Esc` is held, waiting to see whether a sequence follows it.
     Esc(KeyEvent),
-    /// `Esc` plus a `[`/`O` introducer; the next letter finishes the sequence.
-    Intro(KeyEvent),
+    /// `Esc` plus the `[` or `O` introducer key that followed it; the next
+    /// letter finishes the sequence.
+    Intro(KeyEvent, KeyEvent),
 }
 
 /// Escape-sequence reassembly for one input stream.
@@ -73,8 +74,13 @@ impl Repair {
                 vec![key]
             }
             State::Esc(esc) => {
-                if plain && matches!(key.code, KeyCode::Char('[') | KeyCode::Char('O')) {
-                    self.state = State::Intro(esc);
+                // crossterm reports uppercase `'O'` with `SHIFT` (just like
+                // the final letter below), while `'['` arrives unmodified.
+                let is_csi = plain && key.code == KeyCode::Char('[');
+                let is_ss3 = (key.modifiers - KeyModifiers::SHIFT).is_empty()
+                    && key.code == KeyCode::Char('O');
+                if is_csi || is_ss3 {
+                    self.state = State::Intro(esc, key);
                     return Vec::new();
                 }
                 // A second `Esc` starts a fresh wait; the first one was real.
@@ -84,7 +90,7 @@ impl Repair {
                 }
                 vec![esc, key]
             }
-            State::Intro(esc) => {
+            State::Intro(esc, intro) => {
                 // crossterm reports the final letter as an uppercase char,
                 // which carries SHIFT, so SHIFT alone still counts as plain.
                 if (key.modifiers - KeyModifiers::SHIFT).is_empty()
@@ -92,15 +98,14 @@ impl Repair {
                 {
                     return vec![KeyEvent::new(code, KeyModifiers::NONE)];
                 }
-                // Not a sequence after all: replay what was swallowed. The
-                // introducer is regenerated rather than stored — the only two
-                // it can be are indistinguishable here in effect, and `[` is
-                // what a user typing `Esc [` actually pressed.
-                vec![
-                    esc,
-                    KeyEvent::new(KeyCode::Char('['), KeyModifiers::NONE),
-                    key,
-                ]
+                // A new `Esc` begins a fresh sequence wait while releasing the
+                // unfinished pair.
+                if plain && key.code == KeyCode::Esc {
+                    self.state = State::Esc(key);
+                    return vec![esc, intro];
+                }
+                // Not a sequence after all: replay the exact keys that were swallowed.
+                vec![esc, intro, key]
             }
         }
     }
@@ -110,7 +115,7 @@ impl Repair {
         match std::mem::replace(&mut self.state, State::Idle) {
             State::Idle => Vec::new(),
             State::Esc(esc) => vec![esc],
-            State::Intro(esc) => vec![esc, KeyEvent::new(KeyCode::Char('['), KeyModifiers::NONE)],
+            State::Intro(esc, intro) => vec![esc, intro],
         }
     }
 }
@@ -238,5 +243,66 @@ mod tests {
             codes(r.push(alt_bracket)),
             vec![KeyCode::Esc, KeyCode::Char('[')]
         );
+    }
+
+    #[test]
+    fn split_ss3_sequence_handles_shift_modifier_on_o_and_final_byte() {
+        let shift_o = KeyEvent::new(KeyCode::Char('O'), KeyModifiers::SHIFT);
+        for (final_char, want) in [
+            ('A', KeyCode::Up),
+            ('B', KeyCode::Down),
+            ('C', KeyCode::Right),
+            ('D', KeyCode::Left),
+        ] {
+            let mut r = Repair::default();
+            assert!(r.push(press(KeyCode::Esc)).is_empty());
+            assert!(r.push(shift_o).is_empty());
+            assert!(r.pending());
+            let final_key = KeyEvent::new(KeyCode::Char(final_char), KeyModifiers::SHIFT);
+            assert_eq!(codes(r.push(final_key)), vec![want]);
+            assert!(!r.pending());
+        }
+    }
+
+    #[test]
+    fn unfinished_ss3_sequence_replays_exact_introducer_key() {
+        let esc = press(KeyCode::Esc);
+        let shift_o = KeyEvent::new(KeyCode::Char('O'), KeyModifiers::SHIFT);
+        let x = press(KeyCode::Char('x'));
+
+        let mut r = Repair::default();
+        assert!(r.push(esc).is_empty());
+        assert!(r.push(shift_o).is_empty());
+        assert_eq!(r.push(x), vec![esc, shift_o, x]);
+        assert!(!r.pending());
+
+        let mut r = Repair::default();
+        assert!(r.push(esc).is_empty());
+        assert!(r.push(shift_o).is_empty());
+        assert_eq!(r.flush(), vec![esc, shift_o]);
+        assert!(!r.pending());
+
+        // Modified `Alt-O` is not an SS3 introducer.
+        let alt_o = KeyEvent::new(KeyCode::Char('O'), KeyModifiers::ALT);
+        assert!(r.push(esc).is_empty());
+        assert_eq!(r.push(alt_o), vec![esc, alt_o]);
+        assert!(!r.pending());
+    }
+
+    #[test]
+    fn unfinished_intro_followed_by_split_sequence_still_repairs_second() {
+        let esc = press(KeyCode::Esc);
+        let shift_o = KeyEvent::new(KeyCode::Char('O'), KeyModifiers::SHIFT);
+        let mut r = Repair::default();
+        assert!(r.push(esc).is_empty());
+        assert!(r.push(shift_o).is_empty());
+        assert_eq!(r.push(esc), vec![esc, shift_o]);
+        assert!(r.pending());
+        assert!(r.push(press(KeyCode::Char('['))).is_empty());
+        assert_eq!(
+            codes(r.push(KeyEvent::new(KeyCode::Char('B'), KeyModifiers::SHIFT))),
+            vec![KeyCode::Down]
+        );
+        assert!(!r.pending());
     }
 }

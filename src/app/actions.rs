@@ -646,14 +646,15 @@ impl App {
         let genr = self.generation;
         let failure = failure.to_string();
         tokio::spawn(async move {
-            let copied = tokio::task::spawn_blocking(move || copy_to_clipboard(&text))
+            let outcome = tokio::task::spawn_blocking(move || copy_to_clipboard(&text))
                 .await
-                .unwrap_or(false);
+                .unwrap_or_default();
             let _ = tx
                 .send(Msg::ClipboardCopied {
                     generation: genr,
                     claim,
-                    copied,
+                    copied: outcome.copied,
+                    osc52: outcome.osc52,
                     success,
                     failure,
                 })

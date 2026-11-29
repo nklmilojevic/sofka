@@ -60,6 +60,12 @@ impl App {
         })
     }
 
+    /// Drain a queued OSC 52 clipboard sequence so the main loop emits it
+    /// serially with terminal output rather than racing from a worker thread.
+    pub fn take_osc52(&mut self) -> Option<String> {
+        self.pending_osc52.take()
+    }
+
     /// Mark the row ordering stale without touching the store — the shape of a
     /// filter keystroke or a sort toggle. `invalidate_rows` is `pub(super)`;
     /// this exposes it to `benchsupport` under the bench feature only, rather
@@ -2857,6 +2863,8 @@ pub struct App {
     /// Log UI links `L` built, in place of opening a browser.
     #[cfg(test)]
     pub(super) opened_links: Vec<String>,
+    /// Queued OSC 52 clipboard escape sequence to emit from the main terminal loop.
+    pub(super) pending_osc52: Option<String>,
     /// Prometheus/VictoriaMetrics backend for right-sizing (`:rightsize`),
     /// resolved to the API-server proxy on first use when autodiscovered.
     pub metrics_provider: Option<crate::providers::MetricsProvider>,
@@ -3249,6 +3257,7 @@ impl App {
             log_provider_configured: false,
             #[cfg(test)]
             opened_links: Vec::new(),
+            pending_osc52: None,
             metrics_provider: None,
             user_views: HashMap::new(),
             layouts: HashMap::new(),
