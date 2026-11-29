@@ -1,0 +1,14 @@
+server: https://vikunja.nikola.wtf
+project_id: 6
+project_identifier: SOFKA
+view_id: 24
+buckets:
+    todo: 24
+    in_progress: 25
+    in_review: 27
+    done: 26
+    scrapped: 28
+bot:
+    username: bot-sofka
+    user_id: 6
+frontend_url: https://vikunja.nikola.wtf/
