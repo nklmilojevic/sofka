@@ -758,8 +758,12 @@ include those conditions. Row filters can search the route paths.
   configured, just as the next periodic reconcile would. Sync-now reads the
   live Application and patches its top-level `operation` field, copying
   `spec.syncPolicy.syncOptions` and `spec.syncPolicy.retry` into the operation
-  as Argo CD's own sync endpoint does, pinned to the fetched `resourceVersion`
-  and retried on conflict so concurrent policy edits are not overwritten.
+  as Argo CD's own sync endpoint does, and sets `initiatedBy.username` to
+  `sofka`. The patch is pinned to the fetched `resourceVersion` and retried on
+  conflict so concurrent policy edits are not overwritten. Like
+  `argocd app sync`, an Application whose operation is still pending or
+  running is refused with `another operation is already in progress`; in a
+  bulk sync the other Applications still sync.
   Sync-with-prune does the same with `prune: true`, so resources no longer in
   Git are deleted; it asks first and is gated by `prune` guardrails. Both sync
   actions require `get` and `patch` RBAC permissions on Applications (including

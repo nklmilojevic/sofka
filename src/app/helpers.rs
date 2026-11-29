@@ -155,47 +155,34 @@ pub(super) fn argocd_appset_suspend_patch(obj: &DynamicObject, suspend: bool) ->
     }
 }
 
-/// Build a JSON merge-patch value that replaces `current` with `desired`,
-/// nulling keys present in `current` that `desired` omits so stale nested
-/// fields (such as a pending operation's `retry.backoff`) do not survive.
-fn replace_for_merge_patch(current: Option<&Value>, desired: &Value) -> Value {
-    match (current.and_then(Value::as_object), desired.as_object()) {
-        (Some(cur), Some(des)) => {
-            let mut out = serde_json::Map::new();
-            for (k, v) in des {
-                out.insert(k.clone(), replace_for_merge_patch(cur.get(k), v));
-            }
-            for k in cur.keys() {
-                if !des.contains_key(k) {
-                    out.insert(k.clone(), Value::Null);
-                }
-            }
-            Value::Object(out)
-        }
-        _ => desired.clone(),
-    }
-}
+/// Why [`argocd_sync_patch`] refuses an Application: the same text as Argo
+/// CD's `ErrAnotherOperationInProgress`.
+pub(super) const ARGOCD_OPERATION_IN_PROGRESS: &str = "another operation is already in progress";
 
 /// ArgoCD sync patch, built from the live Application. Setting the top-level
 /// `operation.sync` field triggers a manual sync — the same mechanism the
 /// ArgoCD API server's `SyncApplication` endpoint uses. The controller fills
 /// in the revision from `spec.source`, but it reads `syncOptions` and `retry`
 /// only from `operation` (not `spec.syncPolicy`), so both are copied from
-/// `spec.syncPolicy` just as `SyncApplication` does.
+/// `spec.syncPolicy` just as `SyncApplication` does. `initiatedBy` names
+/// sofka, so the Argo CD UI and `operationState` show who started the sync.
 ///
-/// When the fetched object carries a `metadata.resourceVersion`, it is pinned
-/// in the patch so Kubernetes rejects the write with `409 Conflict` if
-/// `spec.syncPolicy` changed between GET and PATCH.
+/// Like `SyncApplication`, it refuses while an operation is pending or
+/// running instead of rewriting it. When the fetched object carries a
+/// `metadata.resourceVersion`, it is pinned in the patch so Kubernetes rejects
+/// the write with `409 Conflict` if the Application changed between GET and
+/// PATCH, for example because someone else started a sync.
 ///
 /// A manual sync never prunes unless the operation asks for it;
-/// `syncPolicy.automated.prune` only applies to automated syncs. `prune` is
-/// always written, and stale `resources`/`syncOptions`/`retry` keys on a
-/// pending `operation` are nulled, because a merge patch keeps fields it omits.
+/// `syncPolicy.automated.prune` only applies to automated syncs.
 pub(super) fn argocd_sync_patch(
     obj: &DynamicObject,
     prune: bool,
     resources: &[crate::argocd::ResourceRef],
-) -> Value {
+) -> Result<Value, &'static str> {
+    if crate::argocd::operation_requested(obj) {
+        return Err(ARGOCD_OPERATION_IN_PROGRESS);
+    }
     let mut sync = json!({ "prune": prune });
     if !resources.is_empty() {
         sync["resources"] = Value::Array(
@@ -204,12 +191,6 @@ pub(super) fn argocd_sync_patch(
                 .map(crate::argocd::ResourceRef::to_sync_json)
                 .collect(),
         );
-    } else if obj
-        .data
-        .pointer("/operation/sync/resources")
-        .is_some_and(|v| !v.is_null())
-    {
-        sync["resources"] = Value::Null;
     }
     if let Some(options) = obj
         .data
@@ -217,27 +198,18 @@ pub(super) fn argocd_sync_patch(
         .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
     {
         sync["syncOptions"] = options.clone();
-    } else if obj
-        .data
-        .pointer("/operation/sync/syncOptions")
-        .is_some_and(|v| !v.is_null())
-    {
-        sync["syncOptions"] = Value::Null;
     }
 
-    let mut operation = json!({ "sync": sync });
+    let mut operation = json!({
+        "initiatedBy": { "username": "sofka" },
+        "sync": sync,
+    });
     if let Some(retry) = obj
         .data
         .pointer("/spec/syncPolicy/retry")
         .filter(|v| v.as_object().is_some_and(|m| !m.is_empty()))
     {
-        operation["retry"] = replace_for_merge_patch(obj.data.pointer("/operation/retry"), retry);
-    } else if obj
-        .data
-        .pointer("/operation/retry")
-        .is_some_and(|v| !v.is_null())
-    {
-        operation["retry"] = Value::Null;
+        operation["retry"] = retry.clone();
     }
 
     let mut patch = json!({ "operation": operation });
@@ -249,7 +221,7 @@ pub(super) fn argocd_sync_patch(
     {
         patch["metadata"] = json!({ "resourceVersion": rv });
     }
-    patch
+    Ok(patch)
 }
 
 /// ArgoCD refresh patch, the same annotations Argo CD's own `RefreshApp`

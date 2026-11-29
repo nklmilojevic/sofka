@@ -2600,7 +2600,8 @@ impl App {
     /// endpoint uses. Each target is GET-then-patched so `syncOptions` and
     /// `retry` are copied from the live `spec.syncPolicy` (the controller reads
     /// them only from `operation`, while filling in the revision from
-    /// `spec.source`).
+    /// `spec.source`). A target whose operation is still pending or running is
+    /// refused, as `SyncApplication` does; the other targets still sync.
     pub(super) fn do_argocd_sync(
         &mut self,
         kind: Kind,
@@ -2661,7 +2662,13 @@ impl App {
                             break;
                         }
                     };
-                    let patch = Patch::Merge(argocd_sync_patch(&obj, prune, &resources));
+                    let patch = match argocd_sync_patch(&obj, prune, &resources) {
+                        Ok(patch) => Patch::Merge(patch),
+                        Err(reason) => {
+                            errors.push(format!("{verb} {name} failed: {reason}"));
+                            break;
+                        }
+                    };
                     match api.patch(&name, &PatchParams::default(), &patch).await {
                         Ok(_) => break,
                         Err(kube::Error::Api(status))
