@@ -29,6 +29,7 @@ mod namespace_patterns;
 mod node_roles;
 mod ns_resources;
 mod oidc;
+mod overlay_lifecycle;
 mod panics_perf;
 mod pin_columns;
 mod plugin_form;

@@ -39,8 +39,8 @@ pvcexplore.rs PVC browsing: which pod already mounts a claim, the helper pod
              progress-bar arithmetic behind a running copy, all pure and
              unit-tested. `app/pvcexplore.rs` drives it, `app/transfer.rs`
              samples a `kubectl cp` in flight.
-ui.rs        All ratatui rendering: header, table, scrollable views, popups,
-             status bar.
+ui/          All ratatui rendering in ui/mod.rs, split into ui/*.rs (ansi,
+             header, table, logs, document, help, popups).
 theme.rs     Palette + semantic styles, skin resolution.
 diagnostics.rs Build stamp, state/log/snapshot/bundle directories, the
              process-wide API request-latency histogram, and the report

@@ -56,16 +56,7 @@ impl App {
         if !matches!(key.action, Some(Action::RangeUp | Action::RangeDown)) {
             self.range_selection = None;
         }
-        let before = match self.mode {
-            Mode::Command => self.palette_return,
-            Mode::Help => self.help_return,
-            // Where the overlay will return to: the table, except for a
-            // dialog raised from the PVC browser, which returns there. Getting
-            // this wrong reads as "left the view" and stops a running plugin.
-            Mode::Confirm | Mode::Prompt | Mode::PluginForm => self.overlay_return(),
-            Mode::Filter | Mode::SortPicker | Mode::CopyPicker => Mode::Table,
-            other => other,
-        };
+        let before = self.overlay_host_mode();
         let run = self.plugin_run;
         let input_mode = self.mode;
         let prompt_len = self.prompt_input.len();
@@ -109,61 +100,26 @@ impl App {
         }
         self.check_resource_refresh();
         self.sync_container_history();
-        if self.should_quit || self.mode != Mode::Adjacent {
-            self.cancel_children();
-        }
-        let overlay = matches!(
-            self.mode,
-            Mode::Command
-                | Mode::Help
-                | Mode::Filter
-                | Mode::DocFilter
-                | Mode::LogFilter
-                | Mode::Confirm
-                | Mode::Prompt
-                | Mode::PluginForm
-                | Mode::SortPicker
-                | Mode::CopyPicker
-        );
+        let after = self.overlay_host_mode();
         if matches!(before, Mode::Detail | Mode::Diff)
-            && !matches!(self.mode, Mode::Detail | Mode::Diff)
-            && !overlay
+            && !matches!(after, Mode::Detail | Mode::Diff)
         {
             self.clear_document_source();
         }
-        if self.should_quit || (before == Mode::Rbac && self.mode != Mode::Rbac && !overlay) {
+        if self.should_quit || (before == Mode::Rbac && after != Mode::Rbac) {
             self.cancel_rbac();
         }
-        if self.should_quit || (self.plugin_run == run && self.mode != before && !overlay) {
+        if self.should_quit || (self.plugin_run == run && after != before) {
             self.stop_plugins();
         }
-        // Anything that navigated out of the PVC browser — a palette jump, a
-        // bookmark, a workspace — would otherwise leave it holding a helper
-        // pod and two stale panes. `leave_pvc_explore` is idempotent, so the
-        // `esc` path having already run it costs nothing.
-        if self.pvc.active && self.mode != Mode::PvcExplore && !overlay {
-            self.leave_pvc_explore();
-        }
-        // A palette command that leaves the skin picker abandons its preview;
-        // a palette or help visit that returns to the picker keeps it.
-        if self.skin_preview_origin.is_some() && self.mode != Mode::Skins && !overlay {
-            self.cancel_skin_preview();
-        }
-        // A PVC shell waiting on a dialog can also be walked away from — `:`
-        // is accepted from `Mode::Confirm` and simply abandons the action.
-        // Nothing else will ever run the suspend, so release what it holds.
-        let awaiting = matches!(self.mode, Mode::Confirm | Mode::Prompt) || self.pending.is_some();
-        if self.pvc.shell_pending && !self.pvc.active && !awaiting {
-            if matches!(self.confirm_action, Some(ConfirmAction::PvcShell { .. })) {
-                self.confirm_action = None;
-            }
-            self.after_suspend();
-        }
+        self.reconcile_overlays();
         result
     }
 
     fn handle_key_inner(&mut self, mut key: KeyInput) -> Result<()> {
-        if self.drain_confirmation() && key.action == Some(Action::Quit) {
+        let active_drain_confirm =
+            matches!(self.mode, Mode::Confirm | Mode::Prompt) && self.drain_confirmation();
+        if active_drain_confirm && key.action == Some(Action::Quit) {
             key.action = Some(Action::Back);
         }
         let drain_page = if self.mode == Mode::Drain {
@@ -176,7 +132,7 @@ impl App {
                 }
                 _ => None,
             }
-        } else if self.drain_confirmation() {
+        } else if active_drain_confirm {
             match (key.action, key.code) {
                 (Some(Action::HalfPageDown), _) => Some((true, 2)),
                 (Some(Action::HalfPageUp), _) => Some((false, 2)),
@@ -275,26 +231,6 @@ impl App {
             Mode::Dir => self.key_dir(key),
             Mode::PortForwardPicker => self.key_port_forward_picker(key),
             Mode::PluginForm => self.key_plugin_form(key),
-        }
-        // An apply preview lives only while its diff is on screen, or under
-        // overlays that eventually return to it (help over the diff, then a
-        // search over help).
-        let mut mode = self.mode;
-        let mut in_preview = false;
-        for _ in 0..4 {
-            mode = match mode {
-                Mode::Diff => {
-                    in_preview = true;
-                    break;
-                }
-                Mode::Command => self.palette_return,
-                Mode::Help => self.help_return,
-                Mode::DocFilter => self.doc_filter_return,
-                _ => break,
-            };
-        }
-        if !in_preview {
-            self.dir.preview = None;
         }
         Ok(())
     }
@@ -398,7 +334,9 @@ impl App {
     }
 
     fn open_help(&mut self) {
-        self.help_return = self.mode;
+        if self.mode != Mode::Help {
+            self.help_return = self.mode;
+        }
         self.help_filter.clear();
         self.help_scroll = 0;
         self.help_find_section = true;
@@ -738,11 +676,14 @@ impl App {
         // Dispatch leaves the view the palette was opened from behind,
         // so run the cleanup its own esc path would have done. Help can sit
         // between the palette and that view, so unwrap its return destination.
-        let source = if self.palette_return == Mode::Help {
-            self.help_return
-        } else {
-            self.palette_return
-        };
+        let mut source = self.palette_return;
+        for _ in 0..4 {
+            match source {
+                Mode::Help => source = self.help_return,
+                Mode::DocFilter => source = self.doc_filter_return,
+                _ => break,
+            }
+        }
         match source {
             Mode::Logs => self.stop_log_stream(),
             Mode::Events => self.stop_event_stream(),
@@ -750,7 +691,14 @@ impl App {
                 self.action_menu_targets.clear();
                 self.action_menu_objects.clear();
                 self.action_menu_kind = None;
+                self.action_menu_selective.clear();
                 self.action_menu_return = Mode::Table;
+            }
+            Mode::Confirm => {
+                self.clear_confirm_state(true);
+            }
+            Mode::Prompt => {
+                self.clear_prompt_state(true);
             }
             _ => {}
         }
@@ -903,7 +851,9 @@ impl App {
     /// views (detail/diff/events/logs); `palette_return` remembers where it
     /// was opened so esc goes back there.
     pub(super) fn open_palette(&mut self) {
-        self.palette_return = self.mode;
+        if self.mode != Mode::Command {
+            self.palette_return = self.mode;
+        }
         self.mode = Mode::Command;
         self.command.clear();
         self.spawn_namespace_fetch();

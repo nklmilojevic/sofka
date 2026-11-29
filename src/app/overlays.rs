@@ -255,13 +255,12 @@ impl App {
                 if self.mode == Mode::Confirm {
                     self.mode = back;
                 }
-                self.confirm_return = Mode::Table;
+                self.clear_confirm_state(true);
             }
             (Some(Action::Force), _) => {
                 if self.confirm_epoch != self.context_epoch {
-                    self.confirm_action = None;
                     self.mode = self.overlay_return();
-                    self.confirm_return = Mode::Table;
+                    self.clear_confirm_state(true);
                     self.flash_warn("context changed — action cancelled");
                     return;
                 }
@@ -366,12 +365,8 @@ impl App {
                 // A cancelled PVC shell leaves state (possibly a helper pod)
                 // that only the suspend-and-return path would have cleaned up.
                 let back = self.overlay_return();
-                let cancelled = self.confirm_action.take();
-                if matches!(cancelled, Some(ConfirmAction::PvcShell { .. })) {
-                    self.pvc_shell_cancelled();
-                }
+                let cancelled = self.clear_confirm_state(true);
                 self.mode = back;
-                self.confirm_return = Mode::Table;
                 if matches!(cancelled, Some(ConfirmAction::Authenticate { .. })) {
                     self.abandon_switch_destination();
                     // Never connected: the picker is the only useful place to be.
@@ -393,39 +388,8 @@ impl App {
                 // Most prompts start at (and return to) the table; the
                 // lookback and rename-context prompts return to the view
                 // they were opened from.
-                self.mode = if matches!(
-                    self.prompt_kind,
-                    Some(
-                        PromptKind::PortForwardRemote { .. } | PromptKind::PortForwardLocal { .. }
-                    )
-                ) {
-                    Mode::PortForwardPicker
-                } else if self.prompt_over_logs() {
-                    Mode::Logs
-                } else if self.prompt_over_contexts() {
-                    Mode::Contexts
-                } else if self.prompt_over_pvc() {
-                    Mode::PvcExplore
-                } else if self.over_dir_browser() {
-                    Mode::Dir
-                } else if self.over_argocd_view() {
-                    Mode::Argocd
-                } else if self.drain_confirmation() {
-                    Mode::Drain
-                } else if self.prompt_over_document() {
-                    Mode::Detail
-                } else {
-                    Mode::Table
-                };
-                let cancelled = self.prompt_kind.take();
-                if matches!(
-                    cancelled,
-                    Some(PromptKind::GuardConfirm { ref action, .. })
-                        if matches!(**action, ConfirmAction::PvcShell { .. })
-                ) {
-                    self.pvc_shell_cancelled();
-                }
-                self.confirm_return = Mode::Table;
+                self.mode = self.prompt_return(true);
+                self.clear_prompt_state(true);
             }
             (Some(Action::Accept), _) => {
                 let input = self.prompt_input.trim().to_string();
@@ -446,23 +410,7 @@ impl App {
                 {
                     return;
                 }
-                self.mode = if self.prompt_over_logs() {
-                    Mode::Logs
-                } else if self.prompt_over_contexts() {
-                    Mode::Contexts
-                } else if self.prompt_over_pvc() {
-                    Mode::PvcExplore
-                } else if self.over_dir_browser() {
-                    Mode::Dir
-                } else if self.over_argocd_view() {
-                    Mode::Argocd
-                } else if self.drain_confirmation() {
-                    Mode::Drain
-                } else if self.prompt_over_document() {
-                    Mode::Detail
-                } else {
-                    Mode::Table
-                };
+                self.mode = self.prompt_return(false);
                 let epoch = self.prompt_epoch;
                 let prompt = self.prompt_kind.take();
                 if let Some(ref kind) = prompt

@@ -129,9 +129,9 @@ fn parse_timeout(input: &str) -> Option<Duration> {
 impl App {
     pub fn drain_confirmation(&self) -> bool {
         matches!(self.confirm_action, Some(ConfirmAction::Drain { .. }))
-            && self.mode == Mode::Confirm
+            && self.mode_or_under_overlay(Mode::Confirm)
             || matches!(&self.prompt_kind, Some(PromptKind::GuardConfirm { action, .. }) if matches!(**action, ConfirmAction::Drain { .. }))
-                && self.mode == Mode::Prompt
+                && self.mode_or_under_overlay(Mode::Prompt)
     }
 
     pub(super) fn request_drain(&mut self) {

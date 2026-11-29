@@ -1246,21 +1246,7 @@ impl App {
             self.sync_container_picker();
         }
         self.check_resource_refresh();
-        if self.mode != Mode::Adjacent {
-            self.cancel_children();
-        }
-        let overlay = matches!(
-            self.mode,
-            Mode::PvcExplore
-                | Mode::Command
-                | Mode::Help
-                | Mode::Filter
-                | Mode::Confirm
-                | Mode::Prompt
-        );
-        if self.pvc.active && !overlay {
-            self.leave_pvc_explore();
-        }
+        self.reconcile_overlays();
         selection
     }
 

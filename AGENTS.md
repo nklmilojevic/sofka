@@ -76,7 +76,7 @@ update. Regenerate the lockfile with Cargo and commit it with the manifest chang
 - Things that must stay in sync:
   - the `enter` match in `src/app/navigation.rs` and `views::BUILTIN_DRILLS`
   - a new key or built-in command and its rows in `docs/keys.md`, the `?` help
-    text in `src/ui.rs`, and `docs/features.md`
+    text in `src/ui/help.rs`, and `docs/features.md`
   - a new config field and `docs/configuration.md`
 - Do not edit `Cargo.lock` by hand. Renovate owns dependency bumps.
 - Do not add comments or doc comments to code you are not otherwise changing.
