@@ -276,6 +276,7 @@ async fn terminal_plugin_child() {
         ..Default::default()
     }];
     let mut terminal = ratatui::init();
+    let mut termination = Termination::new().unwrap();
     let before = [
         signal_action(libc::SIGINT).unwrap(),
         signal_action(libc::SIGQUIT).unwrap(),
@@ -291,13 +292,7 @@ async fn terminal_plugin_child() {
         let Some(Suspend::Shell(argv)) = app.pending.take() else {
             panic!("plugin did not queue a terminal command: {}", app.flash);
         };
-        let result = suspend_and_run(
-            &mut terminal,
-            &argv,
-            captured,
-            &mut Termination::new().unwrap(),
-        )
-        .await;
+        let result = suspend_and_run(&mut terminal, &argv, captured, &mut termination).await;
         assert_eq!(result.is_err(), case != "exit");
         if case == "failure" {
             let error = result.unwrap_err().to_string();
@@ -448,6 +443,7 @@ async fn exec_auth_child() {
     let mut app = App::new(Cluster::fake(), tx);
     app.switch_kind("pods");
     let mut terminal = ratatui::init();
+    let mut termination = Termination::new().unwrap();
     let before = [
         signal_action(libc::SIGINT).unwrap(),
         signal_action(libc::SIGQUIT).unwrap(),
@@ -470,7 +466,7 @@ async fn exec_auth_child() {
         context,
         switch,
         false,
-        &mut Termination::new().unwrap(),
+        &mut termination,
     )
     .await;
 
@@ -665,6 +661,7 @@ async fn job_control_child() {
         toml::from_str("[keys.global]\nsuspend = 'ctrl-z'\n[keys.table]\nfaults = 'Z'\n[keys.logs]\nlog_warnings = 'Z'\n[keys.events]\nfaults = 'Z'").unwrap();
     app.keymap = crate::keymap::Keymap::compile(&config.keys).unwrap();
     let mut terminal = ratatui::init();
+    let mut termination = Termination::new().unwrap();
     let before = [
         signal_action(libc::SIGINT).unwrap(),
         signal_action(libc::SIGQUIT).unwrap(),
@@ -683,7 +680,12 @@ async fn job_control_child() {
         let Some(Suspend::Stop) = app.pending.take() else {
             panic!("suspend did not queue a stop: {}", app.flash);
         };
-        stop(&mut terminal, captured).await.unwrap();
+        assert_eq!(
+            stop(&mut terminal, captured, &mut termination)
+                .await
+                .unwrap(),
+            StopOutcome::Resumed
+        );
         assert!(!cooked(), "the resumed TUI is not in raw mode");
         for (signal, previous) in [libc::SIGINT, libc::SIGQUIT].into_iter().zip(&before) {
             assert_eq!(
@@ -700,4 +702,213 @@ async fn job_control_child() {
     }
     crossterm::execute!(io::stdout(), DisableMouseCapture).unwrap();
     ratatui::restore();
+}
+
+const SIGINT_CHILD: &str = "terminal::tests::external_sigint_child";
+
+#[test]
+fn external_sigint_resolves_termination() {
+    let mut session = Session::start_test(SIGINT_CHILD, "sigint", &[]);
+    session.expect("WAITING_SIGINT");
+    // SAFETY: Send SIGINT only to this test's isolated child process.
+    assert_eq!(
+        unsafe { libc::kill(session.child.id() as libc::pid_t, libc::SIGINT) },
+        0
+    );
+    session.expect("SIGINT_HANDLED");
+    session.finish();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn external_sigint_child() {
+    if std::env::var(CASE_ENV).as_deref() != Ok("sigint") {
+        return;
+    }
+    let mut termination = Termination::new().unwrap();
+    println!("WAITING_SIGINT");
+    io::stdout().flush().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), termination.wait())
+        .await
+        .expect("external SIGINT must resolve Termination::wait()");
+    assert!(termination.requested());
+    println!("SIGINT_HANDLED");
+    io::stdout().flush().unwrap();
+}
+
+const STOP_TERM_SHELL: &str = "terminal::tests::stop_terminated_in_background_shell";
+const STOP_TERM_CHILD: &str = "terminal::tests::stop_terminated_in_background_child";
+
+#[test]
+fn stop_in_background_exits_on_sigterm_without_restoring_terminal() {
+    let mut session = Session::start_test(STOP_TERM_SHELL, "stop-term", &[]);
+    session.expect("JOB_STOPPED");
+    let bg = session.expect("STOP_TERM_DONE");
+    assert!(
+        !bg.contains(&0x1b),
+        "terminated background job wrote escape sequences to the terminal: {}",
+        String::from_utf8_lossy(&bg)
+    );
+    session.finish();
+}
+
+#[test]
+fn stop_terminated_in_background_shell() {
+    if std::env::var(CASE_ENV).as_deref() != Ok("stop-term") {
+        return;
+    }
+    // SAFETY: Ignoring SIGTTOU lets this test shell manage foreground pgrp.
+    unsafe { libc::signal(libc::SIGTTOU, libc::SIG_IGN) };
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", STOP_TERM_CHILD, "--nocapture"])
+        .env(CASE_ENV, "stop-term");
+    // SAFETY: Only async-signal-safe calls before exec.
+    unsafe {
+        command.pre_exec(|| {
+            libc::signal(libc::SIGTTOU, libc::SIG_DFL);
+            if libc::setpgid(0, 0) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let job = command.spawn().unwrap().id() as libc::pid_t;
+    // SAFETY: Plain integers for this isolated session.
+    unsafe {
+        libc::setpgid(job, job);
+        assert_eq!(libc::tcsetpgrp(0, job), 0);
+    }
+    let mut status = 0;
+    // SAFETY: Reap stop status of our own child.
+    assert_eq!(
+        unsafe { libc::waitpid(job, &mut status, libc::WUNTRACED) },
+        job
+    );
+    assert!(libc::WIFSTOPPED(status) && libc::WSTOPSIG(status) == libc::SIGTSTP);
+    // SAFETY: Take back the terminal, resume job in background, then SIGTERM it.
+    unsafe {
+        assert_eq!(libc::tcsetpgrp(0, libc::getpgrp()), 0);
+        assert_eq!(libc::kill(-job, libc::SIGCONT), 0);
+    }
+    assert!(cooked(), "stopped TUI left terminal in raw mode");
+    println!("JOB_STOPPED");
+    io::stdout().flush().unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    // SAFETY: Send SIGTERM to the backgrounded job.
+    unsafe {
+        assert_eq!(libc::kill(job, libc::SIGTERM), 0);
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let rc = unsafe { libc::waitpid(job, &mut status, libc::WNOHANG) };
+        if rc == job {
+            assert!(
+                libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+                "backgrounded child did not exit cleanly on SIGTERM: {status}"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "backgrounded child hung in terminal::stop after SIGTERM"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(cooked(), "terminated background job altered terminal mode");
+    println!("STOP_TERM_DONE");
+    io::stdout().flush().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_terminated_in_background_child() {
+    if std::env::var(CASE_ENV).as_deref() != Ok("stop-term") {
+        return;
+    }
+    let mut terminal = ratatui::init();
+    let mut termination = Termination::new().unwrap();
+    let outcome = stop(&mut terminal, true, &mut termination).await.unwrap();
+    assert_eq!(outcome, StopOutcome::TerminatedReleased);
+    assert!(termination.requested());
+    assert!(cooked(), "stop() restored raw mode despite termination");
+}
+
+const EVENTSTREAM_CHILD: &str = "terminal::tests::eventstream_drop_child";
+
+/// Dropping `EventStream` while its background reader is actively polling the
+/// TTY prevents it from stealing keystrokes typed to a suspended child, and
+/// recreating it after `suspend_and_run` restores TUI input.
+#[test]
+fn dropping_eventstream_before_suspend_prevents_keystroke_stealing() {
+    let mut session = Session::start_test(EVENTSTREAM_CHILD, "eventstream", &[]);
+    session.expect("PLUGIN_READY");
+    session.send(b"done\n");
+    session.expect("TUI_RESUMED");
+    session.send(b"?");
+    session.expect("INPUT_OK");
+    session.expect("ALL_DONE");
+    session.finish();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn eventstream_drop_child() {
+    use futures_util::StreamExt as _;
+
+    if std::env::var(CASE_ENV).as_deref() != Ok("eventstream") {
+        return;
+    }
+    let mut terminal = ratatui::init();
+    let mut termination = Termination::new().unwrap();
+    let mut reader = Some(crossterm::event::EventStream::new());
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(1);
+    let wake = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let _ = tx.send(()).await;
+    });
+    // Poll `EventStream` in `select!` so its background reader thread enters
+    // `poll_internal` on the PTY, then cancel it via `rx.recv()`.
+    tokio::select! {
+        _ = async { reader.as_mut().unwrap().next().await } => panic!("unexpected early key"),
+        _ = rx.recv() => {}
+    }
+    wake.await.unwrap();
+    // Drop `EventStream` and synchronize with crossterm's reader lock before
+    // suspending for the interactive child.
+    stop_event_stream(&mut reader);
+
+    let exe = std::env::current_exe().unwrap();
+    // `terminal_plugin_command` reads `"done\n"` from stdin when CASE_ENV == "exit".
+    let argv = [
+        "sh".to_string(),
+        "-c".to_string(),
+        format!(
+            "SOFKA_TERMINAL_TEST_CASE=exit \"{}\" --exact {} --nocapture",
+            exe.display(),
+            COMMAND_TEST
+        ),
+    ];
+    suspend_and_run(&mut terminal, &argv, false, &mut termination)
+        .await
+        .unwrap();
+
+    // Recreate `EventStream` and confirm TUI key input works again.
+    let mut reader = crossterm::event::EventStream::new();
+    println!("TUI_RESUMED");
+    io::stdout().flush().unwrap();
+    let got_help = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(Ok(event)) = reader.next().await {
+            if let Event::Key(key) = event
+                && key.code == KeyCode::Char('?')
+            {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap();
+    assert!(got_help);
+    println!("INPUT_OK");
+    drop(reader);
+    ratatui::restore();
+    println!("ALL_DONE");
 }

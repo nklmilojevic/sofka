@@ -348,6 +348,7 @@ pub enum Msg {
         generation: u64,
         claim: StatusClaim,
         copied: bool,
+        osc52: Option<String>,
         success: String,
         failure: String,
     },

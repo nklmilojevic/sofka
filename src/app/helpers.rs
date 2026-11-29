@@ -862,17 +862,47 @@ pub(super) fn list_page(state: &mut ListState, len: usize, rows: usize, down: bo
     state.select(Some(next));
 }
 
+/// Maximum raw clipboard payload for OSC 52 (`74_994` raw bytes = `99_992`
+/// base64 bytes, so `\x1b]52;c;<b64>\x07` stays within the 100 KB terminal
+/// OSC limit).
+pub(super) const OSC52_MAX_BYTES: usize = 74_994;
+
+const CLIPBOARD_TOOL_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(not(test))]
+const BROWSER_OPEN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Outcome of a background clipboard write. When local OS tools are unavailable
+/// and OSC 52 is used, the escape sequence is returned to the main loop via
+/// `Msg::ClipboardCopied` instead of writing concurrently to `/dev/tty`.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct ClipboardOutcome {
+    pub copied: bool,
+    pub osc52: Option<String>,
+}
+
+pub(super) fn should_use_clip_exe(is_windows: bool, wsl_interop: bool, wsl_distro: bool) -> bool {
+    is_windows || wsl_interop || wsl_distro
+}
+
 /// Copy text to the system clipboard via the first available OS tool, falling
-/// back to OSC 52 for remote terminals where local clipboard tools are absent.
-pub(super) fn copy_to_clipboard(text: &str) -> bool {
-    if std::env::var_os("WSL_INTEROP").is_some() || std::env::var_os("WSL_DISTRO_NAME").is_some() {
+/// back to an OSC 52 sequence for the main terminal loop when local clipboard
+/// tools are absent.
+pub(super) fn copy_to_clipboard(text: &str) -> ClipboardOutcome {
+    if should_use_clip_exe(
+        cfg!(windows),
+        std::env::var_os("WSL_INTEROP").is_some(),
+        std::env::var_os("WSL_DISTRO_NAME").is_some(),
+    ) {
         // Use a BOM and UTF-16LE so clip.exe does not use the Windows code page.
         let input: Vec<u8> = std::iter::once(0xfeff)
             .chain(text.encode_utf16())
             .flat_map(u16::to_le_bytes)
             .collect();
         if copy_with_tool("clip.exe", &[], &input) {
-            return true;
+            return ClipboardOutcome {
+                copied: true,
+                osc52: None,
+            };
         }
     }
     let candidates: &[(&str, &[&str])] = &[
@@ -883,43 +913,206 @@ pub(super) fn copy_to_clipboard(text: &str) -> bool {
     ];
     for (cmd, args) in candidates {
         if copy_with_tool(cmd, args, text.as_bytes()) {
-            return true;
+            return ClipboardOutcome {
+                copied: true,
+                osc52: None,
+            };
         }
     }
-    copy_to_clipboard_osc52(text)
+    match try_osc52_sequence(text) {
+        Some(seq) => ClipboardOutcome {
+            copied: true,
+            osc52: Some(seq),
+        },
+        None => ClipboardOutcome::default(),
+    }
 }
 
-/// Open `url` with the desktop's opener. Over SSH the opener would run on
-/// the remote host, so this reports `false` there.
-#[cfg(not(test))]
-pub(super) fn open_in_browser(url: &str) -> bool {
-    use std::process::{Command, Stdio};
+/// Validate that `url` is a strict `http://` or `https://` URL with a valid
+/// host/port and no control characters, bidi controls, or userinfo, and
+/// percent-encode RFC 3986-disallowed characters (such as spaces, quotes,
+/// braces, pipes, or backslashes in Kibana/Grafana/JSON query templates) in
+/// the path/query/fragment before passing the argument to an OS URL opener.
+pub(super) fn prepare_browser_url(url: &str) -> Option<String> {
+    let (scheme, rest) = if let Some(rest) = url.strip_prefix("http://") {
+        ("http://", rest)
+    } else {
+        ("https://", url.strip_prefix("https://")?)
+    };
+    if url
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+    {
+        return None;
+    }
+    let (authority, tail) = match rest.find(['/', '?', '#']) {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    if authority.is_empty()
+        || authority.contains(['@', ';', ','])
+        || authority.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    let valid_port = |port: &str| {
+        !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()
+    };
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let (ipv6, port_part) = after_open.split_once(']')?;
+        if ipv6.parse::<std::net::Ipv6Addr>().is_err() {
+            return None;
+        }
+        if !port_part.is_empty() && !port_part.strip_prefix(':').is_some_and(valid_port) {
+            return None;
+        }
+    } else {
+        let (host, port) = match authority.rsplit_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        };
+        if let Some(port) = port
+            && !valid_port(port)
+        {
+            return None;
+        }
+        if host.is_empty()
+            || host.starts_with(['-', '.'])
+            || !host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+        {
+            return None;
+        }
+    }
 
+    let mut out = String::with_capacity(url.len());
+    out.push_str(scheme);
+    out.push_str(authority);
+    encode_browser_url_tail(tail, &mut out);
+    Some(out)
+}
+
+/// Percent-encode bytes outside the RFC 3986 path/query/fragment character set
+/// while preserving valid percent-escapes (`%XX`) and RFC 3986 delimiters
+/// (`unreserved`, `sub-delims` including `'`, `:`, `@`, `/`, `?`, `#`).
+fn encode_browser_url_tail(tail: &str, out: &mut String) {
+    use std::fmt::Write as _;
+
+    let bytes = tail.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
+            out.push('%');
+            out.push(bytes[i + 1] as char);
+            out.push(bytes[i + 2] as char);
+            i += 3;
+            continue;
+        }
+        if is_rfc3986_tail_byte(b) {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+        i += 1;
+    }
+}
+
+fn is_rfc3986_tail_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'-' | b'.'
+                | b'_'
+                | b'~'
+                | b'!'
+                | b'$'
+                | b'&'
+                | b'\''
+                | b'('
+                | b')'
+                | b'*'
+                | b'+'
+                | b','
+                | b';'
+                | b'='
+                | b':'
+                | b'@'
+                | b'/'
+                | b'?'
+                | b'#'
+        )
+}
+
+#[cfg(test)]
+pub(super) fn valid_browser_url(url: &str) -> bool {
+    prepare_browser_url(url).is_some()
+}
+
+/// Open `url` with the desktop's opener without blocking the UI thread. Over
+/// SSH the opener would run on the remote host, so this reports `false` there.
+#[cfg(not(test))]
+pub(super) async fn open_in_browser_async(url: &str) -> bool {
+    use std::process::Stdio;
+
+    let Some(safe_url) = prepare_browser_url(url) else {
+        return false;
+    };
     if std::env::var_os("SSH_CONNECTION").is_some() || std::env::var_os("SSH_TTY").is_some() {
         return false;
     }
     let mut command = if cfg!(target_os = "macos") {
-        Command::new("open")
+        tokio::process::Command::new("open")
     } else if cfg!(windows) {
         // `cmd /c start` would split the URL at `&`.
-        let mut command = Command::new("rundll32");
+        let mut command = tokio::process::Command::new("rundll32");
         command.arg("url.dll,FileProtocolHandler");
         command
     } else {
-        Command::new("xdg-open")
+        tokio::process::Command::new("xdg-open")
     };
-    command
-        .arg(url)
+    let Ok(mut child) = command
+        .arg(&safe_url)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+        .spawn()
+    else {
+        return false;
+    };
+    match tokio::time::timeout(BROWSER_OPEN_TIMEOUT, child.wait()).await {
+        Ok(Ok(status)) => status.success(),
+        Ok(Err(_)) => false,
+        // Some desktop openers (e.g. `xdg-open` launching a new browser) stay
+        // alive until the browser closes; reap asynchronously without killing
+        // the browser or wedging the task.
+        Err(_) => {
+            tokio::spawn(async move {
+                let _ = child.wait().await;
+            });
+            true
+        }
+    }
 }
 
 fn copy_with_tool(cmd: &str, args: &[&str], input: &[u8]) -> bool {
+    copy_with_tool_timeout(cmd, args, input, CLIPBOARD_TOOL_TIMEOUT)
+}
+
+pub(super) fn copy_with_tool_timeout(
+    cmd: &str,
+    args: &[&str],
+    input: &[u8],
+    timeout: Duration,
+) -> bool {
     use std::io::Write;
     use std::process::{Command, Stdio};
+    use std::time::Instant;
 
     let Ok(mut child) = Command::new(cmd)
         .args(args)
@@ -930,32 +1123,67 @@ fn copy_with_tool(cmd: &str, args: &[&str], input: &[u8]) -> bool {
     else {
         return false;
     };
-    // Close stdin before waiting. Both the write and the process must succeed.
-    let wrote = child
-        .stdin
-        .take()
-        .map(|mut stdin| stdin.write_all(input).is_ok())
-        .unwrap_or(false);
-    let ok = child.wait().map(|s| s.success()).unwrap_or(false);
-    wrote && ok
-}
-
-pub(super) fn copy_to_clipboard_osc52(text: &str) -> bool {
-    use std::fs::OpenOptions;
-    use std::io::{Write, stdout};
-
-    let sequence = osc52_sequence(text);
-    if let Ok(mut tty) = OpenOptions::new().write(true).open("/dev/tty") {
-        return tty
-            .write_all(sequence.as_bytes())
-            .and_then(|_| tty.flush())
-            .is_ok();
+    let Some(mut stdin) = child.stdin.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return false;
+    };
+    // Write stdin on a helper thread so a clipboard tool that stops reading
+    // cannot block the caller past `timeout`. Killing `child` on timeout
+    // closes the read end of the pipe and unblocks `write_all` with EPIPE.
+    let (wrote_tx, wrote_rx) = std::sync::mpsc::sync_channel(1);
+    let payload = input.to_vec();
+    if std::thread::Builder::new()
+        .name("sofka-clipboard-stdin".into())
+        .spawn(move || {
+            let ok = stdin.write_all(&payload).is_ok();
+            drop(stdin);
+            let _ = wrote_tx.send(ok);
+        })
+        .is_err()
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        return false;
     }
 
-    let mut out = stdout();
-    out.write_all(sequence.as_bytes())
-        .and_then(|_| out.flush())
-        .is_ok()
+    let deadline = Instant::now() + timeout;
+    let mut poll_ms = 1u64;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                let wait = Duration::from_millis(poll_ms).min(deadline - now);
+                std::thread::sleep(wait);
+                poll_ms = (poll_ms * 2).min(10);
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let Some(status) = status else {
+        return false;
+    };
+    let wrote = wrote_rx
+        .recv_timeout(Duration::from_millis(100))
+        .unwrap_or(false);
+    wrote && status.success()
+}
+
+pub(super) fn try_osc52_sequence(text: &str) -> Option<String> {
+    if text.len() > OSC52_MAX_BYTES {
+        return None;
+    }
+    Some(osc52_sequence(text))
 }
 
 pub(super) fn osc52_sequence(text: &str) -> String {

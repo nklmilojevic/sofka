@@ -22,9 +22,9 @@ use std::fmt::{Display, Write as _};
 use std::fs::{File, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use k8s_openapi::jiff::Timestamp;
@@ -132,19 +132,21 @@ fn resolve_level_from(configured: &str, env: Option<&str>) -> (Level, Option<Str
 
 enum Entry {
     Line(String),
-    /// Drain-and-flush marker; the acknowledgement is what [`shutdown`] waits
-    /// on, bounded by [`SHUTDOWN_GRACE`].
-    Flush(SyncSender<()>),
+    /// Out-of-band wakeup so [`shutdown`] still flushes when the bounded queue
+    /// is full and cannot accept an inline flush marker.
+    Wake,
 }
 
 struct Sink {
     tx: SyncSender<Entry>,
+    pending_flushes: Arc<Mutex<Vec<SyncSender<()>>>>,
     path: PathBuf,
     written: AtomicU64,
     dropped: AtomicU64,
 }
 
 static SINK: OnceLock<Sink> = OnceLock::new();
+static INIT_LOCK: Mutex<()> = Mutex::new(());
 
 /// Start logging at `level`, appending to `path` and rotating it at
 /// `max_bytes`. A no-op at `Level::Off` — no file is created and no thread is
@@ -153,6 +155,12 @@ static SINK: OnceLock<Sink> = OnceLock::new();
 /// Called once, from startup. A second call is ignored (the first sink stays),
 /// which keeps the "one log file per process" invariant that rotation assumes.
 pub fn init(level: Level, path: PathBuf, max_bytes: u64) -> Result<(), String> {
+    let _guard = INIT_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if SINK.get().is_some() {
+        return Ok(());
+    }
     if level == Level::Off {
         LEVEL.store(Level::Off as u8, Ordering::Relaxed);
         return Ok(());
@@ -160,12 +168,15 @@ pub fn init(level: Level, path: PathBuf, max_bytes: u64) -> Result<(), String> {
     let mut writer = Writer::open(&path, max_bytes)
         .map_err(|e| format!("opening log file {}: {e}", path.display()))?;
     let (tx, rx) = sync_channel(QUEUE_DEPTH);
+    let pending_flushes = Arc::new(Mutex::new(Vec::new()));
+    let worker_flushes = Arc::clone(&pending_flushes);
     std::thread::Builder::new()
         .name("sofka-log".into())
-        .spawn(move || run_writer(&mut writer, rx))
+        .spawn(move || run_writer(&mut writer, rx, &worker_flushes))
         .map_err(|e| format!("starting log writer: {e}"))?;
     let _ = SINK.set(Sink {
         tx,
+        pending_flushes,
         path,
         written: AtomicU64::new(0),
         dropped: AtomicU64::new(0),
@@ -179,10 +190,23 @@ pub fn init(level: Level, path: PathBuf, max_bytes: u64) -> Result<(), String> {
 pub fn shutdown() {
     LEVEL.store(Level::Off as u8, Ordering::Relaxed);
     let Some(sink) = SINK.get() else { return };
+    let _ = flush_sink(sink, SHUTDOWN_GRACE);
+}
+
+fn flush_sink(sink: &Sink, grace: Duration) -> bool {
     let (ack_tx, ack_rx) = sync_channel(1);
-    if sink.tx.try_send(Entry::Flush(ack_tx)).is_ok() {
-        let _ = ack_rx.recv_timeout(SHUTDOWN_GRACE);
+    {
+        let mut pending = sink
+            .pending_flushes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pending.push(ack_tx);
     }
+    // Wake the writer thread if it is parked in `rx.recv()`. If the queue is
+    // full, the writer is already awake draining buffered lines and will signal
+    // `pending_flushes` once the queue drains.
+    let _ = sink.tx.try_send(Entry::Wake);
+    ack_rx.recv_timeout(grace).is_ok()
 }
 
 /// What the diagnostics view reports about logging.
@@ -246,13 +270,19 @@ fn format_line(level: Level, event: &str, fields: &[(&str, &dyn Display)]) -> St
     line
 }
 
-/// Append one redacted, logfmt-quoted value.
+fn is_bidi_control(c: char) -> bool {
+    matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Append one redacted, logfmt-quoted value. Control characters and
+/// bidirectional formatting controls are always escaped so viewing the log
+/// cannot inject terminal escape sequences or fake log lines.
 fn push_value(out: &mut String, raw: &str) {
     let value = crate::redact::text(raw);
     let plain = !value.is_empty()
         && !value
-            .bytes()
-            .any(|b| b <= b' ' || matches!(b, b'"' | b'=' | b'\\'));
+            .chars()
+            .any(|c| c.is_control() || is_bidi_control(c) || matches!(c, ' ' | '"' | '=' | '\\'));
     if plain {
         out.push_str(&value);
         return;
@@ -265,6 +295,9 @@ fn push_value(out: &mut String, raw: &str) {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            c if c.is_control() || is_bidi_control(c) => {
+                let _ = write!(out, "\\u{{{:04x}}}", c as u32);
+            }
             c => out.push(c),
         }
     }
@@ -281,18 +314,26 @@ pub(crate) struct Writer {
     size: u64,
 }
 
+fn open_append_private(path: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
 impl Writer {
     pub(crate) fn open(path: &Path, max_bytes: u64) -> std::io::Result<Self> {
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
         let mut lock_path = path.as_os_str().to_owned();
         lock_path.push(".lock");
-        let lock = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(PathBuf::from(lock_path))?;
-        let file = OpenOptions::new().create(true).append(true).open(path)?;
+        let lock = open_append_private(&PathBuf::from(lock_path))?;
+        let file = open_append_private(path)?;
         let size = file.metadata().map(|m| m.len()).unwrap_or(0);
         Ok(Self {
             path: path.to_path_buf(),
@@ -313,10 +354,7 @@ impl Writer {
 
     fn write_locked(&mut self, line: &str) -> std::io::Result<()> {
         // Another session can have replaced the file since the previous line.
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)?;
+        let file = open_append_private(&self.path)?;
         self.size = file.metadata()?.len();
         self.file = file;
         if self.size + line.len() as u64 > self.max_bytes && self.size > 0 {
@@ -336,10 +374,7 @@ impl Writer {
         let mut rotated = self.path.clone().into_os_string();
         rotated.push(".1");
         std::fs::rename(&self.path, PathBuf::from(rotated))?;
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)?;
+        let file = open_append_private(&self.path)?;
         self.file = file;
         self.size = 0;
         Ok(())
@@ -348,30 +383,45 @@ impl Writer {
 
 /// Drain the queue on the writer thread. Each line is flushed while the
 /// rotation lock is held, so other sessions see its size before they write.
-fn run_writer(writer: &mut Writer, rx: Receiver<Entry>) {
+fn run_writer(
+    writer: &mut Writer,
+    rx: Receiver<Entry>,
+    pending_flushes: &Mutex<Vec<SyncSender<()>>>,
+) {
     while let Ok(entry) = rx.recv() {
-        let mut ack = handle(writer, entry);
+        handle(writer, entry);
         while let Ok(entry) = rx.try_recv() {
-            ack = handle(writer, entry).or(ack);
+            handle(writer, entry);
         }
         let _ = writer.file.flush();
-        if let Some(ack) = ack {
+        let waiters: Vec<_> = {
+            let mut pending = pending_flushes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut *pending)
+        };
+        for ack in waiters {
             let _ = ack.try_send(());
         }
     }
     let _ = writer.file.flush();
+    let mut pending = pending_flushes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for ack in pending.drain(..) {
+        let _ = ack.try_send(());
+    }
 }
 
-fn handle(writer: &mut Writer, entry: Entry) -> Option<SyncSender<()>> {
+fn handle(writer: &mut Writer, entry: Entry) {
     match entry {
         // A write error is unreportable from here (the UI owns the screen and
         // the log is what would have carried the news). Dropping is correct:
         // the next line retries, and `:info` shows the file's line count.
         Entry::Line(line) => {
             let _ = writer.write(&line);
-            None
         }
-        Entry::Flush(ack) => Some(ack),
+        Entry::Wake => {}
     }
 }
 
@@ -607,6 +657,121 @@ mod tests {
         // Reopening appends rather than truncating, and picks the size back up.
         let reopened = Writer::open(&path, 64).expect("reopen");
         assert_eq!(reopened.size, current.len() as u64);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn push_value_escapes_control_and_bidi_characters() {
+        let out = format_line(
+            Level::Warn,
+            "watch.error",
+            &[("msg", &"bad\x1b[31m\r\n\t\0\x07\x7f\u{009b}\u{202e}end")],
+        );
+        assert_eq!(out.lines().count(), 1, "{out}");
+        assert!(!out.contains('\x1b'), "{out}");
+        assert!(!out.contains('\r'), "{out}");
+        assert!(!out.contains('\0'), "{out}");
+        assert!(!out.contains('\x07'), "{out}");
+        assert!(!out.contains('\x7f'), "{out}");
+        assert!(!out.contains('\u{009b}'), "{out}");
+        assert!(!out.contains('\u{202e}'), "{out}");
+        assert!(
+            out.contains(
+                r#"msg="bad\u{001b}[31m\r\n\t\u{0000}\u{0007}\u{007f}\u{009b}\u{202e}end""#
+            ),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn flush_sink_drains_full_queue_and_respects_grace() {
+        let dir = std::env::temp_dir().join(format!(
+            "sofka-applog-full-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = dir.join("sofka.log");
+        let mut writer = Writer::open(&path, 1024 * 1024).unwrap();
+        let (tx, rx) = sync_channel(2);
+        let pending_flushes = Arc::new(Mutex::new(Vec::new()));
+        let worker_flushes = Arc::clone(&pending_flushes);
+        let (gate_tx, gate_rx) = sync_channel::<()>(1);
+        let sink = Sink {
+            tx,
+            pending_flushes,
+            path: path.clone(),
+            written: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
+        };
+        // Fill the bounded queue to capacity BEFORE the writer starts draining.
+        sink.tx.try_send(Entry::Line("first\n".into())).unwrap();
+        sink.tx.try_send(Entry::Line("second\n".into())).unwrap();
+        assert!(sink.tx.try_send(Entry::Wake).is_err(), "queue must be full");
+
+        let handle = std::thread::spawn(move || {
+            let _ = gate_rx.recv();
+            run_writer(&mut writer, rx, &worker_flushes);
+        });
+        // While blocked behind the gate, flush_sink returns false at the grace bound.
+        assert!(!flush_sink(&sink, Duration::from_millis(30)));
+        // Release the writer while the queue is still full: flush_sink must wait
+        // for both lines to hit disk instead of giving up on TrySendError::Full.
+        let _ = gate_tx.send(());
+        assert!(flush_sink(&sink, Duration::from_secs(2)));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "first\nsecond\n");
+        drop(sink);
+        handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn second_init_is_ignored_without_creating_a_second_file() {
+        const CHILD_ENV: &str = "SOFKA_APPLOG_DOUBLE_INIT_CHILD";
+        if let Ok(dir) = std::env::var(CHILD_ENV) {
+            let dir = PathBuf::from(dir);
+            let first = dir.join("first.log");
+            let second = dir.join("second.log");
+            init(Level::Info, first.clone(), 1024 * 1024).unwrap();
+            init(Level::Debug, second.clone(), 1024 * 1024).unwrap();
+            assert_eq!(level(), Level::Info);
+            assert_eq!(status().path.as_deref(), Some(first.as_path()));
+            assert!(
+                !second.exists(),
+                "second init must not create a second log file"
+            );
+            emit(Level::Info, "hello", &[("k", &"v")]);
+            shutdown();
+            let text = std::fs::read_to_string(&first).unwrap();
+            assert!(text.contains("event=hello k=v"), "{text}");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "sofka-applog-double-init-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "applog::tests::second_init_is_ignored_without_creating_a_second_file",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, &dir)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

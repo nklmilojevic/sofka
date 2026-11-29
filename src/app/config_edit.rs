@@ -48,11 +48,33 @@ fn editable_file(dir: &Path) -> Result<PathBuf, String> {
     };
     match path.symlink_metadata() {
         Ok(meta) if meta.file_type().is_symlink() => Err(managed()),
-        Ok(_) => match std::fs::OpenOptions::new().write(true).open(&path) {
-            Ok(_) => Ok(path),
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Err(managed()),
-            Err(e) => Err(format!("{}: {e}", path.display())),
-        },
+        Ok(meta) if !meta.file_type().is_file() => {
+            Err(format!("{} is not a regular file", path.display()))
+        }
+        Ok(_) => {
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            }
+            match options.open(&path) {
+                Ok(file) => {
+                    let meta = file
+                        .metadata()
+                        .map_err(|e| format!("{}: {e}", path.display()))?;
+                    if !meta.is_file() {
+                        return Err(format!("{} is not a regular file", path.display()));
+                    }
+                    Ok(path)
+                }
+                #[cfg(unix)]
+                Err(e) if e.raw_os_error() == Some(libc::ELOOP) => Err(managed()),
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Err(managed()),
+                Err(e) => Err(format!("{}: {e}", path.display())),
+            }
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             std::fs::create_dir_all(dir)
                 .and_then(|()| create_private(&path, ""))
@@ -196,5 +218,57 @@ mod tests {
         assert_eq!(Level::parse("cluster"), Some(Level::Cluster));
         assert_eq!(Level::parse("context"), Some(Level::Context));
         assert_eq!(Level::parse("ctx"), None);
+    }
+
+    #[test]
+    fn editable_file_rejects_directories_symlinks_and_fifos() {
+        let dir = std::env::temp_dir().join(format!(
+            "sofka-config-edit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+
+        // Directory at config.toml is rejected as non-regular.
+        let dir_case = dir.join("dir-case");
+        std::fs::create_dir_all(dir_case.join("config.toml")).unwrap();
+        let err = editable_file(&dir_case).unwrap_err();
+        assert!(err.contains("not a regular file"), "{err}");
+
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt as _;
+            use std::os::unix::fs::symlink;
+
+            // Symlink is rejected as managed.
+            let link_case = dir.join("link-case");
+            std::fs::create_dir_all(&link_case).unwrap();
+            let real = dir.join("real.toml");
+            std::fs::write(&real, "").unwrap();
+            symlink(&real, link_case.join("config.toml")).unwrap();
+            let err = editable_file(&link_case).unwrap_err();
+            assert!(err.contains("managed"), "{err}");
+
+            // FIFO (named pipe) must fail immediately without blocking.
+            let fifo_case = dir.join("fifo-case");
+            std::fs::create_dir_all(&fifo_case).unwrap();
+            let fifo = fifo_case.join("config.toml");
+            let cpath = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+            // SAFETY: valid NUL-terminated path for creating a test FIFO.
+            assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
+            let err = editable_file(&fifo_case).unwrap_err();
+            assert!(err.contains("not a regular file"), "{err}");
+        }
+
+        // Missing file creates a regular writable file; reopening succeeds.
+        let ok_case = dir.join("ok-case");
+        let created = editable_file(&ok_case).unwrap();
+        assert!(created.is_file());
+        assert_eq!(editable_file(&ok_case).unwrap(), created);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

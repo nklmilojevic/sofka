@@ -1279,31 +1279,42 @@ impl App {
     /// Open `url` in the browser. Without one (over SSH, or no opener), copy
     /// it to the clipboard, and show it when that fails too.
     fn open_url(&mut self, url: String) {
+        let Some(safe_url) = prepare_browser_url(&url) else {
+            self.flash_warn("refusing to open invalid log link URL");
+            return;
+        };
         #[cfg(test)]
-        self.opened_links.push(url);
+        self.opened_links.push(safe_url);
         #[cfg(not(test))]
         {
             let claim = self.claim_status("opening logs in the browser…");
             let tx = self.tx.clone();
             let generation = self.generation;
             tokio::spawn(async move {
-                let failure = format!("log link: {url}");
-                let (copied, success) = tokio::task::spawn_blocking(move || {
-                    if open_in_browser(&url) {
-                        (true, "opened logs in the browser".to_string())
-                    } else if copy_to_clipboard(&url) {
-                        (true, format!("no browser, copied log link: {url}"))
+                let failure = format!("log link: {safe_url}");
+                let (copied, osc52, success) = if open_in_browser_async(&safe_url).await {
+                    (true, None, "opened logs in the browser".to_string())
+                } else {
+                    let clip_url = safe_url.clone();
+                    let outcome = tokio::task::spawn_blocking(move || copy_to_clipboard(&clip_url))
+                        .await
+                        .unwrap_or_default();
+                    if outcome.copied {
+                        (
+                            true,
+                            outcome.osc52,
+                            format!("no browser, copied log link: {safe_url}"),
+                        )
                     } else {
-                        (false, String::new())
+                        (false, None, String::new())
                     }
-                })
-                .await
-                .unwrap_or((false, String::new()));
+                };
                 let _ = tx
                     .send(Msg::ClipboardCopied {
                         generation,
                         claim,
                         copied,
+                        osc52,
                         success,
                         failure,
                     })

@@ -2222,10 +2222,14 @@ impl App {
                 generation,
                 claim,
                 copied,
+                osc52,
                 success,
                 failure,
             } if generation == self.generation => {
                 if copied {
+                    if let Some(seq) = osc52 {
+                        self.pending_osc52 = Some(seq);
+                    }
                     self.set_claimed_status(claim, success, false);
                 } else {
                     self.set_claimed_status(claim, failure, true);

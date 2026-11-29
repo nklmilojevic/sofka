@@ -38,6 +38,7 @@ mod rediscovery;
 mod restart;
 mod resume;
 mod rollout;
+mod runtime_terminal;
 mod save;
 mod scale;
 mod server_table;
@@ -7993,6 +7994,7 @@ async fn every_async_result_is_scoped_to_its_own_operation() {
         generation: app.generation,
         claim: find,
         copied: true,
+        osc52: None,
         success: "copied 12 log lines".into(),
         failure: "no clipboard target".into(),
     });
@@ -10840,6 +10842,7 @@ async fn stale_clipboard_result_is_dropped() {
         generation: stale,
         claim,
         copied: false,
+        osc52: None,
         success: "copied stale".into(),
         failure: "stale failed".into(),
     });
@@ -10850,6 +10853,7 @@ async fn stale_clipboard_result_is_dropped() {
         generation: app.generation,
         claim,
         copied: true,
+        osc52: None,
         success: "copied current".into(),
         failure: "current failed".into(),
     });

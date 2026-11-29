@@ -194,7 +194,7 @@ async fn run_exec_plugin(exec: &ExecConfig) -> std::result::Result<ExecResult, E
     }
 
     #[cfg(unix)]
-    {
+    if crate::k8s::should_detach_exec_plugins() {
         // Detach from any controlling terminal so plugins attempting to open
         // /dev/tty (e.g. AWS CLI MFA prompts) fail immediately instead of
         // hanging behind the TUI.

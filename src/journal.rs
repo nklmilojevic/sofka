@@ -32,13 +32,16 @@ impl Sink {
                 let mut writer = None;
                 for line in rx {
                     let result = (|| {
-                        if writer.is_none() {
-                            writer = Some(crate::applog::Writer::open(&path, max_bytes)?);
-                        }
-                        writer.as_mut().unwrap().write(&line)
+                        let w = match &mut writer {
+                            Some(w) => w,
+                            None => writer.insert(crate::applog::Writer::open(&path, max_bytes)?),
+                        };
+                        w.write(&line)
                     })();
                     if let Err(e) = result {
-                        *worker_error.lock().unwrap() = Some(format!(
+                        *worker_error
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(format!(
                             "journal entry not saved: {}",
                             crate::redact::text(&e.to_string())
                         ));
@@ -56,7 +59,10 @@ impl Sink {
     }
 
     fn take_error(&self) -> Option<String> {
-        self.error.lock().unwrap().take()
+        self.error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
     }
 }
 
@@ -64,7 +70,10 @@ impl Drop for Sink {
     fn drop(&mut self) {
         self.tx.take();
         if self.done.recv_timeout(Duration::from_millis(300)).is_err() {
-            *self.error.lock().unwrap() =
+            *self
+                .error
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
                 Some("journal shutdown timed out; some entries may not be saved".into());
         }
     }
@@ -94,13 +103,14 @@ pub struct Journal {
 
 impl Journal {
     pub fn configure(&mut self, cfg: &JournalConfig) -> Result<(), String> {
-        if let Some(error) = self.shutdown() {
-            return Err(error);
-        }
+        let shutdown_error = self.shutdown();
         if cfg.enabled {
             self.sink = Some(Sink::new(cfg)?);
         }
-        Ok(())
+        match shutdown_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     pub fn take_error(&self) -> Option<String> {
@@ -111,7 +121,10 @@ impl Journal {
         let sink = self.sink.take()?;
         let error = sink.error.clone();
         drop(sink);
-        error.lock().unwrap().take()
+        error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
     }
 
     /// Record an action. Callers pass only identifiers — never secret input or
@@ -124,15 +137,16 @@ impl Journal {
             action = action,
             target = target
         );
+        let now = Timestamp::now();
         let entry = Entry {
-            at: Timestamp::now().as_second(),
+            at: now.as_second(),
             context: context.to_string(),
             action,
             target,
         };
         if let Some(sink) = &self.sink {
             let line = serde_json::json!({
-                "at": Timestamp::from_second(entry.at).unwrap().to_string(),
+                "at": now.to_string(),
                 "context": crate::redact::text(&entry.context),
                 "action": crate::redact::text(&entry.action),
                 "target": crate::redact::text(&entry.target),
@@ -140,10 +154,16 @@ impl Journal {
             .to_string()
                 + "\n";
             if line.len() as u64 > sink.max_bytes {
-                *sink.error.lock().unwrap() =
+                *sink
+                    .error
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
                     Some("journal entry not saved: entry exceeds the file size limit".into());
-            } else if sink.tx.as_ref().unwrap().try_send(line).is_err() {
-                *sink.error.lock().unwrap() =
+            } else if sink.tx.as_ref().is_none_or(|tx| tx.try_send(line).is_err()) {
+                *sink
+                    .error
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
                     Some("journal entry not saved: writer queue is full or closed".into());
             }
         }
@@ -302,5 +322,71 @@ mod tests {
     fn empty_journal_says_so() {
         let j = Journal::default();
         assert!(j.lines().iter().any(|l| l.contains("no actions recorded")));
+    }
+
+    #[test]
+    fn configure_disables_active_sink_and_reconfigures_after_error() {
+        let cfg1 = test_config("reconfigure-1");
+        let cfg2 = test_config("reconfigure-2");
+        let mut journal = Journal::default();
+        journal.configure(&cfg1).unwrap();
+        journal.record("prod", "delete", "pods/a");
+        // Trigger a sink error (oversized entry) before reconfiguring.
+        journal.record("prod", "edit", "x".repeat(cfg1.max_bytes() as usize));
+
+        // Reconfiguring to a new enabled journal must install the new sink even
+        // while reporting the previous sink's error.
+        let err = journal.configure(&cfg2).unwrap_err();
+        assert!(err.contains("exceeds the file size limit"), "{err}");
+        journal.record("prod", "scale", "deployments/api");
+
+        // Disabling journaling flushes and stops writing to disk.
+        let disabled = JournalConfig {
+            enabled: false,
+            file: cfg2.file.clone(),
+            max_size_mb: 0,
+        };
+        assert!(journal.configure(&disabled).is_ok());
+        journal.record("prod", "delete", "pods/after-disable");
+        assert!(journal.shutdown().is_none());
+
+        let text2 = std::fs::read_to_string(cfg2.path()).unwrap();
+        assert!(text2.contains("deployments/api"), "{text2}");
+        assert!(
+            !text2.contains("after-disable"),
+            "disabled journal must not write to disk: {text2}"
+        );
+        let _ = std::fs::remove_dir_all(cfg1.path().parent().unwrap());
+        let _ = std::fs::remove_dir_all(cfg2.path().parent().unwrap());
+    }
+
+    #[test]
+    fn poisoned_sink_mutex_does_not_panic_on_drop() {
+        let (tx, _rx) = mpsc::sync_channel::<String>(1);
+        let (_done_tx, done) = mpsc::channel::<()>();
+        let error = Arc::new(Mutex::new(None));
+        let poisoned = Arc::clone(&error);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned.lock().unwrap();
+            panic!("poison mutex intentionally");
+        })
+        .join();
+        assert!(error.is_poisoned());
+        let sink = Sink {
+            tx: Some(tx),
+            done,
+            error: Arc::clone(&error),
+            max_bytes: 1024,
+        };
+        // Dropping while `_done_tx` stays alive hits the timeout error path
+        // inside `Sink::drop` and must recover from the poisoned mutex cleanly.
+        drop(sink);
+        assert!(
+            error
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_deref()
+                .is_some_and(|e| e.contains("timed out"))
+        );
     }
 }

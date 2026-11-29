@@ -49,7 +49,10 @@ pub(super) struct SecretEdit {
 impl Drop for SecretEdit {
     fn drop(&mut self) {
         // Windows cannot remove a directory holding an open file.
-        drop(self.lock.take());
+        if let Some(lock) = self.lock.take() {
+            let _ = lock.unlock();
+            drop(lock);
+        }
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
@@ -238,6 +241,81 @@ pub(super) fn secret_patch(
     patch
 }
 
+/// Split a Windows editor command line (`KUBE_EDITOR` / `EDITOR`) following
+/// Windows `CommandLineToArgvW` double-quoting rules so quoted paths with
+/// spaces like `"C:\Program Files\Microsoft VS Code\Code.exe" --wait` are
+/// kept intact while preserving backslashes inside Windows paths.
+#[cfg(any(not(unix), test))]
+pub(super) fn split_windows_editor(editor: &str) -> Vec<String> {
+    let trimmed = editor.trim();
+    if trimmed.is_empty() {
+        return vec!["notepad".into()];
+    }
+    if !trimmed.contains('"') && Path::new(trimmed).is_file() {
+        return vec![trimmed.to_string()];
+    }
+    let mut argv = Vec::new();
+    let mut current = String::new();
+    let mut has_token = false;
+    let mut in_quotes = false;
+    let mut chars = trimmed.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => {
+                let mut slashes = 1usize;
+                while chars.peek() == Some(&'\\') {
+                    chars.next();
+                    slashes += 1;
+                }
+                if chars.peek() == Some(&'"') {
+                    for _ in 0..(slashes / 2) {
+                        current.push('\\');
+                    }
+                    if slashes % 2 == 1 {
+                        chars.next();
+                        current.push('"');
+                        has_token = true;
+                    } else {
+                        has_token = true;
+                    }
+                } else {
+                    for _ in 0..slashes {
+                        current.push('\\');
+                    }
+                    has_token = true;
+                }
+            }
+            '"' => {
+                if in_quotes && chars.peek() == Some(&'"') {
+                    chars.next();
+                    current.push('"');
+                } else {
+                    in_quotes = !in_quotes;
+                }
+                has_token = true;
+            }
+            c if c.is_whitespace() && !in_quotes => {
+                if has_token {
+                    argv.push(std::mem::take(&mut current));
+                    has_token = false;
+                }
+            }
+            c => {
+                current.push(c);
+                has_token = true;
+            }
+        }
+    }
+    if has_token {
+        argv.push(current);
+    }
+    if argv.first().is_none_or(String::is_empty) {
+        vec!["notepad".into()]
+    } else {
+        argv
+    }
+}
+
 /// The command that opens `path` in the user's editor: `KUBE_EDITOR`, then
 /// `EDITOR`, like `kubectl edit`.
 pub(super) fn editor_argv(editor: Option<String>, path: &Path) -> Vec<String> {
@@ -257,7 +335,7 @@ pub(super) fn editor_argv(editor: Option<String>, path: &Path) -> Vec<String> {
     #[cfg(not(unix))]
     {
         let editor = editor.unwrap_or_else(|| "notepad".into());
-        let mut argv: Vec<String> = editor.split_whitespace().map(String::from).collect();
+        let mut argv = split_windows_editor(&editor);
         argv.push(path);
         argv
     }
@@ -283,6 +361,39 @@ pub(super) fn create_private(path: &Path, contents: &str) -> std::io::Result<()>
     file.sync_all()
 }
 
+/// Read `path` only if it is a regular file, refusing symlinks and special
+/// files so an edited Secret can never read back an arbitrary host file or
+/// block on a FIFO. Closes the file handle before returning.
+pub(super) fn read_regular_nofollow(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(not(unix))]
+    if std::fs::symlink_metadata(path)?.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing symlink",
+        ));
+    }
+    let mut file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "secret edit file is not a regular file",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    drop(file);
+    Ok(bytes)
+}
+
 /// Create a directory only this user can read, holding one file with
 /// `contents`. The file name is fixed: a Secret name can be longer than a
 /// file name may be, or reserved on Windows (`con`).
@@ -306,10 +417,11 @@ fn private_file(contents: &str) -> std::io::Result<(PathBuf, std::fs::File, Path
         // sweep must never find `owner.lock` before it is held, or it could
         // take the lock first and delete this edit.
         let staging = dir.join(format!("{LOCK_FILE}.new"));
-        let lock = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&staging)?;
+        let mut lock_options = std::fs::OpenOptions::new();
+        lock_options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut lock_options, 0o600);
+        let lock = lock_options.open(&staging)?;
         lock.try_lock()?;
         std::fs::rename(&staging, dir.join(LOCK_FILE))?;
         let path = dir.join("secret.yaml");
@@ -326,13 +438,25 @@ fn private_file(contents: &str) -> std::io::Result<(PathBuf, std::fs::File, Path
 }
 
 /// Whether nobody holds the edit directory `dir` open. Taking its lock
-/// proves the owner is gone; the lock is dropped again before returning.
+/// proves the owner is gone; the lock is released and dropped before returning
+/// so Windows can remove the directory immediately afterward.
 fn abandoned(dir: &Path) -> bool {
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .open(dir.join(LOCK_FILE))
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true);
+    #[cfg(unix)]
     {
-        Ok(lock) => lock.try_lock().is_ok(),
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    match options.open(dir.join(LOCK_FILE)) {
+        Ok(lock) => {
+            let free = lock.try_lock().is_ok();
+            if free {
+                let _ = lock.unlock();
+            }
+            drop(lock);
+            free
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::metadata(dir)
             .and_then(|meta| meta.modified())
             .ok()
@@ -436,7 +560,7 @@ impl App {
             self.flash_warn("editor failed — secret not changed");
             return;
         }
-        let bytes = std::fs::read(&edit.path);
+        let bytes = read_regular_nofollow(&edit.path);
         let _ = std::fs::remove_file(&edit.path);
         let bytes = match bytes {
             Ok(bytes) => bytes,
@@ -736,11 +860,13 @@ mod tests {
     #[test]
     fn temp_file_is_private_to_the_user() {
         use std::os::unix::fs::PermissionsExt;
-        let (dir, _lock, path) = private_file("stringData: {}\n").unwrap();
+        let (dir, lock, path) = private_file("stringData: {}\n").unwrap();
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&dir), 0o700);
         assert_eq!(mode(&path), 0o600);
+        assert_eq!(mode(&dir.join(LOCK_FILE)), 0o600);
         assert_eq!(path.file_name().unwrap(), "secret.yaml");
+        drop(lock);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -809,6 +935,60 @@ mod tests {
         assert!(!abandoned(&dir), "the owner holds the lock");
         drop(lock);
         assert!(abandoned(&dir));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn windows_editor_splitting_preserves_quoted_paths_with_spaces() {
+        assert_eq!(
+            split_windows_editor(r#""C:\Program Files\Microsoft VS Code\Code.exe" --wait"#),
+            vec![r"C:\Program Files\Microsoft VS Code\Code.exe", "--wait"]
+        );
+        assert_eq!(
+            split_windows_editor(
+                r#""C:\Program Files\Notepad++\notepad++.exe" -multiInst --title="my secret""#
+            ),
+            vec![
+                r"C:\Program Files\Notepad++\notepad++.exe",
+                "-multiInst",
+                "--title=my secret",
+            ]
+        );
+        assert_eq!(
+            split_windows_editor(r#"C:\Users\O'Brien\bin\nvim.exe -u NONE"#),
+            vec![r"C:\Users\O'Brien\bin\nvim.exe", "-u", "NONE"]
+        );
+        assert_eq!(split_windows_editor("code --wait"), vec!["code", "--wait"]);
+        assert_eq!(split_windows_editor("   "), vec!["notepad"]);
+        assert_eq!(split_windows_editor(r#""""#), vec!["notepad"]);
+        assert_eq!(split_windows_editor(r#""" --wait"#), vec!["notepad"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_regular_nofollow_refuses_symlinks_and_directories() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!(
+            "sofka-secret-nofollow-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("host-file");
+        std::fs::write(&target, "stringData:\n  k: stolen\n").unwrap();
+        let link = dir.join("secret.yaml");
+        symlink(&target, &link).unwrap();
+
+        assert!(read_regular_nofollow(&link).is_err());
+        assert!(read_regular_nofollow(&dir).is_err());
+        assert_eq!(
+            read_regular_nofollow(&target).unwrap(),
+            b"stringData:\n  k: stolen\n"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
