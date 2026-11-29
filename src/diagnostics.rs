@@ -355,6 +355,13 @@ pub fn config_source_lines(
     cluster: &str,
 ) -> Vec<String> {
     let mut lines = vec!["Config sources".to_string()];
+    for path in loader.xdg_dropin_paths() {
+        lines.push(format!(
+            "  {} ({})",
+            path.display(),
+            crate::config::dropin_state(&path)
+        ));
+    }
     match loader.base_path() {
         Some(path) => {
             let state = if loader.has_base() {
@@ -826,5 +833,44 @@ mod tests {
         let lines = logging_lines().join("\n");
         assert!(lines.contains("level: off"), "{lines}");
         assert!(lines.contains("SOFKA_LOG"), "{lines}");
+    }
+
+    #[test]
+    fn config_sources_list_xdg_dropins_before_user_config() {
+        let root = std::env::temp_dir().join(format!("sofka-diag-xdg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+
+        let data_dir = root.join("share/sofka");
+        let cfg_dir = root.join("etc-xdg/sofka");
+        let user_dir = root.join("user/sofka");
+        std::fs::create_dir_all(data_dir.join("conf.d")).unwrap();
+        std::fs::create_dir_all(cfg_dir.join("conf.d")).unwrap();
+        std::fs::create_dir_all(user_dir.join("conf.d")).unwrap();
+
+        let data_file = data_dir.join("conf.d/10-cluster.yaml");
+        let sys_file = cfg_dir.join("conf.d/10-sys.toml");
+        let user_base = user_dir.join("config.toml");
+        let user_dropin = user_dir.join("conf.d/20-user.toml");
+        std::fs::write(&data_file, "default_namespace: cluster\n").unwrap();
+        std::fs::write(&sys_file, "readonly = false\n").unwrap();
+        std::fs::write(&user_base, "[skin]\nname = \"nord\"\n").unwrap();
+        std::fs::write(&user_dropin, "default_namespace = \"mine\"\n").unwrap();
+
+        let loader =
+            crate::config::ConfigLoader::from_dirs(Some(user_dir), vec![cfg_dir], vec![data_dir]);
+        let lines = config_source_lines(&loader, "", "");
+        assert_eq!(lines[0], "Config sources");
+        let pos = |p: &std::path::Path| {
+            let needle = p.display().to_string();
+            lines
+                .iter()
+                .position(|line| line.contains(&needle) && line.contains("(loaded)"))
+                .unwrap_or_else(|| panic!("missing {needle} in {lines:#?}"))
+        };
+        assert!(pos(&data_file) < pos(&sys_file));
+        assert!(pos(&sys_file) < pos(&user_base));
+        assert!(pos(&user_base) < pos(&user_dropin));
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

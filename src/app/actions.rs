@@ -2005,6 +2005,13 @@ impl App {
     pub(super) fn open_config_info(&mut self) {
         self.set_return_mode();
         let mut lines: Vec<String> = vec!["Sources".into()];
+        for path in self.config.xdg_dropin_paths() {
+            lines.push(format!(
+                "  {} ({})",
+                path.display(),
+                crate::config::dropin_state(&path)
+            ));
+        }
         let base_paths = self.config.base_paths();
         if base_paths.is_empty() {
             lines.push("  no config directory - using defaults".into());

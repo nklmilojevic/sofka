@@ -73,8 +73,11 @@ snapshot; offline installation also needs the matching cached archive. Sofka
 prints the cache age because withdrawal information may be stale. Network
 failure does not silently fall back to cached metadata.
 
-Managed packages are installed under
-`$XDG_CONFIG_HOME/sofka/plugins/<id>`, or `~/.config/sofka/plugins/<id>`. Each
+Managed packages are installed under `$SOFKA_CONFIG_DIR/plugins/<id>`,
+`$XDG_CONFIG_HOME/sofka/plugins/<id>`, or `~/.config/sofka/plugins/<id>`. sofka
+also discovers read-only plugin packages under `$XDG_DATA_DIRS/sofka/plugins/<id>`
+in XDG preference order (lower precedence than user packages and inline plugins,
+higher than bundled plugins). Each managed package
 contains a `.sofka-install.json` record with its versions and file hashes. A
 removal moves the package into `sofka/.plugin-trash` before deleting it, and
 the next plugin command empties that directory. Sofka creates that directory

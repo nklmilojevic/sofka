@@ -1,7 +1,9 @@
 # Configuration
 
-sofka reads one config file under `$XDG_CONFIG_HOME/sofka` (or
-`~/.config/sofka`). Use `config.toml`, `config.yaml`, or `config.yml`.
+sofka reads one config file under `$SOFKA_CONFIG_DIR`, `$XDG_CONFIG_HOME/sofka`,
+or `~/.config/sofka`. Set `SOFKA_CONFIG_DIR` to point directly at sofka's config
+directory without changing `XDG_CONFIG_HOME` for child processes. Use
+`config.toml`, `config.yaml`, or `config.yml`.
 On Windows, Sofka uses `USERPROFILE` for the home directory when `HOME` is unset.
 TOML remains the default. Both formats support the same settings, defaults,
 validation, keybindings, and overrides. `:reload` reads the files again;
@@ -97,8 +99,33 @@ cluster and context overrides, so those keep the last word. The merge rules are
 the same as for [overrides](#per-cluster-and-per-context-overrides): tables
 merge key by key, and arrays like `[[plugins]]` replace the base value by default.
 Use [inline plugin merging](#inline-plugin-merging) to combine plugins by name. An
-invalid drop-in file is skipped with a warning. `:config` lists the drop-in
-files and `:reload` reads them again.
+invalid drop-in file is skipped with a warning. `:config` and `sofka info` list
+the drop-in files and `:reload` reads them again.
+
+### XDG search-path layering
+
+Before loading the user's base config, sofka also scans `conf.d/*.{toml,yaml,yml}`
+under `$XDG_DATA_DIRS/sofka/` and `$XDG_CONFIG_DIRS/sofka/` following the
+[XDG Base Directory Specification](https://specifications.freedesktop.org/basedir-spec/latest/)
+(on Unix, defaulting to `/usr/local/share:/usr/share` and `/etc/xdg` when unset
+or empty; relative entries are ignored). Directories are merged in reverse
+preference order so earlier entries in each variable take precedence over later
+ones, and user config always wins over shared config.
+
+Full merge order, from lowest to highest precedence:
+
+1. `$XDG_DATA_DIRS/sofka/conf.d/*` (reverse preference order, filename order within each directory)
+2. `$XDG_CONFIG_DIRS/sofka/conf.d/*` (reverse preference order, filename order within each directory)
+3. User base config (`config.toml` / `config.yaml` / `config.yml`)
+4. User drop-ins (`conf.d/*`)
+5. Cluster override (`clusters/<cluster>/config.*`)
+6. Context override (`clusters/<cluster>/<context>/config.*`)
+
+This lets Nix devShells, NixOS / nix-darwin profiles, or system packages supply
+repo-scoped or shared plugins and defaults via `$XDG_DATA_DIRS/sofka/conf.d/`
+(or packages under `$XDG_DATA_DIRS/sofka/plugins/`) while preserving personal
+settings in `~/.config/sofka/config.toml`. Loaded XDG drop-in paths appear in
+`sofka info` under **Config sources** and in `:config`.
 
 The [Home Manager module](home-manager.md) can manage generated TOML settings
 or existing TOML and YAML files, including cluster and context overrides.
@@ -157,9 +184,11 @@ no `plugins` field keeps the inherited list, apart from requested removals.
 In replace mode, `plugins = []` clears the inherited inline list. In name mode,
 an empty list adds nothing. Other arrays still use replacement.
 
-The controls work in TOML and YAML, in the base file, `conf.d/`, cluster files,
-and context files. The order stays the same: base, drop-in files in file name
-order, cluster, then context. `:reload` applies the same rules.
+The controls work in TOML and YAML, in XDG search-path drop-ins, the base file,
+user `conf.d/`, cluster files, and context files. The order stays the same:
+`$XDG_DATA_DIRS/sofka/conf.d/`, `$XDG_CONFIG_DIRS/sofka/conf.d/`, base, user
+drop-in files in file name order, cluster, then context. `:reload` applies the
+same rules.
 
 Package and bundled plugins load after inline configuration. These controls do
 not disable those plugins. Removing an inline entry can expose a package or

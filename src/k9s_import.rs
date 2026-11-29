@@ -56,7 +56,7 @@ pub fn run(args: &ImportArgs) -> Result<(), String> {
     let (loader, _) = crate::config::ConfigLoader::load();
     let dir = loader
         .dir()
-        .ok_or("cannot determine the sofka config directory: set XDG_CONFIG_HOME or HOME")?
+        .ok_or("cannot determine the sofka config directory: set SOFKA_CONFIG_DIR, XDG_CONFIG_HOME, or HOME")?
         .to_path_buf();
     let user = UserConfig::read(&loader);
     let plan = plan(&sources, &user);
@@ -149,7 +149,12 @@ pub struct UserConfig {
 impl UserConfig {
     fn read(loader: &crate::config::ConfigLoader) -> Self {
         let dropin = Path::new(DROPIN).file_name();
-        let mut before = loader.base_value().cloned().into_iter().collect::<Vec<_>>();
+        let mut before: Vec<Value> = loader
+            .xdg_dropin_paths()
+            .into_iter()
+            .filter_map(|path| crate::config::read_layer(&path).ok().flatten())
+            .collect();
+        before.extend(loader.base_value().cloned());
         let mut after = Vec::new();
         for path in loader.dropin_paths() {
             if generated(&path) {
