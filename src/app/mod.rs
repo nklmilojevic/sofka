@@ -36,6 +36,7 @@ use crate::store::{
     row_key,
 };
 
+pub use actions::{AppliedConfig, ConfigApplyMode};
 pub(crate) use guardrails::ConfirmLevel;
 pub use pvcexplore::{Pane, PvcExplore, PvcIntent};
 pub(crate) use transfer::TransferProgress;

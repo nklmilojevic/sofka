@@ -14,8 +14,8 @@ use tokio::sync::mpsc;
 use sofka::app::App;
 use sofka::k8s::Cluster;
 use sofka::{
-    altscroll, app, applog, config, diagnostics, fleet, k8s, nsmem, providers, sortmem, store,
-    terminal, theme, thresholds, ui, views,
+    altscroll, app, applog, config, diagnostics, fleet, k8s, keymap, nsmem, providers, sortmem,
+    store, terminal, theme, thresholds, ui, views,
 };
 
 mod completion;
@@ -322,7 +322,7 @@ async fn run_main(args: Args, proxy_warnings: Vec<String>) -> Result<()> {
     // Logging starts before the first cluster request, so the base config
     // decides it — a per-cluster override would arrive too late to record the
     // connection it belongs to.
-    let base = loader.resolve("", "").config;
+    let base = loader.resolve_read_only("", "").config;
     start_logging(&base.logging, &mut config_warnings);
     for w in proxy_warnings {
         eprintln!("warning: {w}");
@@ -420,14 +420,13 @@ async fn run_main(args: Args, proxy_warnings: Vec<String>) -> Result<()> {
     }
     // Per-cluster/per-context override files merge over the base config.
     let resolved = loader.resolve(&cluster.context, &cluster.cluster_name);
-    for w in &resolved.warnings {
-        eprintln!("warning: {w}");
-    }
-    config_warnings.extend(resolved.warnings.clone());
-    let cfg = resolved.config;
-    cluster.add_aliases(&cfg.aliases);
 
     if args.check {
+        for w in &resolved.warnings {
+            eprintln!("warning: {w}");
+        }
+        let cfg = resolved.config;
+        cluster.set_user_aliases(&cfg.aliases);
         println!("✓ connected");
         println!("  context:    {}", cluster.context);
         println!("  cluster:    {}", cluster.cluster_name);
@@ -498,7 +497,7 @@ async fn run_main(args: Args, proxy_warnings: Vec<String>) -> Result<()> {
     // but only the base skin becomes the session skin, so switching away
     // from an overridden context falls back correctly.
     let session_skin = loader
-        .resolve("", "")
+        .resolve_read_only("", "")
         .config
         .skin
         .name
@@ -507,13 +506,10 @@ async fn run_main(args: Args, proxy_warnings: Vec<String>) -> Result<()> {
         .skin_override
         .clone()
         .unwrap_or_else(|| session_skin.clone());
-    theme::init(theme::resolve_skin(Some(&initial_skin), &cfg.skin.colors));
-    theme::set_background(cfg.skin.background);
-    theme::set_cursor_style(theme::resolve_cursor_style(cfg.skin.cursor.as_deref()));
-    if let Some(warning) = theme::validate_cursor_style(cfg.skin.cursor.as_deref()) {
-        eprintln!("warning: {warning}");
-        config_warnings.push(warning);
-    }
+    theme::init(theme::resolve_skin(
+        Some(&initial_skin),
+        &resolved.config.skin.colors,
+    ));
 
     // Decoded Secret values a crashed session left in the temp directory.
     std::thread::spawn(app::sweep_abandoned_secret_edits);
@@ -522,10 +518,6 @@ async fn run_main(args: Args, proxy_warnings: Vec<String>) -> Result<()> {
     let mut app = App::new(cluster, tx);
     app.native_describe_override = args.experimental_describe;
     app.config = loader;
-    if let Err(error) = app.journal.configure(&cfg.journal) {
-        eprintln!("warning: {error}");
-        config_warnings.push(error);
-    }
     match sofka::state_writer::StateWriter::new(app.tx.clone()) {
         Ok(writer) => app.state_writer = Some(writer),
         Err(e) => {
@@ -543,16 +535,6 @@ async fn run_main(args: Args, proxy_warnings: Vec<String>) -> Result<()> {
     let sort_memory_path = sortmem::SortMemory::default_path();
     app.sort_memory = sortmem::SortMemory::load(&sort_memory_path);
     app.sort_memory_path = Some(sort_memory_path);
-    app.remember_sort = cfg.remember_sort.unwrap_or(true);
-    app.mouse_scroll_lines =
-        config::mouse_scroll_lines(cfg.mouse_scroll_lines, &mut config_warnings);
-    app.hide_header = cfg.hide_header;
-    app.compact = cfg.compact_mode;
-    app.detail.wrap = cfg.detail_wrap;
-    app.rbac.rule_list = cfg.rbac_rule_list;
-    app.terminal_title = cfg.terminal_title.unwrap_or(true);
-    app.update_check = cfg.update_check.unwrap_or(true);
-    app.save_dir = cfg.save_dir.clone();
     app.load_cached_release(&sofka::update::cache_path());
     // The last namespace picked per context persists too, so a relaunch (or
     // a `:ctx` switch back) lands where you left off.
@@ -568,82 +550,6 @@ async fn run_main(args: Args, proxy_warnings: Vec<String>) -> Result<()> {
             config_warnings.push(e);
         }
     }
-    app.user_aliases = cfg.aliases.clone();
-    app.namespace_favorites = cfg.favorite_namespaces.clone();
-    app.plugins = cfg.plugins.clone();
-    app.bookmarks = cfg.bookmarks.clone();
-    app.workspaces = cfg.workspaces.clone();
-    app.guardrails = cfg.guardrails.clone();
-    app.debug = cfg.debug.clone();
-    app.bundle_cfg = cfg.bundle.clone();
-    app.pvc_cfg = cfg.pvc_explore.clone();
-    app.apply_logs_config(cfg.logs.clone());
-    // Seed the session toggle once; later `F` presses (and per-context config
-    // reloads) don't fight the user's in-session choice.
-    app.logs.fullscreen = cfg.logs.fullscreen;
-    app.fleet_cfg = cfg.fleet.clone();
-    app.forwards_cfg = cfg.forwards.clone();
-    app.notify_cfg = cfg.notify.clone();
-    for w in config::plugin_warnings(&app.plugins)
-        .into_iter()
-        .chain(config::bookmark_warnings(&app.bookmarks))
-        .chain(config::workspace_warnings(&app.workspaces))
-        .chain(config::guardrail_warnings(&app.guardrails))
-        .chain(config::forward_warnings(&app.forwards_cfg))
-        .chain(config::notify_warnings(&app.notify_cfg))
-        .chain(config::pvc_explore_warnings(&app.pvc_cfg))
-        .chain(config::logs_warnings(&app.logs_cfg))
-    {
-        eprintln!("warning: {w}");
-        config_warnings.push(w);
-    }
-    let key_warnings = app.configure_keys(&cfg.keys);
-    for w in key_warnings {
-        eprintln!("warning: {w}");
-        config_warnings.push(w);
-    }
-    let (user_views, view_warnings) = views::compile(&cfg.views);
-    for w in &view_warnings {
-        eprintln!("warning: {w}");
-        config_warnings.push(w.clone());
-    }
-    app.user_views = user_views;
-    let (thresholds, threshold_warnings) = thresholds::compile(&cfg.thresholds);
-    for w in &threshold_warnings {
-        eprintln!("warning: {w}");
-    }
-    app.thresholds = thresholds;
-    let (node_roles, role_warnings) = cfg.node_roles.compile();
-    app.node_roles = std::sync::Arc::new(node_roles);
-    for warning in &role_warnings {
-        eprintln!("warning: {warning}");
-    }
-    config_warnings.extend(role_warnings);
-    let (log_provider, provider_warnings) = providers::compile(cfg.providers.logs.as_ref());
-    for w in &provider_warnings {
-        eprintln!("warning: {w}");
-    }
-    app.log_provider = log_provider;
-    let (log_link, link_warnings) = providers::compile_link(cfg.providers.logs.as_ref());
-    for w in &link_warnings {
-        eprintln!("warning: {w}");
-    }
-    config_warnings.extend(link_warnings);
-    app.log_link = log_link;
-    app.log_provider_configured = cfg.providers.logs.is_some();
-    let (metrics_provider, metrics_warnings) =
-        providers::compile_metrics(cfg.providers.metrics.as_ref());
-    for w in &metrics_warnings {
-        eprintln!("warning: {w}");
-    }
-    app.metrics_provider = metrics_provider;
-    app.skin_colors = cfg.skin.colors.clone();
-    app.session_skin = Some(session_skin);
-    app.active_skin = Some(initial_skin);
-    // Keep initial-load validation problems visible in-app (`:config`), not
-    // just on the stderr that the alternate screen is about to cover.
-    config_warnings.extend(threshold_warnings);
-    app.config_warnings = config_warnings;
     // CLI flags pin the mode for the whole session; otherwise config decides,
     // re-resolved per context on every `:ctx` switch.
     app.readonly_override = match (args.readonly, args.write) {
@@ -651,24 +557,32 @@ async fn run_main(args: Args, proxy_warnings: Vec<String>) -> Result<()> {
         (_, true) => Some(false),
         _ => None,
     };
-    app.readonly = app.readonly_override.unwrap_or(cfg.readonly);
-    let (context_badge, badge_warnings) = cfg.context_badge.compile();
-    app.context_badge = context_badge;
-    for w in badge_warnings {
+    app.session_skin = Some(session_skin);
+    app.active_skin = Some(initial_skin);
+
+    let prefer_context_namespace = resolved.config.prefer_context_namespace;
+    let default_namespace = resolved.config.default_namespace.clone();
+    let default_resource = resolved.config.default_resource.clone();
+
+    let applied = app.apply_config(resolved, app::ConfigApplyMode::Startup);
+    // Keep initial-load validation problems visible in-app (`:config`), not
+    // just on the stderr that the alternate screen is about to cover.
+    for w in &applied.warnings {
         eprintln!("warning: {w}");
-        app.config_warnings.push(w);
     }
-    app.configure_native_describe(cfg.experimental.native_describe);
+    config_warnings.extend(applied.warnings);
+    app.config_warnings = config_warnings;
+
     let launch_namespace = args.launch_namespace();
     app.namespace = nsmem::resolve_namespace(
         launch_namespace.clone(),
-        cfg.prefer_context_namespace,
+        prefer_context_namespace,
         app.cluster.context_namespace.as_deref(),
         app.namespace_memory.get(&app.cluster.context),
-        cfg.default_namespace.as_deref(),
+        default_namespace.as_deref(),
         &app.cluster.default_namespace,
     );
-    let resource = args.launch_resource(cfg.default_resource.as_deref());
+    let resource = args.launch_resource(default_resource.as_deref());
     match &connect_error {
         // No cluster to watch — open the context picker over the empty table;
         // a successful pick connects and lands on the default resource.
@@ -681,7 +595,7 @@ async fn run_main(args: Args, proxy_warnings: Vec<String>) -> Result<()> {
     }
     // View config problems must be visible inside the TUI, not only on the
     // (about-to-be-hidden) stderr.
-    if let Some(w) = view_warnings.first() {
+    if let Some(w) = applied.view_warnings.first() {
         app.flash = w.clone();
         app.flash_err = true;
     }
@@ -697,7 +611,6 @@ async fn run_main(args: Args, proxy_warnings: Vec<String>) -> Result<()> {
     if app.update_check {
         app.start_update_check(false);
     }
-    app.mouse_enabled = cfg.mouse.unwrap_or(false);
     let mut terminal = ratatui::init();
     if app.wants_mouse_capture() {
         let _ = crossterm::execute!(std::io::stdout(), crossterm::event::EnableMouseCapture);
@@ -1151,15 +1064,41 @@ async fn run_info(
     lines.push(String::new());
     lines.extend(diagnostics::directory_lines());
 
+    config::mouse_scroll_lines(cfg.mouse_scroll_lines, warnings);
+    warnings.extend(cfg.validation_warnings());
+    let effective_keymap = match keymap::Keymap::compile(&cfg.keys) {
+        Ok(map) => {
+            warnings.extend(map.warnings().iter().cloned());
+            map
+        }
+        Err(errors) => {
+            warnings.extend(errors);
+            keymap::Keymap::default()
+        }
+    };
+    warnings.extend(keymap::hidden_bindings(
+        &effective_keymap,
+        &cfg.plugins,
+        &cfg.bookmarks,
+        &cfg.workspaces,
+    ));
     warnings.extend(
-        config::plugin_warnings(&cfg.plugins)
+        views::compile(&cfg.views)
+            .1
             .into_iter()
-            .chain(config::bookmark_warnings(&cfg.bookmarks))
-            .chain(config::workspace_warnings(&cfg.workspaces))
-            .chain(config::guardrail_warnings(&cfg.guardrails))
-            .chain(config::forward_warnings(&cfg.forwards))
-            .chain(config::notify_warnings(&cfg.notify))
+            .chain(thresholds::compile(&cfg.thresholds).1)
+            .chain(cfg.node_roles.compile().1)
+            .chain(providers::compile(cfg.providers.logs.as_ref()).1)
+            .chain(providers::compile_link(cfg.providers.logs.as_ref()).1)
+            .chain(providers::compile_metrics(cfg.providers.metrics.as_ref()).1)
             .chain(cfg.context_badge.compile().1)
+            .chain(theme::validate_skin(
+                resolved
+                    .skin_override
+                    .as_deref()
+                    .or(cfg.skin.name.as_deref()),
+                &cfg.skin.colors,
+            ))
             .chain(theme::validate_cursor_style(cfg.skin.cursor.as_deref())),
     );
     lines.push(String::new());

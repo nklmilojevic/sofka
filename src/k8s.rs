@@ -763,6 +763,10 @@ pub struct Cluster {
     cli_context: Option<String>,
     /// lookup key (alias/plural/kind, lowercased) -> Kind
     registry: HashMap<String, Kind>,
+    /// Previous `registry` value for each active user alias (`None` when the
+    /// alias introduced a new key), so `:reload` can remove deleted aliases
+    /// and restore shadowed built-in/discovered entries.
+    user_alias_backups: HashMap<String, Option<Kind>>,
     /// stable, de-duplicated list of plural names for completion
     pub catalog: Vec<String>,
     /// discovered resources with short names and list capability
@@ -989,6 +993,7 @@ impl Cluster {
             default_namespace,
             cli_context,
             registry: HashMap::new(),
+            user_alias_backups: HashMap::new(),
             catalog: Vec::new(),
             discovered: Vec::new(),
             connected: true,
@@ -1079,6 +1084,7 @@ impl Cluster {
             server_version: String::new(),
             default_namespace: "default".into(),
             registry: HashMap::new(),
+            user_alias_backups: HashMap::new(),
             catalog: Vec::new(),
             discovered: Vec::new(),
             connected: false,
@@ -1174,11 +1180,37 @@ impl Cluster {
 
     /// Merge user-defined aliases (alias -> canonical) into the registry.
     pub fn add_aliases(&mut self, aliases: &HashMap<String, String>) {
-        for (alias, target) in aliases {
-            if let Some(k) = self.registry.get(&target.to_lowercase()).cloned() {
-                self.registry.insert(alias.to_lowercase(), k);
+        let resolved: Vec<(String, Kind)> = aliases
+            .iter()
+            .filter_map(|(alias, target)| {
+                self.registry
+                    .get(&target.to_lowercase())
+                    .cloned()
+                    .map(|k| (alias.to_lowercase(), k))
+            })
+            .collect();
+        for (alias, kind) in resolved {
+            self.user_alias_backups
+                .entry(alias.clone())
+                .or_insert_with(|| self.registry.get(&alias).cloned());
+            self.registry.insert(alias, kind);
+        }
+    }
+
+    /// Replace any previously applied user-defined aliases with `aliases`,
+    /// restoring built-in or discovered entries they shadowed.
+    pub fn set_user_aliases(&mut self, aliases: &HashMap<String, String>) {
+        for (alias, previous) in self.user_alias_backups.drain() {
+            match previous {
+                Some(kind) => {
+                    self.registry.insert(alias, kind);
+                }
+                None => {
+                    self.registry.remove(&alias);
+                }
             }
         }
+        self.add_aliases(aliases);
     }
 
     /// Index resource names and short names from API discovery.
@@ -1192,13 +1224,14 @@ impl Cluster {
 
     /// Rebuild the registry, catalog, child kinds and discovery warnings from
     /// a discovery result. User aliases are not carried over; re-apply them
-    /// with [`Self::add_aliases`].
+    /// with [`Self::set_user_aliases`] or [`Self::add_aliases`].
     pub fn apply_discovery(&mut self, discovery: Discovery) {
         let discovered = discovery.0;
         self.child_kinds = discovered.child_kinds;
         self.discovery_warnings = discovered.skipped;
         self.discovery_fallback = discovered.fallback;
         self.registry.clear();
+        self.user_alias_backups.clear();
         self.register_resources(discovered.resources);
     }
 
@@ -2047,6 +2080,7 @@ impl Cluster {
             allow_v1_client_cert: false,
             no_tls_resumption: false,
             registry: HashMap::new(),
+            user_alias_backups: HashMap::new(),
             catalog: Vec::new(),
             discovered: Vec::new(),
             streaming_lists: Arc::new(AtomicU8::new(STREAMING_UNKNOWN)),
@@ -2183,11 +2217,14 @@ impl Cluster {
             short_names: Vec::new(),
             listable: true,
         });
+        self.user_alias_backups.remove(&kind.to_lowercase());
+        self.user_alias_backups.remove(&plural);
         self.registry.insert(kind.to_lowercase(), k.clone());
         self.registry.insert(plural.clone(), k.clone());
         self.catalog.push(plural.clone());
         if !group.is_empty() {
             let qualified = format!("{plural}.{group}");
+            self.user_alias_backups.remove(&qualified);
             self.registry.insert(qualified.clone(), k);
             self.catalog.push(qualified);
         }

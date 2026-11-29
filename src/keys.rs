@@ -23,8 +23,9 @@ pub struct KeyChord {
     pub code: KeyCode,
     pub ctrl: bool,
     pub alt: bool,
-    /// Only enforced for non-`Char` keys (function keys, Enter, …). For a
-    /// letter, shift is folded into the char's case at parse time.
+    /// Enforced for non-`Char` keys (function keys, Enter, …), Space, and
+    /// `ctrl-shift-<letter>`. For non-Ctrl letters, shift is folded into the
+    /// char's case at parse time.
     pub shift: bool,
 }
 
@@ -66,19 +67,32 @@ impl KeyChord {
         }
 
         let mut code = parse_key(key).ok_or_else(|| format!("{s:?}: unknown key {key:?}"))?;
-        if shift && code == KeyCode::Char('-') {
+        if let (true, KeyCode::Char(c)) = (shift, code)
+            && !c.is_ascii_alphabetic()
+            && c != ' '
+        {
+            if c == '-' {
+                return Err(format!(
+                    "{s:?}: Shift with minus is not supported; bind the resulting character instead (for example, \"_\")"
+                ));
+            }
             return Err(format!(
-                "{s:?}: Shift with minus is not supported; bind the resulting character instead (for example, \"_\")"
+                "{s:?}: Shift with {c:?} is not supported; bind the resulting character instead"
             ));
         }
 
-        // Fold shift into a letter's case so matching stays case-based (like the
-        // built-in bindings); keep it as a flag for function/named keys.
+        // Fold shift into a non-Ctrl letter's case so matching stays case-based
+        // (like the built-in bindings); keep it as a flag for ctrl-shift-letter,
+        // space, and function/named keys.
         if let (true, KeyCode::Char(c)) = (shift, code)
             && c.is_ascii_alphabetic()
         {
-            code = KeyCode::Char(c.to_ascii_uppercase());
-            shift = false;
+            if ctrl {
+                code = KeyCode::Char(c.to_ascii_lowercase());
+            } else {
+                code = KeyCode::Char(c.to_ascii_uppercase());
+                shift = false;
+            }
         }
 
         // Terminals deliver shift-tab as its own key, not tab+shift.
@@ -103,11 +117,18 @@ impl KeyChord {
             return false;
         }
         match (self.code, event.code) {
+            (KeyCode::Char(' '), KeyCode::Char(' ')) => {
+                self.shift == event.modifiers.contains(KeyModifiers::SHIFT)
+            }
             (KeyCode::Char(a), KeyCode::Char(b)) => {
-                // ctrl-letter arrives lowercase regardless of shift; otherwise
-                // the char's case is significant (uppercase = shift).
-                if self.ctrl {
+                // ctrl-letter arrives case-insensitively across terminals, so
+                // distinguish ctrl-shift-letter via SHIFT; otherwise the char
+                // itself encodes shift (uppercase or shifted punctuation).
+                if self.ctrl && a.is_ascii_alphabetic() {
                     a.eq_ignore_ascii_case(&b)
+                        && self.shift == event.modifiers.contains(KeyModifiers::SHIFT)
+                } else if self.shift {
+                    a == b && event.modifiers.contains(KeyModifiers::SHIFT)
                 } else {
                     a == b
                 }
@@ -367,5 +388,76 @@ mod tests {
         assert!(c.matches(&ev(KeyCode::F(5), KeyModifiers::SHIFT)));
         assert!(!c.matches(&ev(KeyCode::F(5), KeyModifiers::NONE)));
         assert!(!c.matches(&ev(KeyCode::F(6), KeyModifiers::SHIFT)));
+    }
+
+    #[test]
+    fn rejects_shift_on_non_letter_non_space_chars() {
+        for input in [
+            "shift-1",
+            "shift-;",
+            "shift-/",
+            "ctrl-shift-1",
+            "alt-shift-1",
+            "shift-!",
+        ] {
+            let err = KeyChord::parse(input).unwrap_err();
+            assert!(
+                err.contains("bind the resulting character"),
+                "{input}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn shift_space_requires_shift_modifier() {
+        let plain = KeyChord::parse("space").unwrap();
+        let shifted = KeyChord::parse("shift-space").unwrap();
+        assert!(!plain.shift);
+        assert!(shifted.shift);
+        assert_eq!(shifted.label(), "shift-space");
+        assert_eq!(KeyChord::parse(&shifted.label()).unwrap(), shifted);
+
+        assert!(plain.matches(&ev(KeyCode::Char(' '), KeyModifiers::NONE)));
+        assert!(!plain.matches(&ev(KeyCode::Char(' '), KeyModifiers::SHIFT)));
+        assert!(shifted.matches(&ev(KeyCode::Char(' '), KeyModifiers::SHIFT)));
+        assert!(!shifted.matches(&ev(KeyCode::Char(' '), KeyModifiers::NONE)));
+
+        let ctrl_shifted = KeyChord::parse("ctrl-shift-space").unwrap();
+        assert!(ctrl_shifted.matches(&ev(
+            KeyCode::Char(' '),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT
+        )));
+        assert!(!ctrl_shifted.matches(&ev(KeyCode::Char(' '), KeyModifiers::CONTROL)));
+    }
+
+    #[test]
+    fn ctrl_shift_letter_is_distinct_from_plain_ctrl_letter() {
+        let plain = KeyChord::parse("ctrl-a").unwrap();
+        let shifted = KeyChord::parse("ctrl-shift-a").unwrap();
+        assert_eq!(shifted, KeyChord::parse("ctrl-shift-A").unwrap());
+        assert!(shifted.ctrl && shifted.shift && !shifted.alt);
+        assert_eq!(shifted.label(), "ctrl-shift-a");
+        assert_eq!(KeyChord::parse(&shifted.label()).unwrap(), shifted);
+
+        assert!(shifted.matches(&ev(
+            KeyCode::Char('a'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT
+        )));
+        assert!(shifted.matches(&ev(
+            KeyCode::Char('A'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT
+        )));
+        assert!(!shifted.matches(&ev(KeyCode::Char('a'), KeyModifiers::CONTROL)));
+        assert!(!shifted.matches(&ev(KeyCode::Char('A'), KeyModifiers::CONTROL)));
+
+        assert!(plain.matches(&ev(KeyCode::Char('a'), KeyModifiers::CONTROL)));
+        assert!(!plain.matches(&ev(
+            KeyCode::Char('a'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT
+        )));
+        assert!(!plain.matches(&ev(
+            KeyCode::Char('A'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT
+        )));
     }
 }
