@@ -173,31 +173,23 @@ impl App {
             if force {
                 dp = dp.grace_period(0);
             }
-            let mut failed = false;
+            let mut errors = Vec::new();
             for (name, ns) in targets {
                 let api = kind.api(client.clone(), &ns);
                 if let Err(e) = api.delete(&name, &dp).await {
-                    failed = true;
-                    let _ = tx
-                        .send(Msg::Flash {
-                            generation: genr,
-                            claim,
-                            message: format!("delete {name} failed: {e}"),
-                            err: true,
-                        })
-                        .await;
+                    errors.push(format!("delete {name} failed: {e}"));
                 }
             }
-            if !failed {
-                let _ = tx
-                    .send(Msg::Flash {
-                        generation: genr,
-                        claim,
-                        message: done_label,
-                        err: false,
-                    })
-                    .await;
-            }
+            let err = !errors.is_empty();
+            let message = if err { errors.join("; ") } else { done_label };
+            let _ = tx
+                .send(Msg::Flash {
+                    generation: genr,
+                    claim,
+                    message,
+                    err,
+                })
+                .await;
         });
     }
 
@@ -1106,8 +1098,13 @@ impl App {
         if self.deny_readonly() {
             return;
         }
-        let container =
-            container.or_else(|| default_container(self.store.get(&format!("{ns}/{pod}"))?));
+        let container = container.or_else(|| {
+            let obj = self
+                .store
+                .get(&format!("{ns}/{pod}"))
+                .or_else(|| self.store.get(&format!("pods/{ns}/{pod}")))?;
+            default_container(obj)
+        });
         self.shell_target = Some(ShellTarget {
             ns: ns.clone(),
             pod: pod.clone(),
@@ -1300,9 +1297,9 @@ impl App {
         );
     }
 
-    /// Launch `kubectl debug node/<node>` and suspend into it, tracking the
-    /// `(namespace, node)` so `:debug-clean` can delete the debugger pod later
-    /// (kubectl leaves it running after the session).
+    /// Launch `kubectl debug node/<node>` and suspend into it, pinning a unique
+    /// `-c` container name so `:debug-clean` deletes only debugger pods sofka
+    /// itself created (kubectl leaves them running after the session).
     pub(super) fn do_node_debug(
         &mut self,
         node: String,
@@ -1311,7 +1308,12 @@ impl App {
         profile: Option<String>,
     ) {
         self.note_action(format!("node-debug ({image})"), format!("node/{node}"));
-        let entry = (namespace.clone(), node.clone());
+        let container = node_debug_container_name();
+        let entry = LaunchedNodeDebugger {
+            namespace: namespace.clone(),
+            node: node.clone(),
+            container: container.clone(),
+        };
         if !self.launched_node_debuggers.contains(&entry) {
             self.launched_node_debuggers.push(entry);
         }
@@ -1322,6 +1324,8 @@ impl App {
             "-it".into(),
             "-n".into(),
             namespace,
+            "-c".into(),
+            container,
             format!("--image={image}"),
         ]);
         if let Some(p) = profile {
@@ -1332,7 +1336,8 @@ impl App {
     }
 
     /// `:debug-clean` — delete the node debugger pods sofka launched this
-    /// session (after a confirm). No-op with a flash when none were launched.
+    /// session, gated by read-only mode and the `delete` guardrail on `pods`.
+    /// No-op with a flash when none were launched.
     pub(super) fn request_debug_cleanup(&mut self) {
         if self.deny_readonly() {
             return;
@@ -1341,25 +1346,45 @@ impl App {
             self.flash_warn("no node debuggers launched this session");
             return;
         }
-        let nodes: Vec<&str> = self
+        let targets: Vec<(String, String)> = self
             .launched_node_debuggers
             .iter()
-            .map(|(_, node)| node.as_str())
+            .map(|d| (format!("node-debugger-{}", d.node), d.namespace.clone()))
             .collect();
-        self.confirm_label = format!(
+        let Some(level) = self.guard("delete", "pods", &targets, ConfirmLevel::Plain) else {
+            return;
+        };
+        let mut nodes: Vec<&str> = self
+            .launched_node_debuggers
+            .iter()
+            .map(|d| d.node.as_str())
+            .collect();
+        nodes.sort_unstable();
+        nodes.dedup();
+        let label = format!(
             "Delete node debugger pod(s) on {} launched this session?",
             nodes.join(", ")
         );
-        self.confirm_return = Mode::Table;
-        self.arm_confirm(ConfirmAction::CleanupDebuggers);
-        self.mode = Mode::Confirm;
+        let hint = if nodes.len() == 1 {
+            nodes[0].to_string()
+        } else {
+            self.launched_node_debuggers.len().to_string()
+        };
+        self.begin_guarded(ConfirmAction::CleanupDebuggers, label, level, hint);
     }
 
     /// Delete every `node-debugger-*` pod scheduled on a tracked node, in its
-    /// tracked namespace — the pods `kubectl debug node` creates. Matching on
-    /// the name prefix *and* `spec.nodeName` avoids touching unrelated pods.
+    /// tracked namespace, carrying the unique container name sofka minted for
+    /// it. Keeps failed entries tracked so `:debug-clean` can be retried.
     pub(super) fn do_cleanup_debuggers(&mut self) {
-        let targets = std::mem::take(&mut self.launched_node_debuggers);
+        let targets = self.launched_node_debuggers.clone();
+        if targets.is_empty() {
+            return;
+        }
+        let mut nodes: Vec<&str> = targets.iter().map(|d| d.node.as_str()).collect();
+        nodes.sort_unstable();
+        nodes.dedup();
+        self.note_action("debug-clean", nodes.join(", "));
         let claim = self.claim_status(format!("cleaning up {} node debugger(s)…", targets.len()));
         let client = self.cluster.client.clone();
         let tx = self.tx.clone();
@@ -1367,18 +1392,23 @@ impl App {
         tokio::spawn(async move {
             let mut deleted = 0usize;
             let mut failed: Vec<String> = Vec::new();
-            for (ns, node) in targets {
-                let pods: Api<Pod> = Api::namespaced(client.clone(), &ns);
+            let mut cleaned: Vec<LaunchedNodeDebugger> = Vec::new();
+            for entry in targets {
+                let pods: Api<Pod> = Api::namespaced(client.clone(), &entry.namespace);
                 let listed = pods
-                    .list(&ListParams::default().fields(&format!("spec.nodeName={node}")))
+                    .list(&ListParams::default().fields(&format!("spec.nodeName={}", entry.node)))
                     .await;
                 let list = match listed {
                     Ok(l) => l,
                     Err(e) => {
-                        failed.push(format!("{ns} (node {node}): list failed: {e}"));
+                        failed.push(format!(
+                            "{} (node {}): list failed: {e}",
+                            entry.namespace, entry.node
+                        ));
                         continue;
                     }
                 };
+                let mut entry_failed = false;
                 for pod in list.items {
                     let Some(name) = pod.metadata.name.as_deref() else {
                         continue;
@@ -1386,10 +1416,23 @@ impl App {
                     if !name.starts_with("node-debugger-") {
                         continue;
                     }
+                    let owns_container = pod.spec.as_ref().is_some_and(|spec| {
+                        spec.containers.iter().any(|c| c.name == entry.container)
+                    });
+                    if !owns_container {
+                        continue;
+                    }
                     match pods.delete(name, &DeleteParams::default()).await {
                         Ok(_) => deleted += 1,
-                        Err(e) => failed.push(format!("{ns}/{name}: {e}")),
+                        Err(kube::Error::Api(status)) if status.code == 404 => {}
+                        Err(e) => {
+                            entry_failed = true;
+                            failed.push(format!("{}/{name}: {e}", entry.namespace));
+                        }
                     }
+                }
+                if !entry_failed {
+                    cleaned.push(entry);
                 }
             }
             let _ = tx
@@ -1398,6 +1441,7 @@ impl App {
                     claim,
                     deleted,
                     failed,
+                    cleaned,
                 })
                 .await;
         });
@@ -2251,6 +2295,10 @@ impl App {
         src: String,
         dest: String,
     ) {
+        if let Err(e) = self.cp_argv(&ns, &pod, container.as_deref(), upload, &src, &dest) {
+            self.flash_warn(&e);
+            return;
+        }
         if !upload {
             self.start_transfer(ns, pod, container, false, src, dest);
             return;
@@ -2302,7 +2350,10 @@ impl App {
         argv
     }
 
-    /// The `kubectl cp` argv for a transfer, pinned to the active context.
+    /// Validate paths and build the `kubectl cp` argv for a transfer, pinned
+    /// to the active context. `--` terminates flag parsing before paths, and
+    /// `:` is rejected because `kubectl cp` splits on `:` to separate pod from
+    /// path.
     pub(super) fn cp_argv(
         &self,
         ns: &str,
@@ -2311,7 +2362,19 @@ impl App {
         upload: bool,
         src: &str,
         dest: &str,
-    ) -> Vec<String> {
+    ) -> Result<Vec<String>, String> {
+        for (label, value) in [
+            ("namespace", ns),
+            ("pod", pod),
+            ("source path", src),
+            ("destination path", dest),
+        ] {
+            if value.contains(':') {
+                return Err(format!(
+                    "kubectl cp cannot address {label} {value:?} — a ':' separates pod from path"
+                ));
+            }
+        }
         let (from, to) = if upload {
             (src.to_string(), format!("{pod}:{dest}"))
         } else {
@@ -2322,9 +2385,10 @@ impl App {
         if let Some(c) = container {
             argv.extend(["-c".into(), c.to_string()]);
         }
+        argv.push("--".into());
         argv.push(from);
         argv.push(to);
-        argv
+        Ok(argv)
     }
 
     /// Run `kubectl cp` off-thread, reporting progress and flashing the
@@ -2345,7 +2409,13 @@ impl App {
         src: String,
         dest: String,
     ) {
-        let job = self.begin_transfer(ns, pod, container, upload, src, dest);
+        let job = match self.begin_transfer(ns, pod, container, upload, src, dest) {
+            Ok(job) => job,
+            Err(e) => {
+                self.flash_warn(&e);
+                return;
+            }
+        };
         // Never under test: `kubectl cp` here would reach the developer's own
         // current context. Everything the tests need is either in the job
         // (which they build the same way) or in the messages the task would
@@ -2367,8 +2437,8 @@ impl App {
         upload: bool,
         src: String,
         dest: String,
-    ) -> super::transfer::TransferJob {
-        let argv = self.cp_argv(&ns, &pod, container.as_deref(), upload, &src, &dest);
+    ) -> Result<super::transfer::TransferJob, String> {
+        let argv = self.cp_argv(&ns, &pod, container.as_deref(), upload, &src, &dest)?;
         let (from, to) = (&argv[argv.len() - 2], &argv[argv.len() - 1]);
         let label = format!("copying {from} → {to}");
         self.note_action(
@@ -2376,8 +2446,9 @@ impl App {
             format!("{pod} in {ns}"),
         );
         let claim = self.claim_status(format!("{label}…"));
+        self.acquire_pvc_helper_transfer(&ns, &pod, claim);
         let known = self.register_transfer(claim, label, upload, &src);
-        super::transfer::TransferJob {
+        Ok(super::transfer::TransferJob {
             cp: argv,
             // `-i` for an upload only: its watcher stops when stdin closes,
             // and a download's one-shot `du` has nothing to wait for.
@@ -2389,7 +2460,7 @@ impl App {
             claim,
             generation: self.generation,
             tx: self.tx.clone(),
-        }
+        })
     }
 
     /// Open the `t` action menu (Flux suspend/resume, CronJob
@@ -2646,51 +2717,47 @@ impl App {
         let tx = self.tx.clone();
         let genr = self.generation;
         tokio::spawn(async move {
-            let mut failed = false;
+            const MAX_ATTEMPTS: usize = 5;
+            let mut errors = Vec::new();
             for (name, ns) in targets {
                 let api = kind.api(client.clone(), &ns);
-                let obj = match api.get(&name).await {
-                    Ok(o) => o,
-                    Err(e) => {
-                        failed = true;
-                        let _ = tx
-                            .send(Msg::Flash {
-                                generation: genr,
-                                claim,
-                                message: format!("{verb} {name} failed: {e}"),
-                                err: true,
-                            })
-                            .await;
-                        continue;
+                for attempt in 1..=MAX_ATTEMPTS {
+                    let obj = match api.get(&name).await {
+                        Ok(o) => o,
+                        Err(e) => {
+                            errors.push(format!("{verb} {name} failed: {e}"));
+                            break;
+                        }
+                    };
+                    let patch = if is_app {
+                        Patch::Merge(argocd_suspend_patch(&obj, suspend))
+                    } else {
+                        Patch::Merge(argocd_appset_suspend_patch(&obj, suspend))
+                    };
+                    match api.patch(&name, &PatchParams::default(), &patch).await {
+                        Ok(_) => break,
+                        Err(kube::Error::Api(status))
+                            if status.code == 409 && attempt < MAX_ATTEMPTS =>
+                        {
+                            continue;
+                        }
+                        Err(e) => {
+                            errors.push(format!("{verb} {name} failed: {e}"));
+                            break;
+                        }
                     }
-                };
-                let patch = if is_app {
-                    Patch::Merge(argocd_suspend_patch(&obj, suspend))
-                } else {
-                    Patch::Merge(argocd_appset_suspend_patch(&obj, suspend))
-                };
-                if let Err(e) = api.patch(&name, &PatchParams::default(), &patch).await {
-                    failed = true;
-                    let _ = tx
-                        .send(Msg::Flash {
-                            generation: genr,
-                            claim,
-                            message: format!("{verb} {name} failed: {e}"),
-                            err: true,
-                        })
-                        .await;
                 }
             }
-            if !failed {
-                let _ = tx
-                    .send(Msg::Flash {
-                        generation: genr,
-                        claim,
-                        message: ok_message,
-                        err: false,
-                    })
-                    .await;
-            }
+            let err = !errors.is_empty();
+            let message = if err { errors.join("; ") } else { ok_message };
+            let _ = tx
+                .send(Msg::Flash {
+                    generation: genr,
+                    claim,
+                    message,
+                    err,
+                })
+                .await;
         });
     }
 
@@ -2956,46 +3023,30 @@ impl App {
         let tx = self.tx.clone();
         let genr = self.generation;
         tokio::spawn(async move {
-            let mut failed = false;
+            let mut errors = Vec::new();
             for (name, ns, job) in jobs {
                 let api: Api<DynamicObject> = Api::namespaced_with(client.clone(), &ns, &job_ar);
                 let job: DynamicObject = match serde_json::from_value(job) {
                     Ok(j) => j,
                     Err(e) => {
-                        failed = true;
-                        let _ = tx
-                            .send(Msg::Flash {
-                                generation: genr,
-                                claim,
-                                message: format!("trigger {name} failed: {e}"),
-                                err: true,
-                            })
-                            .await;
+                        errors.push(format!("trigger {name} failed: {e}"));
                         continue;
                     }
                 };
                 if let Err(e) = api.create(&PostParams::default(), &job).await {
-                    failed = true;
-                    let _ = tx
-                        .send(Msg::Flash {
-                            generation: genr,
-                            claim,
-                            message: format!("trigger {name} failed: {e}"),
-                            err: true,
-                        })
-                        .await;
+                    errors.push(format!("trigger {name} failed: {e}"));
                 }
             }
-            if !failed {
-                let _ = tx
-                    .send(Msg::Flash {
-                        generation: genr,
-                        claim,
-                        message: done_label,
-                        err: false,
-                    })
-                    .await;
-            }
+            let err = !errors.is_empty();
+            let message = if err { errors.join("; ") } else { done_label };
+            let _ = tx
+                .send(Msg::Flash {
+                    generation: genr,
+                    claim,
+                    message,
+                    err,
+                })
+                .await;
         });
     }
 
@@ -3480,34 +3531,40 @@ impl App {
         let tx = self.tx.clone();
         let genr = self.generation;
         tokio::spawn(async move {
-            let mut failed = false;
+            let mut errors = Vec::new();
             for (name, ns) in targets {
                 let mut argv = helm_base.clone();
                 argv.extend(["uninstall".to_string(), name.clone(), "-n".to_string(), ns]);
                 if let Err(e) = runner(argv).await {
-                    failed = true;
-                    let _ = tx
-                        .send(Msg::Flash {
-                            generation: genr,
-                            claim,
-                            message: format!("helm uninstall {name} failed: {e}"),
-                            err: true,
-                        })
-                        .await;
+                    errors.push(format!("helm uninstall {name} failed: {e}"));
                 }
             }
-            if !failed {
-                let _ = tx
-                    .send(Msg::Flash {
-                        generation: genr,
-                        claim,
-                        message: done_label,
-                        err: false,
-                    })
-                    .await;
-            }
+            let err = !errors.is_empty();
+            let message = if err { errors.join("; ") } else { done_label };
+            let _ = tx
+                .send(Msg::Flash {
+                    generation: genr,
+                    claim,
+                    message,
+                    err,
+                })
+                .await;
         });
     }
+}
+
+/// Mint a unique DNS-1123 container name for a `kubectl debug node/<node>`
+/// session so `:debug-clean` only deletes debugger pods sofka created.
+fn node_debug_container_name() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_default();
+    format!("sofka-dbg-{pid:x}-{ts:x}-{n:x}")
 }
 
 /// Build the `kubectl port-forward` target string for a resource kind.

@@ -73,28 +73,33 @@ const ARGOCD_APPSYNC_STASH: &str = "sofka.io/argocd-applications-sync";
 /// falls back to an empty `automated: {}`.
 pub(super) fn argocd_suspend_patch(obj: &DynamicObject, suspend: bool) -> Value {
     use base64::Engine;
-    if suspend {
-        let stash = obj.data.pointer("/spec/syncPolicy/automated").map(|v| {
-            base64::engine::general_purpose::STANDARD
-                .encode(serde_json::to_string(v).unwrap_or_default().as_bytes())
-        });
+    let existing_stash = obj
+        .metadata
+        .annotations
+        .as_ref()
+        .and_then(|a| a.get(ARGOCD_AUTOMATED_STASH));
+    let mut patch = if suspend {
+        let stash = obj
+            .data
+            .pointer("/spec/syncPolicy/automated")
+            .filter(|v| !v.is_null())
+            .map(|v| {
+                base64::engine::general_purpose::STANDARD
+                    .encode(serde_json::to_string(v).unwrap_or_default().as_bytes())
+            });
         let mut patch = json!({"spec": {"syncPolicy": {"automated": null}}});
         if let Some(s) = stash {
             patch["metadata"]["annotations"][ARGOCD_AUTOMATED_STASH] = json!(s);
         }
         patch
     } else {
-        let annotation = obj
-            .metadata
-            .annotations
-            .as_ref()
-            .and_then(|a| a.get(ARGOCD_AUTOMATED_STASH));
-        match annotation {
+        match existing_stash {
             Some(s) => {
                 let decoded = base64::engine::general_purpose::STANDARD
                     .decode(s)
                     .ok()
-                    .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+                    .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                    .filter(|v| v.is_object());
                 let mut patch =
                     json!({"metadata": {"annotations": {ARGOCD_AUTOMATED_STASH: null}}});
                 patch["spec"]["syncPolicy"]["automated"] = decoded.unwrap_or_else(|| json!({}));
@@ -102,7 +107,16 @@ pub(super) fn argocd_suspend_patch(obj: &DynamicObject, suspend: bool) -> Value 
             }
             None => json!({"spec": {"syncPolicy": {"automated": {}}}}),
         }
+    };
+    if let Some(rv) = obj
+        .metadata
+        .resource_version
+        .as_deref()
+        .filter(|s| !s.is_empty())
+    {
+        patch["metadata"]["resourceVersion"] = json!(rv);
     }
+    patch
 }
 
 /// ArgoCD ApplicationSet suspend/resume patch, built from the live object.
@@ -111,48 +125,64 @@ pub(super) fn argocd_suspend_patch(obj: &DynamicObject, suspend: bool) -> Value 
 /// (a string: `sync`, `create-only`, `create-update`, `create-delete`). There is
 /// no `none`/`disabled` mode, so suspend sets it to `create-only` (closest to
 /// suspended — stops updates/deletes of existing child Applications). The
-/// original value is base64-stashed into an annotation so resume restores it
-/// exactly. When the annotation is absent, resume falls back to `"sync"`.
+/// original value (or `null` when unset) is base64-stashed into an annotation
+/// so resume restores it exactly without escalating unset policies to `"sync"`,
+/// and re-suspending an already-stashed ApplicationSet keeps the original stash.
 pub(super) fn argocd_appset_suspend_patch(obj: &DynamicObject, suspend: bool) -> Value {
     use base64::Engine;
     const SUSPEND_MODE: &str = "create-only";
-    if suspend {
-        let current = obj
-            .data
-            .pointer("/spec/syncPolicy/applicationsSync")
-            .and_then(Value::as_str)
-            .unwrap_or("sync");
-        let stash = base64::engine::general_purpose::STANDARD.encode(
-            serde_json::to_string(current)
-                .unwrap_or_default()
-                .as_bytes(),
-        );
-        json!({
+    let existing_stash = obj
+        .metadata
+        .annotations
+        .as_ref()
+        .and_then(|a| a.get(ARGOCD_APPSYNC_STASH));
+    let mut patch = if suspend {
+        let mut patch = json!({
             "spec": {"syncPolicy": {"applicationsSync": SUSPEND_MODE}},
-            "metadata": {"annotations": {ARGOCD_APPSYNC_STASH: stash}}
-        })
+        });
+        if existing_stash.is_none() {
+            let current = obj
+                .data
+                .pointer("/spec/syncPolicy/applicationsSync")
+                .and_then(Value::as_str)
+                .map(|s| json!(s))
+                .unwrap_or(Value::Null);
+            let stash = base64::engine::general_purpose::STANDARD.encode(
+                serde_json::to_string(&current)
+                    .unwrap_or_default()
+                    .as_bytes(),
+            );
+            patch["metadata"]["annotations"][ARGOCD_APPSYNC_STASH] = json!(stash);
+        }
+        patch
     } else {
-        let annotation = obj
-            .metadata
-            .annotations
-            .as_ref()
-            .and_then(|a| a.get(ARGOCD_APPSYNC_STASH));
-        match annotation {
+        match existing_stash {
             Some(s) => {
                 let decoded = base64::engine::general_purpose::STANDARD
                     .decode(s)
                     .ok()
-                    .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-                    .and_then(|v| v.as_str().map(String::from));
-                let restored = decoded.unwrap_or_else(|| "sync".into());
+                    .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+                let restored = match decoded {
+                    Some(Value::String(mode)) => json!(mode),
+                    _ => Value::Null,
+                };
                 json!({
                     "spec": {"syncPolicy": {"applicationsSync": restored}},
                     "metadata": {"annotations": {ARGOCD_APPSYNC_STASH: null}}
                 })
             }
-            None => json!({"spec": {"syncPolicy": {"applicationsSync": "sync"}}}),
+            None => json!({"spec": {"syncPolicy": {"applicationsSync": null}}}),
         }
+    };
+    if let Some(rv) = obj
+        .metadata
+        .resource_version
+        .as_deref()
+        .filter(|s| !s.is_empty())
+    {
+        patch["metadata"]["resourceVersion"] = json!(rv);
     }
+    patch
 }
 
 /// Why [`argocd_sync_patch`] refuses an Application: the same text as Argo
@@ -524,16 +554,7 @@ pub(super) fn drainable_pod(pod: &Pod) -> bool {
     {
         return false;
     }
-    if pod
-        .metadata
-        .owner_references
-        .as_ref()
-        .is_some_and(|owners| {
-            owners
-                .iter()
-                .any(|owner| owner.kind.eq_ignore_ascii_case("DaemonSet"))
-        })
-    {
+    if super::drain::is_daemonset_pod(pod) {
         return false;
     }
     !matches!(

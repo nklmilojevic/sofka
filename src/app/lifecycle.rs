@@ -1217,20 +1217,28 @@ impl App {
     }
 
     fn handle_msg_unrestored(&mut self, msg: Msg) -> MessageSelection {
+        let matches_container_pod = |key: &str| {
+            self.container_pod.as_ref().is_some_and(|(ns, pod)| {
+                key == format!("{ns}/{pod}") || key == format!("pods/{ns}/{pod}")
+            })
+        };
         let refresh_containers = match &msg {
             Msg::Applied {
                 generation, key, ..
             }
             | Msg::Deleted { generation, key } => {
-                *generation == self.generation
-                    && self
-                        .container_pod
-                        .as_ref()
-                        .is_some_and(|(ns, pod)| key == &format!("{ns}/{pod}"))
+                *generation == self.generation && matches_container_pod(key)
             }
             Msg::Reset { generation } | Msg::Synced { generation } => {
                 *generation == self.generation
             }
+            Msg::NamespaceWatch {
+                generation, event, ..
+            } if *generation == self.generation => match event.as_ref() {
+                Msg::Applied { key, .. } | Msg::Deleted { key, .. } => matches_container_pod(key),
+                Msg::Reset { .. } | Msg::Synced { .. } => true,
+                _ => false,
+            },
             _ => false,
         };
         let selection = self.handle_msg_inner(msg);
@@ -1276,14 +1284,19 @@ impl App {
     }
 
     fn handle_msg_inner(&mut self, msg: Msg) -> MessageSelection {
-        let preserve_selection = matches!(
-            &msg,
+        let preserve_selection = match &msg {
             Msg::Applied { generation, .. }
-                | Msg::Deleted { generation, .. }
-                | Msg::Reset { generation }
-                | Msg::Synced { generation }
-                if *generation == self.generation
-        );
+            | Msg::Deleted { generation, .. }
+            | Msg::Reset { generation }
+            | Msg::Synced { generation } => *generation == self.generation,
+            Msg::NamespaceWatch {
+                generation, event, ..
+            } if *generation == self.generation => matches!(
+                event.as_ref(),
+                Msg::Applied { .. } | Msg::Deleted { .. } | Msg::Reset { .. } | Msg::Synced { .. }
+            ),
+            _ => false,
+        };
         match msg {
             Msg::NamespacePattern {
                 generation,
@@ -1450,7 +1463,9 @@ impl App {
                 self.last_error = Some(error.clone());
                 self.borrow_status(format!("internal error: {error}"), true);
             }
-            Msg::Notify { epoch, id, text } if epoch == self.notify_epoch => {
+            Msg::Notify { epoch, id, text }
+                if epoch == self.notify_epoch && self.notify_tasks.contains_key(&id) =>
+            {
                 let text = match self.notify_notes.get(&id) {
                     Some(note) => format!("{note} - {text}"),
                     None => text,
@@ -1576,6 +1591,15 @@ impl App {
                 crate::log_warn!("table.error", kind = self.kind_plural, error = error);
                 self.last_error = Some(error.clone());
                 self.borrow_status(error, true);
+            }
+            Msg::DirFile {
+                generation,
+                claim,
+                request,
+                title,
+                result,
+            } if generation == self.generation => {
+                self.finish_dir_file(claim, request, title, result)
             }
             Msg::DirPlan {
                 generation,
@@ -1874,24 +1898,31 @@ impl App {
                 claim,
                 deleted,
                 failed,
-            } if generation == self.generation => {
-                if failed.is_empty() {
-                    self.set_claimed_status(
-                        claim,
-                        format!("removed {deleted} node debugger pod(s)"),
-                        false,
-                    );
-                } else {
-                    let shown: Vec<&str> = failed.iter().take(3).map(String::as_str).collect();
-                    self.set_claimed_status(
-                        claim,
-                        format!(
-                            "debug-clean: removed {deleted}, {} failed — {}",
-                            failed.len(),
-                            shown.join("; ")
-                        ),
-                        true,
-                    );
+                cleaned,
+            } => {
+                if !cleaned.is_empty() {
+                    self.launched_node_debuggers
+                        .retain(|entry| !cleaned.contains(entry));
+                }
+                if generation == self.generation {
+                    if failed.is_empty() {
+                        self.set_claimed_status(
+                            claim,
+                            format!("removed {deleted} node debugger pod(s)"),
+                            false,
+                        );
+                    } else {
+                        let shown: Vec<&str> = failed.iter().take(3).map(String::as_str).collect();
+                        self.set_claimed_status(
+                            claim,
+                            format!(
+                                "debug-clean: removed {deleted}, {} failed — {}",
+                                failed.len(),
+                                shown.join("; ")
+                            ),
+                            true,
+                        );
+                    }
                 }
             }
             Msg::Bundle {
@@ -2302,6 +2333,7 @@ impl App {
                     // The live connection is unaffected; only the name moves.
                     if self.cluster.context == old {
                         self.cluster.context = new.clone();
+                        self.cluster.rename_cli_context(&old, &new);
                         if let Some(recents) = self.recent_namespaces.remove(&old) {
                             self.recent_namespaces.insert(new.clone(), recents);
                         }

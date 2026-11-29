@@ -542,6 +542,17 @@ pub fn helper_options(
     let Some(sub_path) = &original.sub_path else {
         return Err("Cannot recover a subPathExpr mount without changing its boundaries.".into());
     };
+    helper_options_for_claim(pods, claim, sub_path, original.read_only)
+}
+
+/// Compute helper-pod scheduling and mount constraints from the claim's
+/// `spec.accessModes` and any non-finished pods currently referencing it.
+pub fn helper_options_for_claim(
+    pods: &[DynamicObject],
+    claim: &DynamicObject,
+    sub_path: &str,
+    read_only: bool,
+) -> Result<HelperOptions, String> {
     let name = claim.metadata.name.as_deref().unwrap_or_default();
     let consumers: Vec<_> = pods
         .iter()
@@ -589,8 +600,8 @@ pub fn helper_options(
     }
     Ok(HelperOptions {
         node,
-        sub_path: sub_path.clone(),
-        read_only: original.read_only || modes == ["ReadOnlyMany"],
+        sub_path: sub_path.to_owned(),
+        read_only: read_only || modes == ["ReadOnlyMany"],
     })
 }
 
@@ -2544,6 +2555,7 @@ mod recovery_tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn missing_tool_checks_are_specific_and_report_before_listing() {
         for error in [

@@ -4,6 +4,13 @@ use super::*;
 /// of the 300-character delivered message.
 const NOTE_MAX: usize = 80;
 
+/// Cap on concurrent notifier subprocesses so a burst or hung notifier script
+/// cannot spawn unbounded background processes.
+pub(super) const NOTIFY_MAX_CONCURRENT: usize = 4;
+
+/// Ceiling on how long one notifier subprocess may run before being killed.
+const NOTIFY_CMD_TIMEOUT: Duration = Duration::from_secs(15);
+
 impl App {
     /// `:notify` — toggle a watch-notification on the selected object. While
     /// active, every state change the watch sees for it (the same transitions
@@ -177,13 +184,37 @@ impl App {
         let Some(argv) = notification_command(&self.notify_cfg, in_herdr_pane(), text) else {
             return;
         };
+        let Ok(permit) = self.notify_permits.clone().try_acquire_owned() else {
+            crate::log_warn!(
+                "notify.command",
+                command = argv[0],
+                reason = "concurrency limit reached"
+            );
+            return;
+        };
         let mut cmd = tokio::process::Command::new(&argv[0]);
         cmd.args(&argv[1..])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        if let Err(e) = cmd.spawn() {
-            self.flash_warn(&format!("notify command '{}' failed: {e}", argv[0]));
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        match cmd.spawn() {
+            Ok(mut child) => {
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    if tokio::time::timeout(NOTIFY_CMD_TIMEOUT, child.wait())
+                        .await
+                        .is_err()
+                    {
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                    }
+                });
+            }
+            Err(e) => {
+                drop(permit);
+                self.flash_warn(&format!("notify command '{}' failed: {e}", argv[0]));
+            }
         }
     }
 }

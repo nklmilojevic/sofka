@@ -23,64 +23,62 @@ impl App {
         // The literal arms are listed in `views::BUILTIN_DRILLS`, which is
         // how `compile` knows to warn about a `drill` configured on one of
         // them. Add a kind here, add it there.
-        match self.kind_plural.as_str() {
-            "namespaces" => self.drill_into_namespace(&name),
-            "nodes" => self.drill_to_pods(
+        let group = self.kind.as_ref().map_or("", |k| k.ar.group.as_str());
+        match (group, self.kind_plural.as_str()) {
+            ("", "namespaces") => self.drill_into_namespace(&name),
+            ("", "nodes") => self.drill_to_pods(
                 String::new(),
                 None,
                 Some(format!("spec.nodeName={name}")),
                 format!("node/{name}"),
             ),
-            "deployments" | "statefulsets" | "daemonsets" | "replicasets" | "jobs" => {
-                match label_selector(&obj, "matchLabels") {
-                    Some(sel) => self.drill_to_pods(
-                        ns,
-                        Some(sel),
-                        None,
-                        format!("{}/{name}", trim_s(&self.kind_plural)),
-                    ),
-                    None => self.flash_warn("no pod selector on this object"),
-                }
-            }
-            "services" => match label_selector(&obj, "selector") {
+            ("apps", "deployments" | "statefulsets" | "daemonsets" | "replicasets")
+            | ("batch", "jobs") => match label_selector(&obj, "matchLabels") {
+                Some(sel) => self.drill_to_pods(
+                    ns,
+                    Some(sel),
+                    None,
+                    format!("{}/{name}", trim_s(&self.kind_plural)),
+                ),
+                None => self.flash_warn("no pod selector on this object"),
+            },
+            ("", "services") => match label_selector(&obj, "selector") {
                 Some(sel) => self.drill_to_pods(ns, Some(sel), None, format!("svc/{name}")),
                 None => self.flash_warn("service has no selector"),
             },
-            "roles" | "clusterroles" | "rolebindings" | "clusterrolebindings"
-                if self
-                    .kind
-                    .as_ref()
-                    .is_some_and(|k| k.ar.group == "rbac.authorization.k8s.io") =>
-            {
-                self.open_rbac_object(&obj)
+            (
+                "rbac.authorization.k8s.io",
+                "roles" | "clusterroles" | "rolebindings" | "clusterrolebindings",
+            ) => self.open_rbac_object(&obj),
+            ("", "pods") => self.open_containers(&obj),
+            (_, ns_resources::VIEW) if self.ns_resources_active() => {
+                self.drill_into_ns_resource(&obj)
             }
-            "pods" => self.open_containers(&obj),
-            ns_resources::VIEW if self.ns_resources_active() => self.drill_into_ns_resource(&obj),
-            api_resources::VIEW if self.api_resources_active() => {
+            (_, api_resources::VIEW) if self.api_resources_active() => {
                 self.drill_into_api_resource(&obj)
             }
-            "cronjobs" => self.drill_into_cronjob_jobs(&obj),
+            ("batch", "cronjobs") => self.drill_into_cronjob_jobs(&obj),
             // enter on a CRD lists its custom resources, not its YAML.
-            "customresourcedefinitions" => self.drill_into_crd(&obj),
+            ("apiextensions.k8s.io", "customresourcedefinitions") => self.drill_into_crd(&obj),
             // Helm: release -> every revision, revision -> its values.
-            "helm" => self.drill_into_helm_history(&obj),
-            "helmhistory" => self.open_helm_values(&obj),
+            ("", "helm") => self.drill_into_helm_history(&obj),
+            ("", "helmhistory") => self.open_helm_values(&obj),
             // Rollout history: revision -> what rolling back to it changes.
-            crate::rollout::VIEW => self.open_rollout_diff(&obj),
+            ("apps", crate::rollout::VIEW) => self.open_rollout_diff(&obj),
             // A Flux HelmRelease bridges into the same native inspector:
             // enter opens the history of the Helm release it manages.
-            "helmreleases" => self.drill_into_helmrelease(&obj),
+            ("helm.toolkit.fluxcd.io", "helmreleases") => self.drill_into_helmrelease(&obj),
             // Argo CD: sync, health and what's blocking, rather than raw YAML
             // that never says which managed resource drifted. A configured
             // drill still wins, so this is not in `views::BUILTIN_DRILLS`.
-            "applications" | "applicationsets"
+            (_, "applications" | "applicationsets")
                 if self.argocd_kind() && self.configured_drill().is_none() =>
             {
                 self.show_argocd(obj)
             }
             // flux-operator: what the object applied and what feeds it, in
             // the GitOps view. A configured drill still wins.
-            "resourcesets" | "fluxinstances"
+            (_, "resourcesets" | "fluxinstances")
                 if self.flux_operator_kind() && self.configured_drill().is_none() =>
             {
                 self.open_gitops()

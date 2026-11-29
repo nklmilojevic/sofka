@@ -17,6 +17,92 @@ const LIST_TIMEOUT: Duration = Duration::from_secs(20);
 const HELPER_READY_TIMEOUT: Duration = Duration::from_secs(90);
 const HELPER_POLL: Duration = Duration::from_millis(500);
 
+/// A PVC-explore helper pod created by this session, tracked from the moment
+/// `POST /pods` succeeds with the [`Client`] of the cluster it lives in.
+/// Ref-counting active `kubectl cp` transfers guarantees closing the browser,
+/// switching contexts, or quitting never deletes a helper pod mid-transfer.
+pub(super) struct TrackedPvcHelper {
+    pub(super) client: Client,
+    pub(super) namespace: String,
+    pub(super) pod: String,
+    pub(super) active_claims: HashSet<StatusClaim>,
+    pub(super) pending_delete: bool,
+}
+
+#[derive(Default)]
+pub(super) struct PvcHelperState {
+    pub(super) active: Vec<TrackedPvcHelper>,
+    recently_deleted: std::collections::VecDeque<(String, String)>,
+}
+
+impl PvcHelperState {
+    fn note_deleted(&mut self, namespace: &str, pod: &str) {
+        let key = (namespace.to_string(), pod.to_string());
+        if !self.recently_deleted.contains(&key) {
+            if self.recently_deleted.len() >= 32 {
+                self.recently_deleted.pop_front();
+            }
+            self.recently_deleted.push_back(key);
+        }
+    }
+
+    fn take_deleted(&mut self, namespace: &str, pod: &str) -> bool {
+        if let Some(idx) = self
+            .recently_deleted
+            .iter()
+            .position(|(ns, p)| ns == namespace && p == pod)
+        {
+            self.recently_deleted.remove(idx);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+pub(super) type PvcHelperRegistry = std::sync::Arc<std::sync::Mutex<PvcHelperState>>;
+
+fn track_pvc_helper(registry: &PvcHelperRegistry, client: Client, namespace: &str, pod: &str) {
+    let mut state = registry.lock().unwrap_or_else(|e| e.into_inner());
+    if !state
+        .active
+        .iter()
+        .any(|h| h.namespace == namespace && h.pod == pod)
+    {
+        state.active.push(TrackedPvcHelper {
+            client,
+            namespace: namespace.to_string(),
+            pod: pod.to_string(),
+            active_claims: HashSet::new(),
+            pending_delete: false,
+        });
+    }
+}
+
+fn untrack_pvc_helper(registry: &PvcHelperRegistry, namespace: &str, pod: &str) {
+    let mut state = registry.lock().unwrap_or_else(|e| e.into_inner());
+    state
+        .active
+        .retain(|h| !(h.namespace == namespace && h.pod == pod));
+}
+
+fn helper_is_abandoned(registry: &PvcHelperRegistry, namespace: &str, pod: &str) -> bool {
+    let state = registry.lock().unwrap_or_else(|e| e.into_inner());
+    state
+        .active
+        .iter()
+        .find(|h| h.namespace == namespace && h.pod == pod)
+        .is_none_or(|h| h.pending_delete)
+}
+
+fn is_transient_kube_error(err: &kube::Error) -> bool {
+    match err {
+        kube::Error::Api(status) => matches!(status.code, 408 | 429 | 500 | 502 | 503 | 504),
+        kube::Error::Service(_) | kube::Error::HyperError(_) => true,
+        _ => false,
+    }
+}
+
 /// What the user asked for before sofka knew which pod could serve it.
 /// Resolving a claim is asynchronous (and may need a helper pod), so the
 /// intent has to survive the round trip.
@@ -338,6 +424,14 @@ impl App {
             ));
             return;
         }
+        if mount.helper {
+            track_pvc_helper(
+                &self.pvc_helpers,
+                self.cluster.client.clone(),
+                &namespace,
+                &mount.pod,
+            );
+        }
         let path = mount.path.clone();
         self.pvc.mount = Some(mount);
         match intent {
@@ -458,15 +552,21 @@ impl App {
         let status = self.claim_status(format!("starting a helper pod for {claim}…"));
         let context = self.cluster.context.clone();
         let client = self.cluster.client.clone();
+        let tracked = self.pvc_helpers.clone();
         let tx = self.tx.clone();
         let genr = self.generation;
         tokio::spawn(async move {
             let result = async {
-                if let Some(original) = original {
-                    let plan = load_recovery_plan(client.clone(), &ns, &claim, &original).await?;
-                    pvc::apply_helper_options(&mut manifest, &plan.helper?);
-                }
-                start_helper(client, &ns, manifest).await
+                let options = match original {
+                    Some(original) => {
+                        load_recovery_plan(client.clone(), &ns, &claim, &original)
+                            .await?
+                            .helper?
+                    }
+                    None => load_claim_helper_options(client.clone(), &ns, &claim).await?,
+                };
+                pvc::apply_helper_options(&mut manifest, &options);
+                start_helper(client, &ns, manifest, tracked).await
             }
             .await;
             let _ = tx
@@ -840,6 +940,13 @@ impl App {
             self.flash_warn("nothing selected to download");
             return;
         };
+        if entry.kind == pvc::EntryKind::Link {
+            self.flash_warn(&format!(
+                "refusing to download symlink {} — navigate to its target instead",
+                entry.name
+            ));
+            return;
+        }
         let Some(mount) = self.pvc.mount.clone() else {
             return;
         };
@@ -897,6 +1004,20 @@ impl App {
         if !self.transferable(&entry, &src, &dest) {
             return;
         }
+        let existing_remote = self.pvc.remote.iter().find(|e| e.name == entry.name);
+        if existing_remote.is_some_and(|e| e.kind == pvc::EntryKind::Link) {
+            self.flash_warn(&format!(
+                "refusing to upload over remote symlink {}",
+                entry.name
+            ));
+            return;
+        }
+        let overwrite = existing_remote.is_some();
+        let base_level = if overwrite {
+            ConfirmLevel::Plain
+        } else {
+            ConfirmLevel::None
+        };
         let claim = self.pvc.claim.clone();
         let ns = self.pvc.namespace.clone();
         let targets = [(claim.clone(), ns.clone())];
@@ -910,7 +1031,7 @@ impl App {
             "transfer",
             "pods",
             &[(mount.pod.clone(), ns.clone())],
-            ConfirmLevel::None,
+            base_level,
         ) else {
             return;
         };
@@ -918,7 +1039,11 @@ impl App {
         else {
             return;
         };
-        let label = format!("Upload {src} into {claim}:{dest}?");
+        let label = if overwrite {
+            format!("{dest} already exists on {claim}. Overwrite it with {src}?")
+        } else {
+            format!("Upload {src} into {claim}:{dest}?")
+        };
         self.begin_guarded(
             ConfirmAction::Transfer {
                 ns,
@@ -1018,45 +1143,152 @@ impl App {
         self.pvc.listed = false;
     }
 
-    /// Delete the helper pod, if this session created one. Best effort and
-    /// fire-and-forget: `activeDeadlineSeconds` on the pod is the backstop for
-    /// a sofka that never gets to run this (a crash, a `ctrl-c`).
-    pub(super) fn cleanup_pvc_helper(&mut self) {
-        let Some(mount) = self.pvc.mount.take() else {
-            return;
-        };
-        if !mount.helper {
-            self.pvc.mount = Some(mount);
-            return;
+    /// Pin a tracked helper pod while a `kubectl cp` transfer is in flight so
+    /// closing the browser, switching contexts, or quitting does not delete it
+    /// underneath the copy.
+    pub(super) fn acquire_pvc_helper_transfer(&self, ns: &str, pod: &str, claim: StatusClaim) {
+        let mut state = self.pvc_helpers.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(helper) = state
+            .active
+            .iter_mut()
+            .find(|h| h.namespace == ns && h.pod == pod)
+        {
+            helper.active_claims.insert(claim);
         }
-        let ns = self.pvc.namespace.clone();
-        self.delete_helper(ns, mount);
+    }
+
+    /// Release one transfer's hold on any tracked helper pod, deleting helpers
+    /// whose teardown was deferred once their last transfer finishes.
+    pub(super) fn release_pvc_helper_transfer(&mut self, claim: StatusClaim) {
+        let ready_to_delete: Vec<(Client, String, String)> = {
+            let mut state = self.pvc_helpers.lock().unwrap_or_else(|e| e.into_inner());
+            for helper in state.active.iter_mut() {
+                helper.active_claims.remove(&claim);
+            }
+            let mut due = Vec::new();
+            state.active.retain(|h| {
+                if h.pending_delete && h.active_claims.is_empty() {
+                    due.push((h.client.clone(), h.namespace.clone(), h.pod.clone()));
+                    false
+                } else {
+                    true
+                }
+            });
+            for (_, ns, pod) in &due {
+                state.note_deleted(ns, pod);
+            }
+            due
+        };
+        for (client, ns, pod) in ready_to_delete {
+            self.spawn_delete_helper(client, ns, pod);
+        }
+    }
+
+    /// Delete the helper pod, if this session created one (or defer deletion
+    /// until active transfers against it finish). Also cleans up any helper pod
+    /// still starting up from an abandoned session using its originating client.
+    pub(super) fn cleanup_pvc_helper(&mut self) {
+        if let Some(mount) = self.pvc.mount.take() {
+            if mount.helper {
+                let ns = self.pvc.namespace.clone();
+                self.delete_helper(ns, mount);
+            } else {
+                self.pvc.mount = Some(mount);
+            }
+        }
+        // Any other tracked helpers (for example, one still starting up when
+        // the user closed the browser or switched contexts) are marked for
+        // deletion and removed immediately unless an active transfer pins them.
+        let due: Vec<(Client, String, String)> = {
+            let mut state = self.pvc_helpers.lock().unwrap_or_else(|e| e.into_inner());
+            let mut due = Vec::new();
+            for h in state.active.iter_mut() {
+                h.pending_delete = true;
+            }
+            state.active.retain(|h| {
+                if h.pending_delete && h.active_claims.is_empty() {
+                    due.push((h.client.clone(), h.namespace.clone(), h.pod.clone()));
+                    false
+                } else {
+                    true
+                }
+            });
+            for (_, ns, pod) in &due {
+                state.note_deleted(ns, pod);
+            }
+            due
+        };
+        for (client, ns, pod) in due {
+            self.spawn_delete_helper(client, ns, pod);
+        }
     }
 
     /// A resolve arrived for a generation that is over — a dashboard opened, a
     /// context switched, the watch restarted. The pod it names may already
-    /// have been created, so delete it rather than let it sit out its TTL
-    /// holding the volume. Only when it is still this cluster's: after a
-    /// `:ctx` switch the client points somewhere else, and a name that
-    /// resolves in both clusters would be somebody else's pod.
+    /// have been created, so delete it in its originating cluster rather than
+    /// letting it sit out its TTL holding the volume.
     pub(super) fn discard_pvc_target(
         &mut self,
         namespace: String,
         context: String,
         result: Result<Option<Mount>, String>,
     ) {
-        if context != self.cluster.context {
-            // Deleting it would target the wrong cluster. Its own TTL will
-            // reap it, but the user is the only one who can do it sooner.
-            if matches!(&result, Ok(Some(m)) if m.helper) {
-                self.flash_warn(&format!(
-                    "a PVC helper pod was left in {context}/{namespace} — :ctx back and :pvc-clean to remove it now"
-                ));
-            }
+        let Ok(Some(mount)) = result else {
+            return;
+        };
+        if !mount.helper {
             return;
         }
-        if let Ok(Some(mount)) = result {
-            self.delete_helper(namespace, mount);
+        if self.delete_tracked_helper(&namespace, &mount.pod) {
+            return;
+        }
+        if self
+            .pvc_helpers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take_deleted(&namespace, &mount.pod)
+        {
+            return;
+        }
+        if context != self.cluster.context {
+            self.flash_warn(&format!(
+                "a PVC helper pod was left in {context}/{namespace} — :ctx back and :pvc-clean to remove it now"
+            ));
+            return;
+        }
+        self.delete_helper(namespace, mount);
+    }
+
+    /// Look up `(ns, pod)` in [`Self::pvc_helpers`], marking it for deletion
+    /// and immediately deleting it via its originating [`Client`] if no active
+    /// transfer pins it. Returns whether a tracked helper matched.
+    fn delete_tracked_helper(&mut self, ns: &str, pod: &str) -> bool {
+        let found = {
+            let mut state = self.pvc_helpers.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(idx) = state
+                .active
+                .iter()
+                .position(|h| h.namespace == ns && h.pod == pod)
+            {
+                state.active[idx].pending_delete = true;
+                if state.active[idx].active_claims.is_empty() {
+                    let h = state.active.remove(idx);
+                    state.note_deleted(&h.namespace, &h.pod);
+                    Some(Some((h.client, h.namespace, h.pod)))
+                } else {
+                    Some(None)
+                }
+            } else {
+                None
+            }
+        };
+        match found {
+            Some(Some((client, ns, pod))) => {
+                self.spawn_delete_helper(client, ns, pod);
+                true
+            }
+            Some(None) => true,
+            None => false,
         }
     }
 
@@ -1067,31 +1299,69 @@ impl App {
         if !mount.helper {
             return;
         }
+        if self.delete_tracked_helper(&ns, &mount.pod) {
+            return;
+        }
+        if self
+            .pvc_helpers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take_deleted(&ns, &mount.pod)
+        {
+            return;
+        }
+        let client = self.cluster.client.clone();
+        self.spawn_delete_helper(client, ns, mount.pod);
+    }
+
+    fn spawn_delete_helper(&mut self, client: Client, ns: String, pod: String) {
         // Deleting a pod is a mutation, and `:journal` is where the session's
         // mutations are accounted for — including the ones it undoes for you.
-        self.note_action(
-            "pvc-explore helper pod removed",
-            format!("{} in {ns}", mount.pod),
-        );
-        let client = self.cluster.client.clone();
+        self.note_action("pvc-explore helper pod removed", format!("{pod} in {ns}"));
         tokio::spawn(async move {
             let pods: Api<Pod> = Api::namespaced(client, &ns);
-            let _ = pods.delete(&mount.pod, &DeleteParams::default()).await;
+            let _ = pods.delete(&pod, &DeleteParams::default()).await;
         });
     }
 
-    /// Await the helper pod's deletion instead of spawning it. The browser's
-    /// own `esc` can spawn and forget; process exit cannot, because the
-    /// runtime stops before a spawned task is polled.
+    /// Await the deletion of every idle helper pod tracked by this session,
+    /// using each helper's own originating [`Client`]. Helpers pinned by an
+    /// in-flight `kubectl cp` are left alone so quitting never SIGKILLs a copy
+    /// mid-transfer (`activeDeadlineSeconds` reaps them after the copy ends).
     pub async fn shutdown_pvc_helper(&mut self) {
-        let Some(mount) = self.pvc.mount.take() else {
-            return;
-        };
-        if !mount.helper {
-            return;
+        if let Some(mount) = self.pvc.mount.take()
+            && mount.helper
+        {
+            track_pvc_helper(
+                &self.pvc_helpers,
+                self.cluster.client.clone(),
+                &self.pvc.namespace,
+                &mount.pod,
+            );
         }
-        let pods: Api<Pod> = Api::namespaced(self.cluster.client.clone(), &self.pvc.namespace);
-        let _ = pods.delete(&mount.pod, &DeleteParams::default()).await;
+        let due: Vec<(Client, String, String)> = {
+            let mut state = self.pvc_helpers.lock().unwrap_or_else(|e| e.into_inner());
+            let mut due = Vec::new();
+            for h in state.active.iter_mut() {
+                h.pending_delete = true;
+            }
+            state.active.retain(|h| {
+                if h.active_claims.is_empty() {
+                    due.push((h.client.clone(), h.namespace.clone(), h.pod.clone()));
+                    false
+                } else {
+                    true
+                }
+            });
+            for (_, ns, pod) in &due {
+                state.note_deleted(ns, pod);
+            }
+            due
+        };
+        for (client, ns, pod) in due {
+            let pods: Api<Pod> = Api::namespaced(client, &ns);
+            let _ = pods.delete(&pod, &DeleteParams::default()).await;
+        }
     }
 
     /// `:pvc-clean` — delete helper pods left behind by a session that exited
@@ -1151,14 +1421,25 @@ impl App {
         let client = self.cluster.client.clone();
         let tx = self.tx.clone();
         let genr = self.generation;
-        // The browser's own pod is not litter — sweeping it would break the
-        // view the user is looking at.
-        let keep = self
+        // The browser's own pod and any helper still pinned by an active
+        // transfer are not litter — sweeping them would break an active view or
+        // copy.
+        let mut keep: HashSet<String> = self
             .pvc
             .mount
             .as_ref()
             .filter(|m| m.helper)
-            .map(|m| m.pod.clone());
+            .map(|m| m.pod.clone())
+            .into_iter()
+            .collect();
+        {
+            let state = self.pvc_helpers.lock().unwrap_or_else(|e| e.into_inner());
+            for h in &state.active {
+                if !h.active_claims.is_empty() {
+                    keep.insert(h.pod.clone());
+                }
+            }
+        }
         tokio::spawn(async move {
             let pods: Api<Pod> = match &scope {
                 Some(ns) => Api::namespaced(client, ns),
@@ -1187,7 +1468,7 @@ impl App {
                             .is_some_and(|a| a.contains_key(HELPER_ANNOTATION));
                         if !name.starts_with(HELPER_PREFIX)
                             || !names_a_claim
-                            || keep.as_deref() == Some(name.as_str())
+                            || keep.contains(name.as_str())
                         {
                             continue;
                         }
@@ -1404,9 +1685,41 @@ async fn load_recovery_plan(
         .map_err(|_| "Recovery checks timed out.".to_owned())?
 }
 
+async fn load_claim_helper_options(
+    client: Client,
+    ns: &str,
+    claim: &str,
+) -> Result<pvc::HelperOptions, String> {
+    let read = async {
+        let pods: Api<DynamicObject> = Api::namespaced_with(client.clone(), ns, &pod_resource());
+        let pods = pods
+            .list(&ListParams::default())
+            .await
+            .map_err(|e| format!("Cannot list pods for volume check: {e}"))?;
+        let resource = kube::discovery::ApiResource::erase::<
+            k8s_openapi::api::core::v1::PersistentVolumeClaim,
+        >(&());
+        let claims: Api<DynamicObject> = Api::namespaced_with(client, ns, &resource);
+        let claim = claims
+            .get(claim)
+            .await
+            .map_err(|e| format!("Cannot check volume access modes: {e}"))?;
+        pvc::helper_options_for_claim(&pods.items, &claim, "", false)
+    };
+    tokio::time::timeout(LIST_TIMEOUT, read)
+        .await
+        .map_err(|_| "Volume access-mode check timed out.".to_owned())?
+}
+
 /// Create the helper pod and poll until it is `Running` (or fails), returning
-/// the mount to browse it through.
-async fn start_helper(client: Client, ns: &str, manifest: Value) -> Result<Mount, String> {
+/// the mount to browse it through. Registers the created pod immediately with
+/// its originating [`Client`] and retries transient `pods.get` errors.
+async fn start_helper(
+    client: Client,
+    ns: &str,
+    manifest: Value,
+    tracked: PvcHelperRegistry,
+) -> Result<Mount, String> {
     let spec: Pod = serde_json::from_value(manifest).map_err(|e| e.to_string())?;
     let volume_mount = spec
         .spec
@@ -1418,15 +1731,21 @@ async fn start_helper(client: Client, ns: &str, manifest: Value) -> Result<Mount
     let sub_path = volume_mount
         .and_then(|m| m.sub_path.clone())
         .unwrap_or_default();
-    let pods: Api<Pod> = Api::namespaced(client, ns);
+    let pods: Api<Pod> = Api::namespaced(client.clone(), ns);
     let created = pods
         .create(&PostParams::default(), &spec)
         .await
         .map_err(|e| format!("creating helper pod: {e}"))?;
     let name = created.metadata.name.clone().unwrap_or_default();
+    track_pvc_helper(&tracked, client, ns, &name);
 
     let deadline = tokio::time::Instant::now() + HELPER_READY_TIMEOUT;
     loop {
+        if helper_is_abandoned(&tracked, ns, &name) {
+            untrack_pvc_helper(&tracked, ns, &name);
+            let _ = pods.delete(&name, &DeleteParams::default()).await;
+            return Err(format!("helper pod {name} cancelled"));
+        }
         match pods.get(&name).await {
             Ok(pod) => match pod.status.as_ref().and_then(|s| s.phase.as_deref()) {
                 Some("Running") => {
@@ -1447,17 +1766,21 @@ async fn start_helper(client: Client, ns: &str, manifest: Value) -> Result<Mount
                         .as_ref()
                         .and_then(|s| s.reason.clone())
                         .unwrap_or_else(|| phase.to_string());
+                    untrack_pvc_helper(&tracked, ns, &name);
                     let _ = pods.delete(&name, &DeleteParams::default()).await;
                     return Err(format!("helper pod {name}: {reason}"));
                 }
                 _ => {}
             },
+            Err(e) if is_transient_kube_error(&e) && tokio::time::Instant::now() < deadline => {}
             Err(e) => {
+                untrack_pvc_helper(&tracked, ns, &name);
                 let _ = pods.delete(&name, &DeleteParams::default()).await;
                 return Err(format!("waiting for helper pod {name}: {e}"));
             }
         }
         if tokio::time::Instant::now() >= deadline {
+            untrack_pvc_helper(&tracked, ns, &name);
             let _ = pods.delete(&name, &DeleteParams::default()).await;
             return Err(format!(
                 "helper pod {name} did not start within {}s (image pull? unschedulable claim?)",

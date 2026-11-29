@@ -175,7 +175,11 @@ impl App {
         let Some((ns, pod)) = &self.container_pod else {
             return;
         };
-        if let Some(obj) = self.store.shared(&format!("{ns}/{pod}")) {
+        if let Some(obj) = self
+            .store
+            .shared(&format!("{ns}/{pod}"))
+            .or_else(|| self.store.shared(&format!("pods/{ns}/{pod}")))
+        {
             self.update_containers(&obj);
         } else {
             self.container_list.clear();

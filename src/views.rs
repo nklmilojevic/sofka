@@ -209,6 +209,26 @@ pub const BUILTIN_DRILLS: &[&str] = &[
     "api-resources",
 ];
 
+/// The API group that owns a built-in drill plural, or `None` when `plural`
+/// has no built-in drill. Keep in step with [`BUILTIN_DRILLS`] and the `enter`
+/// match in `src/app/navigation.rs`.
+fn builtin_drill_group(plural: &str) -> Option<&'static str> {
+    match plural {
+        "namespaces" | "nodes" | "services" | "pods" | "helm" | "helmhistory" | "ns-resources"
+        | "api-resources" => Some(""),
+        "deployments" | "statefulsets" | "daemonsets" | "replicasets" | "rollouthistory" => {
+            Some("apps")
+        }
+        "jobs" | "cronjobs" => Some("batch"),
+        "roles" | "clusterroles" | "rolebindings" | "clusterrolebindings" => {
+            Some("rbac.authorization.k8s.io")
+        }
+        "customresourcedefinitions" => Some("apiextensions.k8s.io"),
+        "helmreleases" => Some("helm.toolkit.fluxcd.io"),
+        _ => None,
+    }
+}
+
 /// The plural a view key names: the last segment of `apiVersion/plural`,
 /// `group/plural`, or a bare plural, without any `:layout` or `@namespace`
 /// suffix. A key that is a lowercased kind (`pod`) isn't a plural and won't
@@ -644,26 +664,21 @@ pub fn compile(
                     .map_or(key.as_str(), |(resource, _)| resource)
                     .to_lowercase();
                 let plural = key_plural(&key_lc);
-                let rbac_plural = matches!(
-                    plural,
-                    "roles" | "clusterroles" | "rolebindings" | "clusterrolebindings"
-                );
-                let rbac_group = key_lc
-                    .split_once('/')
-                    .is_none_or(|(group, _)| group == "rbac.authorization.k8s.io");
-                // `ns-resources` and `api-resources` are synthetic core views
-                // (`v1`); a custom resource sharing either plural is configured
-                // by its group.
-                let synthetic = !matches!(plural, "ns-resources" | "api-resources")
-                    || key_lc
-                        .split_once('/')
-                        .is_none_or(|(prefix, _)| prefix == "v1");
-                if BUILTIN_DRILLS.contains(&plural) && (!rbac_plural || rbac_group) && synthetic {
-                    warnings.push(format!(
-                        "views.\"{key}\": drill is ignored — `enter` on {plural} has a \
-                     built-in drill-down that config doesn't replace"
-                    ));
-                    return None;
+                if let Some(builtin_group) = builtin_drill_group(plural) {
+                    let matches_builtin = key_lc.split_once('/').is_none_or(|(prefix, _)| {
+                        if builtin_group.is_empty() {
+                            prefix == "v1"
+                        } else {
+                            prefix == builtin_group
+                        }
+                    });
+                    if matches_builtin {
+                        warnings.push(format!(
+                            "views.\"{key}\": drill is ignored — `enter` on {plural} has a \
+                         built-in drill-down that config doesn't replace"
+                        ));
+                        return None;
+                    }
                 }
                 let kind = d.kind.trim();
                 if kind.is_empty() {
@@ -2599,6 +2614,54 @@ mod tests {
                 assert_eq!(views[&key].drill.is_some(), custom, "{key}");
                 assert_eq!(warnings.is_empty(), custom, "{key}: {warnings:?}");
             }
+        }
+    }
+
+    #[test]
+    fn builtin_drills_leave_other_api_groups_configurable() {
+        for plural in BUILTIN_DRILLS {
+            assert!(
+                builtin_drill_group(plural).is_some(),
+                "BUILTIN_DRILLS entry {plural} missing from builtin_drill_group"
+            );
+        }
+
+        for key in [
+            "serving.knative.dev/services",
+            "serving.knative.dev/v1/services",
+            "ray.io/jobs",
+            "ray.io/v1/jobs",
+            "other.example.io/helmreleases",
+            "other.example.io/v2/helmreleases",
+            "custom.example.io/deployments",
+            "custom.example.io/v1/deployments",
+        ] {
+            let (views, warnings) =
+                compile_toml(&format!("[views.\"{key}\"]\ndrill = {{ kind = \"pods\" }}"));
+            assert!(
+                views[key].drill.is_some(),
+                "{key} should keep configured drill"
+            );
+            assert!(warnings.is_empty(), "{key}: {warnings:?}");
+        }
+
+        for key in [
+            "v1/services",
+            "services",
+            "batch/jobs",
+            "batch/v1/jobs",
+            "helm.toolkit.fluxcd.io/helmreleases",
+            "helm.toolkit.fluxcd.io/v2/helmreleases",
+            "apps/deployments",
+            "apps/v1/deployments",
+        ] {
+            let (views, warnings) =
+                compile_toml(&format!("[views.\"{key}\"]\ndrill = {{ kind = \"pods\" }}"));
+            assert_eq!(
+                views[key].drill, None,
+                "{key} should ignore configured drill"
+            );
+            assert_eq!(warnings.len(), 1, "{key}: {warnings:?}");
         }
     }
 
