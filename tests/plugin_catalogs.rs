@@ -354,3 +354,46 @@ fn selected_catalog_completion_includes_duplicate_ids_and_its_own_versions() {
         );
     }
 }
+
+#[test]
+fn update_exits_nonzero_for_withdrawn_installed_version_and_sanitizes_reason() {
+    let fixture = Fixture::new();
+    fixture.config(true, false);
+    fixture.publish("mirror", "2.0.0");
+    fixture.ok(&["install", "local-test", "--catalog", "team", "--offline"]);
+
+    // Recall 2.0.0 while keeping an older active version 1.0.0 so update hits
+    // `UpdatePlan::Withdrawn` (no newer version available).
+    let index_path = fixture.0.join("config/sofka/mirror/index.json");
+    let mut index: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&index_path).unwrap()).unwrap();
+    let active_older = {
+        let mut older = index["plugins"][0]["versions"][0].clone();
+        older["version"] = "1.0.0".into();
+        older
+    };
+    index["plugins"][0]["versions"][0]["status"] = "withdrawn".into();
+    index["plugins"][0]["versions"][0]["withdrawal_reason"] = "bad\x1b[31m\u{202e}release".into();
+    index["plugins"][0]["versions"]
+        .as_array_mut()
+        .unwrap()
+        .push(active_older);
+    std::fs::write(&index_path, serde_json::to_vec(&index).unwrap()).unwrap();
+
+    let output = fixture.run(&["update", "local-test", "local-test", "--offline"]);
+    assert!(
+        !output.status.success(),
+        "withdrawn update must exit non-zero"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("withdrawn"), "{stderr}");
+    assert!(stderr.contains("could not update: local-test"), "{stderr}");
+    assert!(
+        !stderr.contains("local-test, local-test"),
+        "duplicate IDs must be deduplicated: {stderr}"
+    );
+    assert!(
+        !stderr.contains('\x1b') && !stderr.contains('\u{202e}'),
+        "withdrawal reason must be sanitized: {stderr}"
+    );
+}

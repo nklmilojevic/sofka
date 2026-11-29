@@ -147,7 +147,7 @@ pub async fn run(args: &PluginArgs) -> Result<(), String> {
     {
         return Err("--catalog applies to search, describe, install, and update".into());
     }
-    match &args.command {
+    let result = match &args.command {
         PluginCommand::Search {
             query,
             offline,
@@ -162,7 +162,8 @@ pub async fn run(args: &PluginArgs) -> Result<(), String> {
         PluginCommand::Update { plugins, offline } => update(plugins, *offline, catalog).await,
         PluginCommand::List { json } => list(*json),
         PluginCommand::Remove { plugins } => remove(plugins),
-    }
+    };
+    result.map_err(|error| crate::diagnostics::printable(&error))
 }
 
 async fn search(
@@ -520,7 +521,7 @@ async fn update(requested: &[String], offline: bool, catalog: Option<&str>) -> R
     });
     let mut snapshot = crate::plugin_catalog::load_sources(
         sources,
-        &crate::plugin_catalog::cache_dir(),
+        &crate::plugin_catalog::cache_dir()?,
         offline,
         None,
     )
@@ -565,14 +566,17 @@ async fn update(requested: &[String], offline: bool, catalog: Option<&str>) -> R
             // Nothing newer is not the same as nothing wrong: the version in
             // use may since have been withdrawn, and that is the one thing an
             // update run must not stay quiet about.
-            UpdatePlan::Withdrawn { reason, newest } => eprintln!(
-                "warning: {} is installed at {}, which was withdrawn: {}; \
-                 the newest version sofka can install is {}",
-                crate::diagnostics::printable(&id),
-                crate::diagnostics::printable(&current.to_string()),
-                crate::diagnostics::printable(&reason),
-                crate::diagnostics::printable(&newest)
-            ),
+            UpdatePlan::Withdrawn { reason, newest } => {
+                eprintln!(
+                    "warning: {} is installed at {}, which was withdrawn: {}; \
+                     the newest version sofka can install is {}",
+                    crate::diagnostics::printable(&id),
+                    crate::diagnostics::printable(&current.to_string()),
+                    crate::diagnostics::printable(&reason),
+                    crate::diagnostics::printable(&newest)
+                );
+                unresolved.push(id);
+            }
             UpdatePlan::Unavailable { error, withdrawn } => {
                 match withdrawn {
                     Some(reason) => eprintln!(
@@ -612,9 +616,13 @@ fn triage(
     managed: &HashMap<&str, &InstalledPackage>,
     ids: Vec<String>,
 ) -> (Vec<String>, Vec<(String, String)>) {
+    let mut seen = HashSet::new();
     let mut ready = Vec::new();
     let mut refused = Vec::new();
     for id in ids {
+        if !seen.insert(id.clone()) {
+            continue;
+        }
         match managed.get(id.as_str()) {
             None => {
                 let reason = format!("{id} is not a managed installation");
@@ -1049,6 +1057,10 @@ mod tests {
                 confirm: mutating,
                 dangerous: false,
                 network_load: false,
+                port_forward: None,
+                timeout: None,
+                requires: None,
+                inputs: None,
             },
         };
         release.execution = crate::plugin_catalog::CatalogExecution::Commands {
@@ -1633,5 +1645,39 @@ mod tests {
             update_plan(&catalog, "resource-summary", &version("1.0.0")),
             UpdatePlan::Current
         );
+    }
+
+    #[test]
+    fn triage_deduplicates_repeated_cli_ids() {
+        let installed = [
+            InstalledPackage {
+                catalog_source: "official".into(),
+                id: "clean".into(),
+                version: Some("1.0.0".into()),
+                path: "/config/plugins/clean".into(),
+                managed: true,
+                modified: false,
+            },
+            InstalledPackage {
+                catalog_source: "official".into(),
+                id: "edited".into(),
+                version: Some("1.0.0".into()),
+                path: "/config/plugins/edited".into(),
+                managed: true,
+                modified: true,
+            },
+        ];
+        let managed: HashMap<_, _> = installed
+            .iter()
+            .map(|package| (package.id.as_str(), package))
+            .collect();
+        let ids = ["clean", "clean", "edited", "edited", "absent", "absent"]
+            .map(str::to_owned)
+            .to_vec();
+        let (ready, refused) = triage(&managed, ids);
+        assert_eq!(ready, ["clean"]);
+        assert_eq!(refused.len(), 2);
+        assert_eq!(refused[0].0, "edited");
+        assert_eq!(refused[1].0, "absent");
     }
 }

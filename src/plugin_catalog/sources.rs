@@ -1,5 +1,43 @@
 use super::*;
-use std::io::Read;
+
+fn parse_file_uri(value: &str) -> Result<Option<PathBuf>, String> {
+    let Some(rest) = value.strip_prefix("file://") else {
+        return Ok(None);
+    };
+    let rest = rest
+        .strip_prefix("localhost/")
+        .map(|_| &rest["localhost".len()..])
+        .unwrap_or(rest);
+    if rest.starts_with("//") || rest.starts_with("/\\") {
+        return Err("file:// catalog location must name a local path".into());
+    }
+    if let Some(drive) = rest.strip_prefix('/')
+        && is_windows_drive_path(drive)
+    {
+        return Ok(Some(PathBuf::from(drive)));
+    }
+    if rest.starts_with('/') || is_windows_drive_path(rest) {
+        return Ok(Some(PathBuf::from(rest)));
+    }
+    Err("file:// catalog location must name a local path".into())
+}
+
+fn is_windows_drive_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'/' | b'\\')
+}
+
+fn path_to_file_uri(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if is_windows_drive_path(&text) {
+        format!("file:///{}", text.replace('\\', "/"))
+    } else {
+        format!("file://{text}")
+    }
+}
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -34,7 +72,7 @@ impl Source {
     }
 
     fn local_path(&self) -> Option<PathBuf> {
-        self.url.strip_prefix("file://").map(PathBuf::from)
+        parse_file_uri(&self.url).ok().flatten()
     }
 
     pub(super) fn validate_url(&self, url: &str) -> Result<(), String> {
@@ -61,8 +99,8 @@ impl Source {
     pub(super) fn artifact_location(&self, location: &str) -> Result<String, String> {
         if let Some(index) = self.local_path() {
             let root = index.parent().ok_or("catalog has no parent directory")?;
-            let path = if let Some(path) = location.strip_prefix("file://") {
-                PathBuf::from(path)
+            let path = if let Some(path) = parse_file_uri(location)? {
+                path
             } else {
                 if location.contains("://") {
                     return Err("local catalogs require local package files".into());
@@ -77,7 +115,7 @@ impl Source {
             {
                 return Err("package path must stay inside the catalog directory".into());
             }
-            return Ok(format!("file://{}", path.display()));
+            return Ok(path_to_file_uri(&path));
         }
         let base: http::Uri = self
             .url
@@ -95,7 +133,7 @@ impl Source {
         budget: Budget,
         offline: bool,
     ) -> Result<Vec<u8>, String> {
-        if let Some(path) = location.strip_prefix("file://") {
+        if let Some(path) = parse_file_uri(location)? {
             let index = self
                 .local_path()
                 .ok_or("HTTP catalogs cannot read local files")?;
@@ -104,7 +142,7 @@ impl Source {
                 .ok_or("catalog has no parent directory")?
                 .canonicalize()
                 .map_err(|e| format!("reading catalog directory: {e}"))?;
-            let path = Path::new(path)
+            let path = path
                 .canonicalize()
                 .map_err(|e| format!("local catalog file is unavailable: {e}"))?;
             if !path.starts_with(root) {
@@ -172,18 +210,13 @@ fn cache_time(path: &Path) -> u64 {
 }
 
 fn read_limited(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
-    let file = std::fs::File::open(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
-    if !file.metadata().map_err(|e| e.to_string())?.is_file() {
-        return Err("catalogs and packages must be regular files".into());
+    match read_regular_limited(path, limit) {
+        Ok(bytes) => Ok(bytes),
+        Err(ReadLimitedError::TooLarge) => {
+            Err(format!("file exceeds the size limit of {limit} bytes"))
+        }
+        Err(ReadLimitedError::Io(e)) => Err(format!("reading {}: {e}", path.display())),
     }
-    let mut bytes = Vec::new();
-    file.take(limit as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    if bytes.len() > limit {
-        return Err(format!("file exceeds the size limit of {limit} bytes"));
-    }
-    Ok(bytes)
 }
 
 #[derive(Deserialize)]
@@ -223,13 +256,18 @@ impl Settings {
             if source.url.starts_with("http://") || source.url.starts_with("https://") {
                 source.validate_url(&source.url)?;
             } else {
-                let path = source.url.strip_prefix("file://").unwrap_or(&source.url);
-                if path.is_empty() || path.contains("://") {
-                    return Err("catalog location must be a file path or an HTTP/HTTPS URL".into());
-                }
-                let path = Path::new(path);
+                let path = if let Some(path) = parse_file_uri(&source.url)? {
+                    path
+                } else {
+                    if source.url.is_empty() || source.url.contains("://") {
+                        return Err(
+                            "catalog location must be a file path or an HTTP/HTTPS URL".into()
+                        );
+                    }
+                    PathBuf::from(&source.url)
+                };
                 let path = if path.is_absolute() {
-                    path.to_path_buf()
+                    path
                 } else {
                     directory.join(path)
                 };
@@ -244,7 +282,7 @@ impl Settings {
                         part => normalized.push(part.as_os_str()),
                     }
                 }
-                source.url = format!("file://{}", normalized.display());
+                source.url = path_to_file_uri(&normalized);
             }
             if !locations.insert(source.url.clone()) {
                 return Err("duplicate catalog location".into());
@@ -259,12 +297,17 @@ impl Settings {
 
 fn configured(directory: &Path) -> Result<Vec<Source>, String> {
     let path = directory.join("catalogs.toml");
-    let settings = match std::fs::read_to_string(&path) {
-        Ok(text) => {
+    let settings = match read_regular_limited(&path, 1024 * 1024) {
+        Ok(bytes) => {
+            let text =
+                String::from_utf8(bytes).map_err(|e| format!("invalid catalogs.toml: {e}"))?;
             toml::from_str::<Settings>(&text).map_err(|e| format!("invalid catalogs.toml: {e}"))?
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Settings::default(),
-        Err(error) => return Err(format!("reading catalogs.toml: {error}")),
+        Err(ReadLimitedError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            Settings::default()
+        }
+        Err(ReadLimitedError::TooLarge) => return Err("catalogs.toml exceeds 1 MiB".into()),
+        Err(ReadLimitedError::Io(error)) => return Err(format!("reading catalogs.toml: {error}")),
     };
     settings.sources(directory)
 }
@@ -287,7 +330,7 @@ pub async fn load_selected(
     selected: Option<&str>,
 ) -> Result<CatalogSnapshot, String> {
     let sources = configured(&config_dir()?)?;
-    load_sources(sources, &cache_dir(), offline, selected).await
+    load_sources(sources, &cache_dir()?, offline, selected).await
 }
 
 pub(crate) async fn load_sources(
@@ -327,7 +370,7 @@ pub(crate) async fn load_sources(
 
 pub(super) fn cached_sources(selected: Option<&str>) -> Option<CatalogSnapshot> {
     let sources = configured_sources(selected).ok()?;
-    let cache = cache_dir();
+    let cache = cache_dir().ok()?;
     let mut combined: Option<CatalogSnapshot> = None;
     for source in sources {
         let snapshot = if source.is_official() {
@@ -377,7 +420,7 @@ mod tests {
         fn source(&self) -> Source {
             Source {
                 name: "team".into(),
-                url: format!("file://{}/index.json", self.0.display()),
+                url: path_to_file_uri(&self.0.join("index.json")),
                 trusted: true,
             }
         }
@@ -580,7 +623,7 @@ mod tests {
 
     #[tokio::test]
     async fn internal_http_fetch_and_cross_origin_redirect_rejection() {
-        use std::io::Write;
+        use std::io::{Read, Write};
         let dir = Directory::new();
         dir.index();
         let bytes = std::fs::read(dir.0.join("index.json")).unwrap();
@@ -639,5 +682,38 @@ mod tests {
                 .contains("origin")
         );
         server.join().unwrap();
+    }
+
+    #[test]
+    fn windows_file_uris_strip_the_leading_slash_and_reject_remote_hosts() {
+        assert_eq!(
+            parse_file_uri("file:///C:/Users/alice/catalog/index.json").unwrap(),
+            Some(PathBuf::from("C:/Users/alice/catalog/index.json"))
+        );
+        assert_eq!(
+            parse_file_uri("file:///C:\\Users\\alice\\catalog\\index.json").unwrap(),
+            Some(PathBuf::from("C:\\Users\\alice\\catalog\\index.json"))
+        );
+        assert_eq!(
+            parse_file_uri("file://localhost/C:/Users/alice/index.json").unwrap(),
+            Some(PathBuf::from("C:/Users/alice/index.json"))
+        );
+        assert_eq!(
+            parse_file_uri("file://C:/Users/alice/index.json").unwrap(),
+            Some(PathBuf::from("C:/Users/alice/index.json"))
+        );
+        assert_eq!(
+            parse_file_uri("file:///tmp/catalog/index.json").unwrap(),
+            Some(PathBuf::from("/tmp/catalog/index.json"))
+        );
+        assert_eq!(
+            path_to_file_uri(Path::new("C:\\Users\\alice\\index.json")),
+            "file:///C:/Users/alice/index.json"
+        );
+        assert!(parse_file_uri("file://evil.example/share/index.json").is_err());
+        assert!(parse_file_uri("file:////evil/share/index.json").is_err());
+        assert!(parse_file_uri("file:///\\evil\\share\\index.json").is_err());
+        assert!(parse_file_uri("file://localhost//evil/share/index.json").is_err());
+        assert!(parse_file_uri("file://").is_err());
     }
 }

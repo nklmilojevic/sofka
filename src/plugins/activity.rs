@@ -1,12 +1,13 @@
 //! Bounded, plain-text diagnostics snapshots; pipe readers never await the UI.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use tokio::sync::watch;
 
 const TAIL_BYTES: usize = 64 * 1024;
 const TAIL_LINES: usize = 256;
 const LINE_BYTES: usize = 2048;
+const MAX_ESCAPE_BYTES: usize = 256;
 
 #[derive(Clone, Default)]
 pub struct Snapshot {
@@ -45,7 +46,7 @@ impl Activity {
     pub fn append(&self, label: &str, text: &str) {
         // Only producers lock the tail. The UI clones an Arc from the watch
         // slot, then releases that borrow before doing any layout or rendering.
-        let mut tail = self.tail.lock().unwrap();
+        let mut tail = self.tail.lock().unwrap_or_else(PoisonError::into_inner);
         if tail.stream != Some(self.stream) {
             if tail.stream.is_some() {
                 tail.append("\n");
@@ -124,6 +125,7 @@ enum Escape {
 pub(super) struct Sanitizer {
     pending: Vec<u8>,
     escape: Escape,
+    escape_len: usize,
 }
 
 impl Sanitizer {
@@ -157,37 +159,107 @@ impl Sanitizer {
         let mut output = String::new();
         for c in text.chars() {
             match self.escape {
-                Escape::Start => {
-                    self.escape = match c {
-                        '[' => Escape::Csi,
-                        ']' | 'P' | 'X' | '^' | '_' => Escape::String,
-                        '\u{1b}' => Escape::Start,
-                        '\u{20}'..='\u{2f}' => Escape::Start,
-                        _ => Escape::Text,
+                Escape::Start => match c {
+                    '[' => {
+                        self.escape = Escape::Csi;
+                        self.escape_len += 1;
                     }
-                }
-                Escape::Csi => {
-                    if ('@'..='~').contains(&c) {
+                    ']' | 'P' | 'X' | '^' | '_' => {
+                        self.escape = Escape::String;
+                        self.escape_len += 1;
+                    }
+                    '\u{1b}' => {
+                        self.escape = Escape::Start;
+                        self.escape_len = 1;
+                    }
+                    '\u{18}' | '\u{1a}' => {
                         self.escape = Escape::Text;
+                        self.escape_len = 0;
                     }
-                }
-                Escape::String => match c {
-                    '\u{7}' | '\u{9c}' => self.escape = Escape::Text,
-                    '\u{1b}' => self.escape = Escape::StringEnd,
-                    _ => {}
+                    '\u{20}'..='\u{2f}' => {
+                        self.escape_len += 1;
+                        if self.escape_len > MAX_ESCAPE_BYTES {
+                            self.escape = Escape::Text;
+                            self.escape_len = 0;
+                        }
+                    }
+                    _ => {
+                        self.escape = Escape::Text;
+                        self.escape_len = 0;
+                    }
                 },
-                Escape::StringEnd => {
-                    self.escape = if c == '\\' {
-                        Escape::Text
-                    } else {
-                        Escape::String
+                Escape::Csi => match c {
+                    '\u{1b}' => {
+                        self.escape = Escape::Start;
+                        self.escape_len = 1;
                     }
-                }
+                    '\u{18}' | '\u{1a}' => {
+                        self.escape = Escape::Text;
+                        self.escape_len = 0;
+                    }
+                    '@'..='~' => {
+                        self.escape = Escape::Text;
+                        self.escape_len = 0;
+                    }
+                    _ => {
+                        self.escape_len += c.len_utf8();
+                        if self.escape_len > MAX_ESCAPE_BYTES {
+                            self.escape = Escape::Text;
+                            self.escape_len = 0;
+                        }
+                    }
+                },
+                Escape::String => match c {
+                    '\u{7}' | '\u{9c}' | '\u{18}' | '\u{1a}' => {
+                        self.escape = Escape::Text;
+                        self.escape_len = 0;
+                    }
+                    '\u{1b}' => {
+                        self.escape = Escape::StringEnd;
+                        self.escape_len += 1;
+                    }
+                    _ => {
+                        self.escape_len += c.len_utf8();
+                        if self.escape_len > MAX_ESCAPE_BYTES {
+                            self.escape = Escape::Text;
+                            self.escape_len = 0;
+                        }
+                    }
+                },
+                Escape::StringEnd => match c {
+                    '\\' | '\u{7}' | '\u{9c}' | '\u{18}' | '\u{1a}' => {
+                        self.escape = Escape::Text;
+                        self.escape_len = 0;
+                    }
+                    '\u{1b}' => {
+                        self.escape_len += 1;
+                        if self.escape_len > MAX_ESCAPE_BYTES {
+                            self.escape = Escape::Text;
+                            self.escape_len = 0;
+                        }
+                    }
+                    _ => {
+                        self.escape_len += c.len_utf8();
+                        if self.escape_len > MAX_ESCAPE_BYTES {
+                            self.escape = Escape::Text;
+                            self.escape_len = 0;
+                        } else {
+                            self.escape = Escape::String;
+                        }
+                    }
+                },
                 Escape::Text => match c {
-                    '\u{1b}' => self.escape = Escape::Start,
-                    '\u{9b}' => self.escape = Escape::Csi,
+                    '\u{1b}' => {
+                        self.escape = Escape::Start;
+                        self.escape_len = 1;
+                    }
+                    '\u{9b}' => {
+                        self.escape = Escape::Csi;
+                        self.escape_len = 1;
+                    }
                     '\u{90}' | '\u{98}' | '\u{9d}' | '\u{9e}' | '\u{9f}' => {
-                        self.escape = Escape::String
+                        self.escape = Escape::String;
+                        self.escape_len = 1;
                     }
                     '\r' | '\n' => output.push(c),
                     '\t' => output.push(' '),
@@ -318,5 +390,62 @@ mod tests {
                 .sum::<usize>()
                 <= TAIL_BYTES
         );
+    }
+
+    #[test]
+    fn sanitizer_handles_double_esc_terminator_csi_aborts_and_escape_length_cap() {
+        // Consecutive ESC before `\\` in an OSC string must terminate cleanly
+        // instead of trapping the sanitizer in `Escape::String`.
+        let bytes = b"\x1b]0;title\x1b\x1b\\visible";
+        for width in 1..=bytes.len() {
+            let mut sanitizer = Sanitizer::default();
+            let mut out = String::new();
+            for chunk in bytes.chunks(width) {
+                out.push_str(&sanitizer.feed(chunk, false));
+            }
+            out.push_str(&sanitizer.feed(&[], true));
+            assert_eq!(out, "visible", "chunk width {width}");
+        }
+
+        // CSI aborted by ESC (starts new sequence), CAN (0x18), or SUB (0x1a).
+        for (input, expected) in [
+            (b"\x1b[31\x1b[32mok".as_slice(), "ok"),
+            (b"\x1b[31\x18ok".as_slice(), "ok"),
+            (b"\x1b[31\x1aok".as_slice(), "ok"),
+        ] {
+            let mut sanitizer = Sanitizer::default();
+            let out = sanitizer.feed(input, true);
+            assert_eq!(out, expected);
+        }
+
+        // Unterminated escape sequences are capped at MAX_ESCAPE_BYTES so they
+        // cannot swallow subsequent diagnostic output indefinitely.
+        let long_osc = format!("\x1b]0;{}after-osc", "a".repeat(MAX_ESCAPE_BYTES + 16));
+        let mut sanitizer = Sanitizer::default();
+        assert!(
+            sanitizer
+                .feed(long_osc.as_bytes(), true)
+                .contains("after-osc")
+        );
+
+        let long_csi = format!("\x1b[{}after-csi", "0".repeat(MAX_ESCAPE_BYTES + 16));
+        let mut sanitizer = Sanitizer::default();
+        assert!(
+            sanitizer
+                .feed(long_csi.as_bytes(), true)
+                .contains("after-csi")
+        );
+    }
+
+    #[test]
+    fn activity_append_recovers_from_poisoned_mutex() {
+        let (activity, receiver) = Activity::new();
+        let poisoned = activity.clone();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = poisoned.tail.lock().unwrap();
+            panic!("poison tail mutex");
+        }));
+        activity.append("demo", "recovered");
+        assert_eq!(receiver.borrow().lines, ["[demo] recovered"]);
     }
 }

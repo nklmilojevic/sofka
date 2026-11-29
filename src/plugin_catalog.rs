@@ -4,8 +4,9 @@ mod sources;
 pub use sources::{Source, load_selected};
 pub(crate) use sources::{configured_sources, load_sources};
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use http_body_util::{BodyExt, Full};
@@ -16,6 +17,7 @@ use serde::{Deserialize, Serialize};
 const REPOSITORY: &str = "nklmilojevic/sofka-plugins";
 const COMMIT_URL: &str = "https://api.github.com/repos/nklmilojevic/sofka-plugins/commits/HEAD";
 const RAW_ROOT: &str = "https://raw.githubusercontent.com/nklmilojevic/sofka-plugins";
+#[cfg(test)]
 pub(crate) const RELEASE_ROOT: &str =
     "https://github.com/nklmilojevic/sofka-plugins/releases/download/";
 const CATALOG_MAX_BYTES: usize = 10 * 1024 * 1024;
@@ -92,6 +94,32 @@ pub enum CatalogExecution {
     Legacy(Execution),
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct CatalogInput {
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<String>,
+}
+
+impl From<&crate::plugins::Input> for CatalogInput {
+    fn from(input: &crate::plugins::Input) -> Self {
+        Self {
+            kind: input.kind.clone(),
+            default: input.default.clone(),
+            min: input.min,
+            max: input.max,
+            choices: input.choices.clone(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct Execution {
     pub command: String,
@@ -105,6 +133,14 @@ pub struct Execution {
     pub dangerous: bool,
     #[serde(default)]
     pub network_load: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port_forward: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requires: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inputs: Option<BTreeMap<String, CatalogInput>>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -138,6 +174,16 @@ impl From<&crate::config::Plugin> for CatalogCommand {
                 confirm: command.confirm,
                 dangerous: command.dangerous,
                 network_load: command.network_load,
+                port_forward: command.port_forward.clone(),
+                timeout: command.timeout.clone(),
+                requires: (!command.requires.is_empty()).then(|| command.requires.clone()),
+                inputs: (!command.inputs.is_empty()).then(|| {
+                    command
+                        .inputs
+                        .iter()
+                        .map(|(name, spec)| (name.clone(), CatalogInput::from(spec)))
+                        .collect()
+                }),
             },
         }
     }
@@ -156,6 +202,10 @@ impl<'de> Deserialize<'de> for CatalogExecution {
                 "confirm",
                 "dangerous",
                 "network_load",
+                "port_forward",
+                "timeout",
+                "requires",
+                "inputs",
             ]
             .iter()
             .any(|field| value.get(field).is_some())
@@ -361,6 +411,30 @@ impl Catalog {
                     execution.command.trim().is_empty()
                         || !matches!(execution.target.as_str(), "selection" | "context")
                         || !matches!(execution.output.as_str(), "popup" | "background" | "report")
+                        || execution
+                            .port_forward
+                            .as_deref()
+                            .is_some_and(|port| port.trim().is_empty())
+                        || execution
+                            .timeout
+                            .as_deref()
+                            .is_some_and(|t| crate::providers::parse_lookback(t).is_err())
+                        || execution
+                            .requires
+                            .as_ref()
+                            .is_some_and(|reqs| reqs.iter().any(|r| r.trim().is_empty()))
+                        || execution.inputs.as_ref().is_some_and(|inputs| {
+                            inputs.iter().any(|(name, spec)| {
+                                name.is_empty()
+                                    || !name.bytes().all(|b| {
+                                        b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'
+                                    })
+                                    || !matches!(
+                                        spec.kind.as_str(),
+                                        "string" | "integer" | "boolean" | "duration"
+                                    )
+                            })
+                        })
                 }) {
                     return Err(format!(
                         "plugin {} version {} has invalid execution metadata",
@@ -494,10 +568,12 @@ impl Catalog {
             return Err(format!(
                 "plugin {id} version {} was withdrawn: {}",
                 release.version,
-                release
-                    .withdrawal_reason
-                    .as_deref()
-                    .unwrap_or("no reason given")
+                crate::diagnostics::printable(
+                    release
+                        .withdrawal_reason
+                        .as_deref()
+                        .unwrap_or("no reason given")
+                )
             ));
         }
         // `Catalog` and its fields are public, so this cannot assume the value
@@ -591,7 +667,7 @@ fn contains_folded(haystack: &str, needle: &str) -> bool {
     })
 }
 
-fn validate_id(id: &str) -> Result<(), String> {
+pub fn validate_id(id: &str) -> Result<(), String> {
     let valid = !id.is_empty()
         && id
             .bytes()
@@ -622,16 +698,53 @@ fn metadata_url(url: &str, source: &Source) -> bool {
         || (!source.is_official() && (url.starts_with("http://") || url.starts_with("file://")))
 }
 
+const OFFICIAL_RELEASE_PATH_PREFIX: &str = "/nklmilojevic/sofka-plugins/releases/download/";
+
+fn validate_official_release_url(url: &str) -> Result<(), String> {
+    let invalid = || format!("artifact URL must be a release asset of {REPOSITORY}");
+    if url.contains(['?', '#', '\\']) || url.chars().any(char::is_control) {
+        return Err(invalid());
+    }
+    let uri: http::Uri = url.parse().map_err(|_| invalid())?;
+    if uri.scheme_str() != Some("https")
+        || uri.host() != Some("github.com")
+        || uri.port_u16().is_some_and(|port| port != 443)
+        || uri
+            .authority()
+            .is_none_or(|authority| authority.as_str().contains('@'))
+        || uri.query().is_some()
+    {
+        return Err(invalid());
+    }
+    let Some(rest) = uri.path().strip_prefix(OFFICIAL_RELEASE_PATH_PREFIX) else {
+        return Err(invalid());
+    };
+    if rest.is_empty() {
+        return Err(invalid());
+    }
+    for segment in rest.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(invalid());
+        }
+        let decoded = percent_encoding::percent_decode_str(segment).decode_utf8_lossy();
+        if decoded == "."
+            || decoded == ".."
+            || decoded.contains(['/', '\\'])
+            || decoded.chars().any(char::is_control)
+        {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
 fn validate_artifact_from(artifact: &Artifact, source: &Source) -> Result<(), String> {
     if artifact.platform != "any" && !SUPPORTED_PLATFORMS.contains(&artifact.platform.as_str()) {
         return Err(format!("unsupported platform {:?}", artifact.platform));
     }
-    if source.is_official() && !artifact.url.starts_with(RELEASE_ROOT) {
-        return Err(format!(
-            "artifact URL must be a release asset of {REPOSITORY}"
-        ));
-    }
-    if !source.is_official() {
+    if source.is_official() {
+        validate_official_release_url(&artifact.url)?;
+    } else {
         source.artifact_location(&artifact.url)?;
     }
     if artifact.blake3.len() != 64 || !artifact.blake3.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -670,17 +783,28 @@ fn platform_for(arch: &str, os: &str) -> Result<&'static str, String> {
     }
 }
 
-pub fn cache_dir() -> PathBuf {
-    if let Some(path) = std::env::var_os("XDG_CACHE_HOME").filter(|p| !p.is_empty()) {
-        return PathBuf::from(path).join("sofka").join("plugins");
-    }
-    if let Some(home) = crate::config::home_dir() {
-        return PathBuf::from(home)
-            .join(".cache")
-            .join("sofka")
-            .join("plugins");
-    }
-    std::env::temp_dir().join("sofka").join("plugins")
+pub fn cache_dir() -> Result<PathBuf, String> {
+    cache_dir_from(
+        std::env::var_os("XDG_CACHE_HOME"),
+        crate::config::home_dir(),
+    )
+}
+
+fn cache_dir_from(
+    xdg: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> Result<PathBuf, String> {
+    let base = xdg
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            home.filter(|path| !path.is_empty())
+                .map(|home| PathBuf::from(home).join(".cache"))
+        })
+        .ok_or_else(|| {
+            "cannot determine cache directory: set XDG_CACHE_HOME or HOME".to_string()
+        })?;
+    Ok(base.join("sofka").join("plugins"))
 }
 
 pub fn config_dir() -> Result<PathBuf, String> {
@@ -694,8 +818,54 @@ pub fn config_dir() -> Result<PathBuf, String> {
     Ok(base.join("sofka"))
 }
 
+pub(crate) fn open_regular_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        std::fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?
+    };
+    #[cfg(not(unix))]
+    let file = {
+        if std::fs::symlink_metadata(path)?.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing symlink",
+            ));
+        }
+        std::fs::File::open(path)?
+    };
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+pub(crate) enum ReadLimitedError {
+    Io(std::io::Error),
+    TooLarge,
+}
+
+pub(crate) fn read_regular_limited(path: &Path, limit: usize) -> Result<Vec<u8>, ReadLimitedError> {
+    use std::io::Read as _;
+    let file = open_regular_nofollow(path).map_err(ReadLimitedError::Io)?;
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(ReadLimitedError::Io)?;
+    if bytes.len() > limit {
+        return Err(ReadLimitedError::TooLarge);
+    }
+    Ok(bytes)
+}
+
 async fn load(offline: bool) -> Result<CatalogSnapshot, String> {
-    let cache_path = cache_dir().join("catalog-cache.json");
+    let cache_path = cache_dir()?.join("catalog-cache.json");
     if offline {
         return load_cached(&cache_path);
     }
@@ -765,15 +935,18 @@ pub fn cached_selected(selected: Option<&str>) -> Option<CatalogSnapshot> {
 }
 
 fn load_cached(path: &Path) -> Result<CatalogSnapshot, String> {
-    let bytes = std::fs::read(path).map_err(|e| {
-        format!(
-            "offline catalog is unavailable at {}: {e}; run without --offline once",
-            path.display()
-        )
-    })?;
-    if bytes.len() > CATALOG_MAX_BYTES + 1024 * 1024 {
-        return Err("cached catalog exceeds its size limit".into());
-    }
+    let bytes = match read_regular_limited(path, CATALOG_MAX_BYTES + 1024 * 1024) {
+        Ok(bytes) => bytes,
+        Err(ReadLimitedError::TooLarge) => {
+            return Err("cached catalog exceeds its size limit".into());
+        }
+        Err(ReadLimitedError::Io(e)) => {
+            return Err(format!(
+                "offline catalog is unavailable at {}: {e}; run without --offline once",
+                path.display()
+            ));
+        }
+    };
     let cached: CachedCatalog =
         serde_json::from_slice(&bytes).map_err(|e| format!("invalid cached catalog: {e}"))?;
     if cached.schema_version != 1 {
@@ -825,7 +998,8 @@ impl Drop for ArtifactArchive {
 }
 
 pub async fn artifact(artifact: &Artifact, offline: bool) -> Result<ArtifactArchive, String> {
-    artifact_in(&cache_dir(), artifact, offline).await
+    validate_artifact_from(artifact, &Source::default())?;
+    artifact_in(&cache_dir()?, artifact, offline).await
 }
 
 pub async fn artifact_in(
@@ -846,16 +1020,36 @@ pub async fn artifact_from(
     let path = cache
         .join("artifacts")
         .join(format!("{}.tar.zst", artifact.blake3.to_ascii_lowercase()));
-    if path.is_file() {
-        let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
-        if verify_artifact(artifact, &bytes).is_ok() {
-            return Ok(ArtifactArchive {
-                path,
-                temporary: false,
-            });
+    match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("inspecting {}: {e}", path.display())),
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Err(format!(
+                "refusing symlinked cached artifact {}",
+                path.display()
+            ));
         }
-        std::fs::remove_file(&path)
-            .map_err(|e| format!("removing corrupt cached artifact {}: {e}", path.display()))?;
+        Ok(metadata) if !metadata.is_file() => {
+            return Err(format!(
+                "cached artifact {} is not a regular file",
+                path.display()
+            ));
+        }
+        Ok(_) => {
+            let valid = match read_regular_limited(&path, ARTIFACT_MAX_BYTES) {
+                Ok(bytes) => verify_artifact(artifact, &bytes).is_ok(),
+                Err(ReadLimitedError::TooLarge) => false,
+                Err(ReadLimitedError::Io(e)) => return Err(e.to_string()),
+            };
+            if valid {
+                return Ok(ArtifactArchive {
+                    path,
+                    temporary: false,
+                });
+            }
+            std::fs::remove_file(&path)
+                .map_err(|e| format!("removing corrupt cached artifact {}: {e}", path.display()))?;
+        }
     }
     if !source.is_official() {
         let location = source.artifact_location(&artifact.url)?;
@@ -878,13 +1072,11 @@ pub async fn artifact_from(
 
 fn store_artifact(path: &Path, bytes: &[u8]) -> Result<ArtifactArchive, String> {
     if let Err(cache_error) = write_bytes(path, bytes) {
-        let temporary = temporary_artifact_path();
-        write_bytes(&temporary, bytes).map_err(|temporary_error| {
+        let temporary = write_temporary_artifact(bytes).map_err(|temporary_error| {
             format!(
-                "caching artifact at {} failed: {cache_error}; storing it temporarily at {} \
+                "caching artifact at {} failed: {cache_error}; storing it temporarily \
                  failed: {temporary_error}",
                 path.display(),
-                temporary.display()
             )
         })?;
         eprintln!(
@@ -903,14 +1095,53 @@ fn store_artifact(path: &Path, bytes: &[u8]) -> Result<ArtifactArchive, String> 
     })
 }
 
-fn temporary_artifact_path() -> PathBuf {
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_nanos());
-    std::env::temp_dir().join(format!(
-        "sofka-plugin-artifact-{}-{nonce:x}.tar.zst",
-        std::process::id()
-    ))
+fn write_temporary_artifact(bytes: &[u8]) -> std::io::Result<PathBuf> {
+    use std::io::Write as _;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    const ATTEMPTS: u32 = 16;
+
+    let mut taken = None;
+    for _ in 0..ATTEMPTS {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let path = std::env::temp_dir().join(format!(
+            "sofka-plugin-artifact-{}-{n:x}-{nonce:x}.tar.zst",
+            std::process::id()
+        ));
+        let mut options = std::fs::File::options();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&path) {
+            Ok(mut file) => {
+                let result = (|| {
+                    file.write_all(bytes)?;
+                    file.sync_all()
+                })();
+                if let Err(error) = result {
+                    drop(file);
+                    let _ = std::fs::remove_file(&path);
+                    return Err(error);
+                }
+                return Ok(path);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                taken = Some(error);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(taken.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "no free temporary artifact filename",
+        )
+    }))
 }
 
 /// Published bytes must match the catalog exactly. A truncated or interrupted
@@ -933,24 +1164,9 @@ fn verify_artifact(artifact: &Artifact, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// BLAKE3 over the whole slice, using every core. Artifacts run to tens of
-/// megabytes and this is the only work between download and install.
+/// BLAKE3 over the whole slice as lowercase hexadecimal.
 pub fn digest(bytes: &[u8]) -> String {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update_rayon(bytes);
-    hex(hasher.finalize().as_bytes())
-}
-
-/// Lowercase hex. A `format!` per byte costs twenty times as much, and this runs
-/// once per file of every package sofka verifies.
-pub fn hex(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        out.push(DIGITS[usize::from(byte >> 4)] as char);
-        out.push(DIGITS[usize::from(byte & 0x0f)] as char);
-    }
-    out
+    blake3::hash(bytes).to_hex().to_string()
 }
 
 fn now() -> u64 {
@@ -960,30 +1176,7 @@ fn now() -> u64 {
 }
 
 fn write_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write as _;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_nanos());
-    let temp = path.with_extension(format!("tmp-{}-{nonce:x}", std::process::id()));
-    let mut created = false;
-    let result = (|| {
-        let mut file = std::fs::File::options()
-            .create_new(true)
-            .write(true)
-            .open(&temp)?;
-        created = true;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&temp, path)
-    })();
-    if result.is_err() && created {
-        let _ = std::fs::remove_file(temp);
-    }
-    result
+    crate::atomicfile::write_bytes(path, bytes)
 }
 
 type HttpClient = hyper_util::client::legacy::Client<
@@ -1063,12 +1256,14 @@ async fn get_inner(
             validate_http_uri(&uri, allow_test_http)?;
         }
         let base = uri.clone();
-        let request = http::Request::get(uri)
-            .header(
-                http::header::USER_AGENT,
-                format!("sofka/{}", env!("CARGO_PKG_VERSION")),
-            )
-            .header(http::header::ACCEPT, "application/vnd.github+json")
+        let mut request = http::Request::get(uri).header(
+            http::header::USER_AGENT,
+            format!("sofka/{}", env!("CARGO_PKG_VERSION")),
+        );
+        if source.is_none() && base.host() == Some("api.github.com") {
+            request = request.header(http::header::ACCEPT, "application/vnd.github+json");
+        }
+        let request = request
             .body(Full::new(Bytes::new()))
             .map_err(|e| format!("building request: {e}"))?;
         let response = tokio::time::timeout(budget.stall, client.request(request))
@@ -1093,8 +1288,13 @@ async fn get_inner(
             continue;
         }
         let status = response.status();
-        let rate_limited = status == http::StatusCode::FORBIDDEN
-            && response.headers().contains_key("x-ratelimit-remaining");
+        let rate_limited = status == http::StatusCode::TOO_MANY_REQUESTS
+            || (status == http::StatusCode::FORBIDDEN
+                && response
+                    .headers()
+                    .get("x-ratelimit-remaining")
+                    .and_then(|value| value.to_str().ok())
+                    .is_some_and(|value| value.trim() == "0"));
         let mut body = response.into_body();
         let mut bytes = Vec::new();
         while let Some(frame) = tokio::time::timeout(budget.stall, body.frame())
@@ -1116,9 +1316,14 @@ async fn get_inner(
         }
         if !status.is_success() {
             if rate_limited {
-                return Err("GitHub API rate limit reached; retry later".into());
+                return Err(if source.is_none() {
+                    "GitHub API rate limit reached; retry later".into()
+                } else {
+                    "catalog rate limit reached; retry later".into()
+                });
             }
-            let detail: String = String::from_utf8_lossy(&bytes)
+            let detail: String = crate::diagnostics::printable(&String::from_utf8_lossy(&bytes))
+                .replace('\n', " ")
                 .trim()
                 .chars()
                 .take(200)
@@ -1176,6 +1381,15 @@ fn validate_http_uri(uri: &http::Uri, allow_test_http: bool) -> Result<(), Strin
         && matches!(uri.host(), Some("127.0.0.1" | "localhost"));
     if uri.scheme_str() != Some("https") && !local_test {
         return Err("catalog downloads require HTTPS".into());
+    }
+    if uri
+        .authority()
+        .is_none_or(|authority| authority.as_str().contains('@'))
+    {
+        return Err("catalog URL must not contain userinfo".into());
+    }
+    if !local_test && uri.port_u16().is_some_and(|port| port != 443) {
+        return Err("catalog downloads require the default HTTPS port".into());
     }
     let host = uri.host().unwrap_or_default();
     if local_test
@@ -1280,6 +1494,10 @@ mod tests {
                         confirm: false,
                         dangerous: false,
                         network_load: false,
+                        port_forward: None,
+                        timeout: None,
+                        requires: None,
+                        inputs: None,
                     }),
                     status: VersionStatus::Active,
                     withdrawal_reason: None,
@@ -2056,5 +2274,165 @@ mod tests {
             error.contains("invalid compatibility requirement"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn official_release_url_rejects_traversal_userinfo_queries_fragments_and_ports() {
+        for ok in [
+            format!("{RELEASE_ROOT}v1.0.0/plugin.tar.zst"),
+            "https://github.com:443/nklmilojevic/sofka-plugins/releases/download/v1/pkg.tar.zst"
+                .into(),
+        ] {
+            assert!(validate_official_release_url(&ok).is_ok(), "rejected {ok}");
+        }
+        for bad in [
+            format!("{RELEASE_ROOT}v1/../../other/repo/releases/download/v1/pkg.tar.zst"),
+            format!("{RELEASE_ROOT}./v1/pkg.tar.zst"),
+            format!("{RELEASE_ROOT}v1/%2e%2e/other/pkg.tar.zst"),
+            format!("{RELEASE_ROOT}v1/a%2fb.tar.zst"),
+            format!("{RELEASE_ROOT}v1/pkg.tar.zst?token=1"),
+            format!("{RELEASE_ROOT}v1/pkg.tar.zst#frag"),
+            RELEASE_ROOT.to_string(),
+            format!("{RELEASE_ROOT}v1//pkg.tar.zst"),
+            "https://user@github.com/nklmilojevic/sofka-plugins/releases/download/v1/pkg.tar.zst"
+                .into(),
+            "https://github.com:8443/nklmilojevic/sofka-plugins/releases/download/v1/pkg.tar.zst"
+                .into(),
+            "http://github.com/nklmilojevic/sofka-plugins/releases/download/v1/pkg.tar.zst".into(),
+        ] {
+            let error = validate_official_release_url(&bad).unwrap_err();
+            assert!(
+                error.contains("artifact URL must be a release asset"),
+                "{bad}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn cache_dir_fails_closed_without_xdg_or_home() {
+        let error = cache_dir_from(None, None).unwrap_err();
+        assert!(
+            error.contains("cannot determine cache directory"),
+            "{error}"
+        );
+        assert!(cache_dir_from(Some("".into()), Some("".into())).is_err());
+        assert_eq!(
+            cache_dir_from(Some("/cache".into()), None).unwrap(),
+            PathBuf::from("/cache/sofka/plugins")
+        );
+        assert_eq!(
+            cache_dir_from(None, Some("/home/alice".into())).unwrap(),
+            PathBuf::from("/home/alice/.cache/sofka/plugins")
+        );
+    }
+
+    #[tokio::test]
+    async fn http_rate_limit_header_accept_header_and_error_sanitization() {
+        // 403 with non-zero X-RateLimit-Remaining is NOT a rate limit.
+        let denied_body = "\x1b[31m\u{202e}denied";
+        let url = server(
+            format!(
+                "HTTP/1.1 403 Forbidden\r\nX-RateLimit-Remaining: 59\r\nContent-Length: {}\r\n\r\n{denied_body}",
+                denied_body.len()
+            )
+            .into_bytes(),
+            Duration::ZERO,
+        );
+        let error = get_with(&url, 100, budget(Duration::from_secs(10)), true)
+            .await
+            .unwrap_err();
+        assert!(!error.contains("rate limit"), "{error}");
+        assert!(error.contains("403") && error.contains("denied"), "{error}");
+        assert!(
+            !error.contains('\x1b') && !error.contains('\u{202e}'),
+            "{error}"
+        );
+
+        // 429 Too Many Requests is reported as a rate limit.
+        let url = server(
+            b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n".to_vec(),
+            Duration::ZERO,
+        );
+        let error = get_with(&url, 100, budget(Duration::from_secs(10)), true)
+            .await
+            .unwrap_err();
+        assert!(error.contains("rate limit"), "{error}");
+
+        // Custom catalog requests must NOT send GitHub's Accept header.
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let captured_server = captured.clone();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req = [0u8; 2048];
+            let n = stream.read(&mut req).unwrap();
+            *captured_server.lock().unwrap() = String::from_utf8_lossy(&req[..n]).into_owned();
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        });
+        let source = Source {
+            name: "team".into(),
+            url: format!("http://{addr}/index.json"),
+            trusted: true,
+        };
+        let body = get_inner(
+            &source.url,
+            100,
+            budget(Duration::from_secs(10)),
+            false,
+            Some(&source),
+        )
+        .await
+        .unwrap();
+        handle.join().unwrap();
+        assert_eq!(body, b"ok");
+        assert!(
+            !captured
+                .lock()
+                .unwrap()
+                .to_ascii_lowercase()
+                .contains("vnd.github"),
+            "sent GitHub Accept header to custom catalog"
+        );
+    }
+
+    #[test]
+    fn select_sanitizes_withdrawn_reason_for_terminal_output() {
+        let mut catalog = catalog();
+        catalog.plugins[0].versions[0].status = VersionStatus::Withdrawn;
+        catalog.plugins[0].versions[0].withdrawal_reason =
+            Some("bad\x1b]52;c;evil\x07\u{202e}release".into());
+        let error = catalog.select("resource-summary@0.1.0").unwrap_err();
+        assert!(error.contains("withdrawn"), "{error}");
+        assert!(
+            !error.contains('\x1b') && !error.contains('\u{202e}'),
+            "{error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn artifact_cache_refuses_symlinks() {
+        let cache = scratch("artifact-symlink");
+        let outside = cache.join("outside.tar.zst");
+        let bytes = b"package bytes";
+        std::fs::write(&outside, bytes).unwrap();
+        let mut artifact = catalog().plugins[0].versions[0].artifacts[0].clone();
+        artifact.size = bytes.len() as u64;
+        artifact.blake3 = digest(bytes);
+        let link = cache
+            .join("artifacts")
+            .join(format!("{}.tar.zst", artifact.blake3));
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let error = artifact_from(&cache, &artifact, true, &Source::default())
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains("refusing symlinked cached artifact"),
+            "{error}"
+        );
+        let _ = std::fs::remove_dir_all(cache);
     }
 }

@@ -243,7 +243,7 @@ pub async fn prepare(
 ) -> Result<Vec<PreparedPackage>, String> {
     prepare_below(
         &plugin_catalog::config_dir()?,
-        &plugin_catalog::cache_dir(),
+        &plugin_catalog::cache_dir()?,
         snapshot,
         requests,
         offline,
@@ -327,16 +327,18 @@ async fn prepare_below(
             continue;
         }
         let archive = plugin_catalog::artifact_from(cache, artifact, offline, source).await?;
-        let stage = unique_path(config, &format!(".plugin-stage-{id}"));
-        std::fs::create_dir(&stage).map_err(|e| format!("creating {}: {e}", stage.display()))?;
+        let stage = create_stage_dir(config, &id)?;
         std::fs::write(
             stage.join(STAGE_MARKER),
             b"sofka plugin installation staging\n",
         )
-        .map_err(|e| format!("marking {}: {e}", stage.display()))?;
-        // Extraction hashes every byte it writes, so the record below needs no
-        // second pass over the package.
-        let staged = extract(archive.path(), &stage).and_then(|files| {
+        .map_err(|e| {
+            let _ = std::fs::remove_dir_all(&stage);
+            format!("marking {}: {e}", stage.display())
+        })?;
+        // Extraction verifies the compressed archive bytes it reads and hashes
+        // every unpacked byte it writes, eliminating verify-then-reopen TOCTOU.
+        let staged = extract_verified(archive.path(), &stage, artifact).and_then(|files| {
             // The declared manifest, not the resolved one: reconciliation
             // compares the spellings the author published.
             let (declared, published) = crate::plugins::read_package_manifest(&stage)?;
@@ -421,15 +423,43 @@ fn reconcile(
     let actual: Vec<plugin_catalog::CatalogCommand> = declared.iter().map(Into::into).collect();
     match &release.execution {
         plugin_catalog::CatalogExecution::Commands { commands } => {
-            if &actual != commands {
+            if actual.len() != commands.len() {
                 differences.push(
                     "commands differ in identity, arguments, scopes, or execution settings".into(),
                 );
+            } else {
+                for (found, expected) in actual.iter().zip(commands) {
+                    if found.name != expected.name
+                        || found.palette != expected.palette
+                        || found.key != expected.key
+                        || found.args != expected.args
+                        || found.scopes != expected.scopes
+                    {
+                        differences.push(
+                            "commands differ in identity, arguments, scopes, or execution settings"
+                                .into(),
+                        );
+                        break;
+                    }
+                    let mismatches = execution_mismatches(&found.execution, &expected.execution);
+                    if !mismatches.is_empty() {
+                        differences.push(format!(
+                            "commands differ in execution settings ({})",
+                            mismatches.join(", ")
+                        ));
+                        break;
+                    }
+                }
             }
         }
         plugin_catalog::CatalogExecution::Legacy(execution) => {
-            if actual.len() != 1 || actual[0].execution != *execution {
-                differences.push("command, target, output, mutating, confirm, dangerous, or network_load differs".into());
+            if actual.len() != 1 {
+                differences.push("command count differs".into());
+            } else {
+                let mismatches = execution_mismatches(&actual[0].execution, execution);
+                if !mismatches.is_empty() {
+                    differences.push(format!("{} differs", mismatches.join(", ")));
+                }
             }
         }
     }
@@ -441,6 +471,56 @@ fn reconcile(
          the published archive and the index disagree, so neither can be trusted",
         differences.join("; ")
     ))
+}
+
+fn execution_mismatches(
+    actual: &plugin_catalog::Execution,
+    expected: &plugin_catalog::Execution,
+) -> Vec<&'static str> {
+    let mut mismatches = Vec::new();
+    if actual.command != expected.command {
+        mismatches.push("command");
+    }
+    if actual.target != expected.target {
+        mismatches.push("target");
+    }
+    if actual.output != expected.output {
+        mismatches.push("output");
+    }
+    if actual.mutating != expected.mutating {
+        mismatches.push("mutating");
+    }
+    if actual.confirm != expected.confirm {
+        mismatches.push("confirm");
+    }
+    if actual.dangerous != expected.dangerous {
+        mismatches.push("dangerous");
+    }
+    if actual.network_load != expected.network_load {
+        mismatches.push("network_load");
+    }
+    if let Some(port_forward) = &expected.port_forward
+        && actual.port_forward.as_ref() != Some(port_forward)
+    {
+        mismatches.push("port_forward");
+    }
+    if let Some(timeout) = &expected.timeout
+        && actual.timeout.as_ref() != Some(timeout)
+    {
+        mismatches.push("timeout");
+    }
+    if let Some(requires) = &expected.requires
+        && actual.requires.as_deref().unwrap_or(&[]) != requires.as_slice()
+    {
+        mismatches.push("requires");
+    }
+    if let Some(inputs) = &expected.inputs {
+        let empty = BTreeMap::new();
+        if actual.inputs.as_ref().unwrap_or(&empty) != inputs {
+            mismatches.push("inputs");
+        }
+    }
+    mismatches
 }
 
 /// The installed packages a freshly staged one would collide with. Package
@@ -679,10 +759,15 @@ fn remove_below(config: &Path, ids: &[String]) -> Result<Vec<(String, PathBuf)>,
 
 fn read_record(dir: &Path) -> Result<InstallationRecord, String> {
     let path = dir.join(RECORD);
-    let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    if bytes.len() > RECORD_MAX_BYTES {
-        return Err(format!("{} exceeds 1 MiB", path.display()));
-    }
+    let bytes = match plugin_catalog::read_regular_limited(&path, RECORD_MAX_BYTES) {
+        Ok(bytes) => bytes,
+        Err(plugin_catalog::ReadLimitedError::TooLarge) => {
+            return Err(format!("{} exceeds 1 MiB", path.display()));
+        }
+        Err(plugin_catalog::ReadLimitedError::Io(e)) => {
+            return Err(format!("{}: {e}", path.display()));
+        }
+    };
     let record: InstallationRecord =
         serde_json::from_slice(&bytes).map_err(|e| format!("invalid {}: {e}", path.display()))?;
     if record.schema_version != RECORD_SCHEMA {
@@ -737,15 +822,16 @@ fn verify_record(dir: &Path, record: &InstallationRecord) -> Result<(), String> 
     ))
 }
 
-/// Hash a file without reading it into memory: BLAKE3 maps it and hashes the
-/// pages across every core, which is the whole reason verification is cheap
-/// enough to run on every list, update, and removal.
+/// Hash a regular file from a single non-symlink file descriptor, streaming
+/// through BLAKE3 without memory-mapping (avoiding SIGBUS UB and symlink TOCTOU).
 fn digest_file(path: &Path) -> Result<String, String> {
+    let mut file = plugin_catalog::open_regular_nofollow(path)
+        .map_err(|e| format!("reading {}: {e}", path.display()))?;
     let mut hasher = blake3::Hasher::new();
     hasher
-        .update_mmap_rayon(path)
+        .update_reader(&mut file)
         .map_err(|e| format!("reading {}: {e}", path.display()))?;
-    Ok(plugin_catalog::hex(hasher.finalize().as_bytes()))
+    Ok(hasher.finalize().to_hex().to_string())
 }
 
 fn hash_files(root: &Path) -> Result<BTreeMap<String, String>, String> {
@@ -828,18 +914,94 @@ impl<W: std::io::Write> std::io::Write for Hashing<W> {
     }
 }
 
-fn extract(archive: &Path, destination: &Path) -> Result<BTreeMap<String, String>, String> {
-    extract_bounded(archive, destination, EXPANDED_MAX_BYTES)
+/// Hashes compressed bytes from the exact file handle feeding the decompressor,
+/// preventing TOCTOU swaps between digest verification and extraction.
+struct HashingReader<R> {
+    inner: R,
+    hasher: blake3::Hasher,
+    bytes: u64,
+    max_bytes: u64,
 }
 
+impl<R: std::io::Read> std::io::Read for HashingReader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.inner.read(buffer)?;
+        self.bytes = self
+            .bytes
+            .checked_add(read as u64)
+            .ok_or_else(|| std::io::Error::other("archive size overflow"))?;
+        if self.bytes > self.max_bytes {
+            return Err(std::io::Error::other(format!(
+                "archive exceeds {} bytes",
+                self.max_bytes
+            )));
+        }
+        self.hasher.update(&buffer[..read]);
+        Ok(read)
+    }
+}
+
+/// Cap zstd's decode window at 8 MiB (2^23 bytes), matching standard level 1..=19
+/// frames while blocking 128 MiB header memory bombs.
+const ZSTD_WINDOW_LOG_MAX: u32 = 23;
+
+#[cfg(unix)]
+fn extracted_file_mode(created_mode: u32, executable: bool) -> u32 {
+    if executable {
+        (created_mode & 0o755) | 0o700
+    } else {
+        (created_mode & 0o644) | 0o600
+    }
+}
+
+#[cfg(test)]
+fn extract(archive: &Path, destination: &Path) -> Result<BTreeMap<String, String>, String> {
+    extract_bounded_verified(archive, destination, EXPANDED_MAX_BYTES, None)
+}
+
+fn extract_verified(
+    archive: &Path,
+    destination: &Path,
+    artifact: &plugin_catalog::Artifact,
+) -> Result<BTreeMap<String, String>, String> {
+    extract_bounded_verified(
+        archive,
+        destination,
+        EXPANDED_MAX_BYTES,
+        Some((&artifact.blake3, artifact.size)),
+    )
+}
+
+#[cfg(test)]
 fn extract_bounded(
     archive: &Path,
     destination: &Path,
     limit: u64,
 ) -> Result<BTreeMap<String, String>, String> {
-    let file = File::open(archive).map_err(|e| format!("opening {}: {e}", archive.display()))?;
-    let zstd = zstd::stream::read::Decoder::new(file)
+    extract_bounded_verified(archive, destination, limit, None)
+}
+
+fn extract_bounded_verified(
+    archive: &Path,
+    destination: &Path,
+    limit: u64,
+    expected: Option<(&str, u64)>,
+) -> Result<BTreeMap<String, String>, String> {
+    let file = plugin_catalog::open_regular_nofollow(archive)
+        .map_err(|e| format!("opening {}: {e}", archive.display()))?;
+    let max_compressed = expected
+        .map(|(_, size)| size)
+        .unwrap_or(plugin_catalog::ARTIFACT_MAX_BYTES as u64);
+    let reader = HashingReader {
+        inner: file,
+        hasher: blake3::Hasher::new(),
+        bytes: 0,
+        max_bytes: max_compressed,
+    };
+    let mut zstd = zstd::stream::read::Decoder::new(reader)
         .map_err(|e| format!("reading {}: {e}", archive.display()))?;
+    zstd.window_log_max(ZSTD_WINDOW_LOG_MAX)
+        .map_err(|e| format!("configuring zstd decoder for {}: {e}", archive.display()))?;
     // The reader budget covers payload, TAR headers, and padding together; the
     // per-entry tally below only turns an oversized archive into a clearer
     // error before its bytes are read.
@@ -848,90 +1010,176 @@ fn extract_bounded(
         remaining: limit,
         limit,
     });
-    let entries = archive
-        .entries()
-        .map_err(|e| format!("reading archive: {e}"))?;
-    let mut paths = HashSet::new();
     let mut files = BTreeMap::new();
-    let mut count = 0usize;
-    let mut expanded = 0u64;
-    for entry in entries {
-        let mut entry = entry.map_err(|e| format!("reading archive entry: {e}"))?;
-        count += 1;
-        if count > FILE_MAX {
-            return Err(format!("archive contains more than {FILE_MAX} entries"));
-        }
-        let path = entry
-            .path()
-            .map_err(|e| format!("invalid archive path: {e}"))?
-            .into_owned();
-        let kind = entry.header().entry_type();
-        let normalized = validate_relative_path(&path, kind.is_dir())?;
-        if !paths.insert(normalized.clone()) {
-            return Err(format!("duplicate archive path {}", path.display()));
-        }
-        // Every entry counts, whatever its type: a directory that declares a
-        // payload expands the stream exactly as a regular file does.
-        expanded = expanded
-            .checked_add(entry.size())
-            .ok_or_else(|| "archive expanded size overflow".to_string())?;
-        if expanded > limit {
-            return Err(beyond_limit(limit));
-        }
-        let target = destination.join(&path);
-        if kind.is_dir() {
-            std::fs::create_dir_all(&target)
+    {
+        let entries = archive
+            .entries()
+            .map_err(|e| format!("reading archive: {e}"))?;
+        let mut paths: HashMap<String, (String, bool)> = HashMap::new();
+        let mut dirs: HashMap<String, String> = HashMap::new();
+        let mut count = 0usize;
+        let mut expanded = 0u64;
+        for entry in entries {
+            let mut entry = entry.map_err(|e| format!("reading archive entry: {e}"))?;
+            count += 1;
+            if count > FILE_MAX {
+                return Err(format!("archive contains more than {FILE_MAX} entries"));
+            }
+            let path = entry
+                .path()
+                .map_err(|e| format!("invalid archive path: {e}"))?
+                .into_owned();
+            let kind = entry.header().entry_type();
+            let normalized = validate_relative_path(&path, kind.is_dir())?;
+            let folded = normalized.to_ascii_lowercase();
+            // Reject case-colliding directories and file/directory path conflicts
+            // across all filesystems (including case-insensitive macOS/Windows).
+            for (slash, _) in normalized.match_indices('/') {
+                let prefix = &normalized[..slash];
+                let folded_prefix = prefix.to_ascii_lowercase();
+                if let Some(existing) = dirs.get(&folded_prefix)
+                    && existing != prefix
+                {
+                    return Err(format!("duplicate archive path {}", path.display()));
+                }
+                if paths
+                    .get(&folded_prefix)
+                    .is_some_and(|(_, is_dir)| !*is_dir)
+                {
+                    return Err(format!("duplicate archive path {}", path.display()));
+                }
+                dirs.entry(folded_prefix)
+                    .or_insert_with(|| prefix.to_string());
+            }
+            if kind.is_dir() {
+                if let Some(existing) = dirs.get(&folded)
+                    && existing != &normalized
+                {
+                    return Err(format!("duplicate archive path {}", path.display()));
+                }
+                dirs.entry(folded.clone())
+                    .or_insert_with(|| normalized.clone());
+            } else if dirs.contains_key(&folded) {
+                return Err(format!("duplicate archive path {}", path.display()));
+            }
+            if paths
+                .insert(folded, (normalized.clone(), kind.is_dir()))
+                .is_some()
+            {
+                return Err(format!("duplicate archive path {}", path.display()));
+            }
+            // Every entry counts, whatever its type: a directory that declares a
+            // payload expands the stream exactly as a regular file does.
+            expanded = expanded
+                .checked_add(entry.size())
+                .ok_or_else(|| "archive expanded size overflow".to_string())?;
+            if expanded > limit {
+                return Err(beyond_limit(limit));
+            }
+            let target = destination.join(&path);
+            if kind.is_dir() {
+                std::fs::create_dir_all(&target)
+                    .map_err(|e| format!("creating {}: {e}", target.display()))?;
+                continue;
+            }
+            if !kind.is_file() {
+                return Err(format!(
+                    "archive contains link or special file {}",
+                    path.display()
+                ));
+            }
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("creating {}: {e}", parent.display()))?;
+            }
+            let mut options = File::options();
+            options.create_new(true).write(true);
+            #[cfg(unix)]
+            let executable = entry.header().mode().unwrap_or(0) & 0o111 != 0;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                options.mode(if executable { 0o755 } else { 0o644 });
+            }
+            let output = options
+                .open(&target)
                 .map_err(|e| format!("creating {}: {e}", target.display()))?;
-            continue;
-        }
-        if !kind.is_file() {
-            return Err(format!(
-                "archive contains link or special file {}",
-                path.display()
-            ));
-        }
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("creating {}: {e}", parent.display()))?;
-        }
-        let output = File::options()
-            .create_new(true)
-            .write(true)
-            .open(&target)
-            .map_err(|e| format!("creating {}: {e}", target.display()))?;
-        let mut output = Hashing {
-            inner: output,
-            hasher: blake3::Hasher::new(),
-        };
-        std::io::copy(&mut entry, &mut output)
-            .map_err(|e| format!("extracting {}: {e}", target.display()))?;
-        // The validated spelling, not the archive's: one value decides both
-        // what is written and what the record says about it.
-        files.insert(
-            normalized,
-            plugin_catalog::hex(output.hasher.finalize().as_bytes()),
-        );
-        output
-            .inner
-            .sync_all()
-            .map_err(|e| format!("flushing {}: {e}", target.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let source_mode = entry.header().mode().unwrap_or(0);
-            let mode = if source_mode & 0o111 == 0 {
-                0o644
-            } else {
-                0o755
+            let mut output = Hashing {
+                inner: output,
+                hasher: blake3::Hasher::new(),
             };
-            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode))
-                .map_err(|e| format!("setting permissions on {}: {e}", target.display()))?;
+            std::io::copy(&mut entry, &mut output)
+                .map_err(|e| format!("extracting {}: {e}", target.display()))?;
+            // The validated spelling, not the archive's: one value decides both
+            // what is written and what the record says about it.
+            files.insert(normalized, output.hasher.finalize().to_hex().to_string());
+            output
+                .inner
+                .sync_all()
+                .map_err(|e| format!("flushing {}: {e}", target.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let created = output
+                    .inner
+                    .metadata()
+                    .map_err(|e| format!("inspecting {}: {e}", target.display()))?
+                    .permissions()
+                    .mode();
+                let mode = extracted_file_mode(created, executable);
+                output
+                    .inner
+                    .set_permissions(std::fs::Permissions::from_mode(mode))
+                    .map_err(|e| format!("setting permissions on {}: {e}", target.display()))?;
+            }
         }
     }
-    if !destination.join("plugin.toml").is_file() {
+    let mut reader = archive.into_inner().inner.finish().into_inner();
+    let mut drain = [0u8; 8192];
+    loop {
+        let read = std::io::Read::read(&mut reader, &mut drain)
+            .map_err(|e| format!("verifying archive: {e}"))?;
+        if read == 0 {
+            break;
+        }
+    }
+    if let Some((expected_blake3, expected_size)) = expected {
+        if reader.bytes != expected_size {
+            return Err(format!(
+                "artifact size mismatch: catalog says {expected_size}, read {}",
+                reader.bytes
+            ));
+        }
+        let actual = reader.hasher.finalize().to_hex();
+        if !actual.as_str().eq_ignore_ascii_case(expected_blake3) {
+            return Err(format!(
+                "artifact BLAKE3 mismatch: expected {expected_blake3}, read {actual}"
+            ));
+        }
+    }
+    if !files.contains_key("plugin.toml") {
         return Err("archive has no plugin.toml at its root".into());
     }
     Ok(files)
+}
+
+fn is_windows_reserved_name(component: &str) -> bool {
+    let stem = component
+        .split('.')
+        .next()
+        .unwrap_or(component)
+        .trim_end_matches(' ');
+    if stem.eq_ignore_ascii_case("CON")
+        || stem.eq_ignore_ascii_case("PRN")
+        || stem.eq_ignore_ascii_case("AUX")
+        || stem.eq_ignore_ascii_case("NUL")
+    {
+        return true;
+    }
+    let bytes = stem.as_bytes();
+    bytes.len() == 4
+        && (bytes[..3].eq_ignore_ascii_case(b"COM") || bytes[..3].eq_ignore_ascii_case(b"LPT"))
+        && matches!(bytes[3], b'1'..=b'9')
 }
 
 fn validate_relative_path(path: &Path, directory: bool) -> Result<String, String> {
@@ -945,6 +1193,12 @@ fn validate_relative_path(path: &Path, directory: bool) -> Result<String, String
     let raw = path
         .to_str()
         .ok_or_else(|| "archive path is not UTF-8".to_string())?;
+    if raw.chars().any(char::is_control) {
+        return Err(format!(
+            "archive path {} contains control characters",
+            path.display()
+        ));
+    }
     // A backslash is a separator on Windows but a filename character on Unix.
     // Refusing it gives one installation record the same meaning everywhere.
     if raw.contains('\\') {
@@ -952,6 +1206,9 @@ fn validate_relative_path(path: &Path, directory: bool) -> Result<String, String
             "archive path {} contains a backslash",
             path.display()
         ));
+    }
+    if raw.contains(':') {
+        return Err(format!("archive path {} contains a colon", path.display()));
     }
     // `bin/./data` has only normal components — Rust drops the `.` while
     // iterating — but it is written to disk as `bin/data`. Recording the
@@ -974,6 +1231,20 @@ fn validate_relative_path(path: &Path, directory: bool) -> Result<String, String
             "archive path {} is not in its plain form",
             path.display()
         ));
+    }
+    for segment in plain.split('/') {
+        if segment.ends_with('.') || segment.ends_with(' ') {
+            return Err(format!(
+                "archive path {} has a component ending in a dot or space",
+                path.display()
+            ));
+        }
+        if is_windows_reserved_name(segment) {
+            return Err(format!(
+                "archive path {} uses a reserved Windows device name",
+                path.display()
+            ));
+        }
     }
     // Checked here, not on the archive's spelling: a trailing slash made a
     // directory entry miss the name entirely, and on a case-insensitive
@@ -999,11 +1270,36 @@ fn ensure_directory_path(path: &Path) -> Result<(), String> {
 }
 
 fn unique_path(parent: &Path, prefix: &str) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_nanos());
-    parent.join(format!("{prefix}-{}-{nanos:x}", std::process::id()))
+    parent.join(format!("{prefix}-{}-{n:x}-{nanos:x}", std::process::id()))
+}
+
+fn create_stage_dir(config: &Path, id: &str) -> Result<PathBuf, String> {
+    const ATTEMPTS: u32 = 16;
+    let prefix = format!(".plugin-stage-{id}");
+    let mut taken = None;
+    for _ in 0..ATTEMPTS {
+        let stage = unique_path(config, &prefix);
+        match std::fs::create_dir(&stage) {
+            Ok(()) => return Ok(stage),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => taken = Some((stage, e)),
+            Err(e) => return Err(format!("creating {}: {e}", stage.display())),
+        }
+    }
+    match taken {
+        Some((stage, e)) => Err(format!("creating {}: {e}", stage.display())),
+        None => Err("no free staging directory name".into()),
+    }
+}
+
+fn is_regular_file_nofollow(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
 }
 
 /// Where a removed package waits to be deleted. A removal renames into here
@@ -1012,6 +1308,7 @@ fn unique_path(parent: &Path, prefix: &str) -> PathBuf {
 /// leftover that lost its record to an interrupted deletion is still cleaned
 /// up. Nothing a user put in the config directory can end up in it.
 fn trash(config: &Path) -> Result<PathBuf, String> {
+    use std::io::Write as _;
     let trash = config.join(TRASH);
     ensure_directory_path(&trash)?;
     match std::fs::create_dir(&trash) {
@@ -1021,19 +1318,34 @@ fn trash(config: &Path) -> Result<PathBuf, String> {
     }
     ensure_directory_path(&trash)?;
     let marker = trash.join(TRASH_MARKER);
-    if !marker.is_file() {
-        // The name alone claims nothing. A directory that is already here and
-        // already holds something was put here by someone else, and emptying it
-        // would destroy their files; an empty one has nothing to lose.
-        if !contents(&trash)?.is_empty() {
+    match std::fs::symlink_metadata(&marker) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => {
             return Err(format!(
-                "refusing to use {} for removals: it holds files sofka did not put there; \
-                 move or remove it manually",
-                trash.display()
+                "refusing non-regular trash marker {}",
+                marker.display()
             ));
         }
-        std::fs::write(&marker, b"sofka deletes everything in this directory\n")
-            .map_err(|e| format!("claiming {}: {e}", trash.display()))?;
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // The name alone claims nothing. A directory that is already here and
+            // already holds something was put here by someone else, and emptying it
+            // would destroy their files; an empty one has nothing to lose.
+            if !contents(&trash)?.is_empty() {
+                return Err(format!(
+                    "refusing to use {} for removals: it holds files sofka did not put there; \
+                     move or remove it manually",
+                    trash.display()
+                ));
+            }
+            let mut file = File::options()
+                .create_new(true)
+                .write(true)
+                .open(&marker)
+                .map_err(|e| format!("claiming {}: {e}", trash.display()))?;
+            file.write_all(b"sofka deletes everything in this directory\n")
+                .map_err(|e| format!("claiming {}: {e}", trash.display()))?;
+        }
+        Err(e) => return Err(format!("inspecting {}: {e}", marker.display())),
     }
     Ok(trash)
 }
@@ -1055,7 +1367,7 @@ fn contents(trash: &Path) -> Result<Vec<std::fs::DirEntry>, String> {
 }
 
 fn empty_trash(trash: &Path) -> Result<(), String> {
-    if !trash.join(TRASH_MARKER).is_file() {
+    if !is_regular_file_nofollow(&trash.join(TRASH_MARKER)) {
         // Unclaimed, so not sofka's to empty. A removal refuses it out loud;
         // recovery has no business deleting anything here on its own.
         return Ok(());
@@ -1086,7 +1398,7 @@ fn recover(config: &Path) -> Result<(), String> {
         let path = entry.path();
         if name.starts_with(".plugin-stage-") {
             if entry.file_type().is_ok_and(|kind| kind.is_dir())
-                && path.join(STAGE_MARKER).is_file()
+                && is_regular_file_nofollow(&path.join(STAGE_MARKER))
             {
                 std::fs::remove_dir_all(&path)
                     .map_err(|e| format!("recovering {}: {e}", path.display()))?;
@@ -1098,15 +1410,27 @@ fn recover(config: &Path) -> Result<(), String> {
             ensure_directory_path(&path)?;
             empty_trash(&path)?;
         } else if name.starts_with(".plugin-backup-") {
+            ensure_directory_path(&path)?;
             let record = read_record(&path).map_err(|e| {
                 format!(
                     "cannot identify interrupted backup {}: {e}; inspect it manually",
                     path.display()
                 )
             })?;
-            crate::plugin_catalog::parse_request(&record.id)?;
+            crate::plugin_catalog::validate_id(&record.id)?;
             let destination = config.join("plugins").join(&record.id);
-            if destination.exists() {
+            let destination_exists = match std::fs::symlink_metadata(&destination) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(e) => return Err(format!("inspecting {}: {e}", destination.display())),
+                Ok(metadata) if metadata.file_type().is_symlink() => {
+                    return Err(format!(
+                        "refusing symlinked plugin destination {}",
+                        destination.display()
+                    ));
+                }
+                Ok(_) => true,
+            };
+            if destination_exists {
                 read_record(&destination).map_err(|e| {
                     format!(
                         "refusing to discard backup {} because destination {} is unmanaged: {e}",
@@ -1141,8 +1465,15 @@ fn recover(config: &Path) -> Result<(), String> {
         for entry in entries {
             let entry = entry.map_err(|e| format!("reading {}: {e}", plugins.display()))?;
             let path = entry.path();
+            if !entry
+                .file_type()
+                .map_err(|e| format!("inspecting {}: {e}", path.display()))?
+                .is_dir()
+            {
+                continue;
+            }
             let marker = path.join(STAGE_MARKER);
-            if marker.is_file() && read_record(&path).is_ok() {
+            if is_regular_file_nofollow(&marker) && read_record(&path).is_ok() {
                 std::fs::remove_file(&marker)
                     .map_err(|e| format!("recovering {}: {e}", marker.display()))?;
             }
@@ -3022,5 +3353,397 @@ confirm = true
             assert!(theirs.join("keep.txt").is_file());
             let _ = std::fs::remove_dir_all(config);
         }
+    }
+
+    #[test]
+    fn recovery_rejects_traversal_ids_and_symlinks() {
+        let config = scratch("recovery-traversal");
+        let plugins = config.join("plugins");
+        std::fs::create_dir_all(&plugins).unwrap();
+
+        // A forged `@../../...` suffix used to pass `parse_request` because its
+        // version half was discarded, letting `recover` move or inspect paths
+        // outside `plugins/`.
+        for bad_id in ["sample@../../escaped", "../escaped", "a/b"] {
+            let backup = unique_path(&config, ".plugin-backup-bad");
+            std::fs::create_dir(&backup).unwrap();
+            let record = record_for(bad_id, "1.0.0");
+            std::fs::write(backup.join(RECORD), serde_json::to_vec(&record).unwrap()).unwrap();
+            assert!(recover(&config).is_err(), "accepted backup id {bad_id:?}");
+            assert!(backup.is_dir(), "refused backup must stay untouched");
+            std::fs::remove_dir_all(&backup).unwrap();
+        }
+
+        #[cfg(unix)]
+        {
+            // Symlinked backup directory must be refused, not followed.
+            let target = config.join("outside-target");
+            std::fs::create_dir(&target).unwrap();
+            write_record(&target, &record_for("sample", "1.0.0"));
+            let linked_backup = config.join(".plugin-backup-linked");
+            std::os::unix::fs::symlink(&target, &linked_backup).unwrap();
+            assert!(
+                recover(&config)
+                    .unwrap_err()
+                    .contains("refusing symlinked directory")
+            );
+            std::fs::remove_file(&linked_backup).unwrap();
+
+            // Live and dangling symlink destinations must be refused.
+            let backup = unique_path(&config, ".plugin-backup-sample");
+            write_record(&backup, &record_for("sample", "1.0.0"));
+            let dest = plugins.join("sample");
+            std::os::unix::fs::symlink(&target, &dest).unwrap();
+            assert!(
+                recover(&config)
+                    .unwrap_err()
+                    .contains("refusing symlinked plugin destination")
+            );
+            std::fs::remove_file(&dest).unwrap();
+            std::os::unix::fs::symlink(config.join("nonexistent"), &dest).unwrap();
+            assert!(
+                recover(&config)
+                    .unwrap_err()
+                    .contains("refusing symlinked plugin destination")
+            );
+            std::fs::remove_file(&dest).unwrap();
+            std::fs::remove_dir_all(&backup).unwrap();
+
+            // Staging-marker cleanup inside `plugins/*` must skip symlinks so
+            // sofka never deletes files inside user-symlinked plugin directories.
+            let user_dir = config.join("user-plugin");
+            std::fs::create_dir(&user_dir).unwrap();
+            write_record(&user_dir, &record_for("user-plugin", "1.0.0"));
+            std::fs::write(user_dir.join(STAGE_MARKER), "keep me").unwrap();
+            std::os::unix::fs::symlink(&user_dir, plugins.join("user-plugin")).unwrap();
+            recover(&config).unwrap();
+            assert!(
+                user_dir.join(STAGE_MARKER).is_file(),
+                "recovery deleted a file through a symlinked plugin directory"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(config);
+    }
+
+    #[test]
+    fn extract_verified_catches_tampered_bytes_and_window_bombs() {
+        let dir = scratch("extract-verified");
+        let source = dir.join("package.tar.zst");
+        archive(
+            &source,
+            &[(
+                "plugin.toml",
+                b"schema_version = 1\n",
+                tar::EntryType::Regular,
+            )],
+        );
+        let bytes = std::fs::read(&source).unwrap();
+        let artifact = plugin_catalog::Artifact {
+            platform: "any".into(),
+            url: format!("{}v1/pkg.tar.zst", plugin_catalog::RELEASE_ROOT),
+            blake3: plugin_catalog::digest(&bytes),
+            size: bytes.len() as u64,
+        };
+
+        let ok_out = dir.join("ok");
+        std::fs::create_dir(&ok_out).unwrap();
+        assert!(extract_verified(&source, &ok_out, &artifact).is_ok());
+
+        // Digest mismatch on the exact handle feeding decompression.
+        let mut wrong_hash = artifact.clone();
+        wrong_hash.blake3 = "0".repeat(64);
+        let bad_hash_out = dir.join("bad-hash");
+        std::fs::create_dir(&bad_hash_out).unwrap();
+        assert!(
+            extract_verified(&source, &bad_hash_out, &wrong_hash)
+                .unwrap_err()
+                .contains("BLAKE3 mismatch")
+        );
+
+        // Size mismatch (truncated expectation or extra trailing bytes).
+        let mut wrong_size = artifact.clone();
+        wrong_size.size += 1;
+        let bad_size_out = dir.join("bad-size");
+        std::fs::create_dir(&bad_size_out).unwrap();
+        assert!(
+            extract_verified(&source, &bad_size_out, &wrong_size)
+                .unwrap_err()
+                .contains("size mismatch")
+        );
+
+        // Trailing junk bytes appended after a valid zstd frame on disk must
+        // fail verification (both size cap and post-frame BLAKE3 drain).
+        let trailing = dir.join("trailing.tar.zst");
+        let mut with_junk = bytes.clone();
+        with_junk.extend_from_slice(b"trailing-junk");
+        std::fs::write(&trailing, &with_junk).unwrap();
+        let trailing_size_out = dir.join("trailing-size");
+        std::fs::create_dir(&trailing_size_out).unwrap();
+        assert!(extract_verified(&trailing, &trailing_size_out, &artifact).is_err());
+
+        let mut trailing_digest_artifact = artifact.clone();
+        trailing_digest_artifact.size = with_junk.len() as u64;
+        let trailing_digest_out = dir.join("trailing-digest");
+        std::fs::create_dir(&trailing_digest_out).unwrap();
+        assert!(
+            extract_verified(&trailing, &trailing_digest_out, &trailing_digest_artifact)
+                .unwrap_err()
+                .contains("BLAKE3 mismatch")
+        );
+
+        // Oversized zstd window_log (128 MiB header memory bomb).
+        let bomb = dir.join("window-bomb.tar.zst");
+        let file = File::create(&bomb).unwrap();
+        let mut encoder = zstd::stream::write::Encoder::new(file, 1).unwrap();
+        encoder.window_log(27).unwrap();
+        let mut builder = tar::Builder::new(encoder.auto_finish());
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_mode(0o644);
+        let body = b"schema_version = 1\n";
+        header.set_size(body.len() as u64);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, "plugin.toml", &body[..])
+            .unwrap();
+        builder.into_inner().unwrap();
+        let bomb_out = dir.join("bomb-out");
+        std::fs::create_dir(&bomb_out).unwrap();
+        assert!(extract(&bomb, &bomb_out).is_err());
+
+        #[cfg(unix)]
+        {
+            let link = dir.join("linked.tar.zst");
+            std::os::unix::fs::symlink(&source, &link).unwrap();
+            let link_out = dir.join("link-out");
+            std::fs::create_dir(&link_out).unwrap();
+            assert!(extract_verified(&link, &link_out, &artifact).is_err());
+            assert!(digest_file(&link).is_err());
+        }
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn archive_path_hardening_rejects_ads_trailing_dots_controls_reserved_and_case_collisions() {
+        for bad in [
+            "plugin.toml:stream",
+            "C:adapter",
+            "dir/file.",
+            "dir/file ",
+            "dir./file",
+            "dir /file",
+            "bad\x07name",
+            "bad\nname",
+            "bad\x1bname",
+            "CON",
+            "con",
+            "PRN.txt",
+            "AUX.toml",
+            "nul",
+            "COM1",
+            "com9.bin",
+            "LPT1.tar.gz",
+            "lpt9",
+            "dir/CON.txt",
+            "CON .txt",
+        ] {
+            assert!(
+                validate_relative_path(Path::new(bad), false).is_err(),
+                "accepted unsafe path {bad:?}"
+            );
+        }
+        for good in ["con-helper", "null.txt", "com10", "lpt0", "bin/adapter"] {
+            assert!(
+                validate_relative_path(Path::new(good), false).is_ok(),
+                "rejected valid path {good:?}"
+            );
+        }
+
+        let dir = scratch("archive-case");
+        // Case-colliding file entries must fail everywhere.
+        let collided = dir.join("collided.tar.zst");
+        archive(
+            &collided,
+            &[
+                ("plugin.toml", b"a", tar::EntryType::Regular),
+                ("adapter", b"one", tar::EntryType::Regular),
+                ("ADAPTER", b"two", tar::EntryType::Regular),
+            ],
+        );
+        let out = dir.join("collided");
+        std::fs::create_dir(&out).unwrap();
+        assert!(
+            extract(&collided, &out)
+                .unwrap_err()
+                .contains("duplicate archive path")
+        );
+
+        // Case-colliding parent directories must fail everywhere.
+        let dir_collided = dir.join("dir-collided.tar.zst");
+        archive(
+            &dir_collided,
+            &[
+                ("plugin.toml", b"a", tar::EntryType::Regular),
+                ("Bin/first", b"1", tar::EntryType::Regular),
+                ("bin/second", b"2", tar::EntryType::Regular),
+            ],
+        );
+        let out = dir.join("dir-collided");
+        std::fs::create_dir(&out).unwrap();
+        assert!(
+            extract(&dir_collided, &out)
+                .unwrap_err()
+                .contains("duplicate archive path")
+        );
+
+        // Exact-case `plugin.toml` is required, even on case-insensitive filesystems.
+        let wrong_case = dir.join("wrong-case.tar.zst");
+        archive(
+            &wrong_case,
+            &[("PLUGIN.TOML", b"a", tar::EntryType::Regular)],
+        );
+        let out = dir.join("wrong-case");
+        std::fs::create_dir(&out).unwrap();
+        assert!(
+            extract(&wrong_case, &out)
+                .unwrap_err()
+                .contains("no plugin.toml at its root")
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extracted_file_mode_respects_umask() {
+        // umask 0022: open(0644) -> 0644, open(0755) -> 0755
+        assert_eq!(extracted_file_mode(0o644, false), 0o644);
+        assert_eq!(extracted_file_mode(0o755, true), 0o755);
+        // umask 0077: open(0644) -> 0600, open(0755) -> 0700 (never world-readable)
+        assert_eq!(extracted_file_mode(0o600, false), 0o600);
+        assert_eq!(extracted_file_mode(0o700, true), 0o700);
+        // umask 0027: open(0644) -> 0640, open(0755) -> 0750
+        assert_eq!(extracted_file_mode(0o640, false), 0o640);
+        assert_eq!(extracted_file_mode(0o750, true), 0o750);
+        // Strip unwanted write/special bits even under permissive masks.
+        assert_eq!(extracted_file_mode(0o4777, false), 0o644);
+        assert_eq!(extracted_file_mode(0o6777, true), 0o755);
+    }
+
+    #[tokio::test]
+    async fn reconcile_checks_port_forward_timeout_requires_and_inputs_when_declared() {
+        let manifest = format!(
+            "{}port_forward = \"${{input.port}}\"\ntimeout = \"2m\"\nrequires = [\"echo\"]\n\
+             [plugin.inputs.port]\ntype = \"integer\"\ndefault = \"8080\"\n",
+            MANIFEST
+        );
+        let config = scratch("reconcile-extended");
+        let cache = config.join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+
+        let mut base = published(&cache, "resource-summary", "1.0.0", &manifest);
+        // A legacy catalog that omits the optional fields keeps passing.
+        let prepared = prepare_below(&config, &cache, &base, &["resource-summary".into()], true)
+            .await
+            .unwrap();
+        drop(prepared);
+
+        // Once the catalog declares these fields, mismatches are rejected.
+        let mut expected_inputs = BTreeMap::new();
+        expected_inputs.insert(
+            "port".into(),
+            plugin_catalog::CatalogInput {
+                kind: "integer".into(),
+                default: Some("8080".into()),
+                min: None,
+                max: None,
+                choices: Vec::new(),
+            },
+        );
+        let plugin_catalog::CatalogExecution::Legacy(exec) =
+            &mut base.catalog.plugins[0].versions[0].execution
+        else {
+            unreachable!()
+        };
+        exec.port_forward = Some("${input.port}".into());
+        exec.timeout = Some("2m".into());
+        exec.requires = Some(vec!["echo".into()]);
+        exec.inputs = Some(expected_inputs);
+        base.catalog.validate().unwrap();
+        let prepared = prepare_below(&config, &cache, &base, &["resource-summary".into()], true)
+            .await
+            .unwrap();
+        drop(prepared);
+
+        for field in ["port_forward", "timeout", "requires", "inputs"] {
+            let mut tampered = base.clone();
+            let plugin_catalog::CatalogExecution::Legacy(exec) =
+                &mut tampered.catalog.plugins[0].versions[0].execution
+            else {
+                unreachable!()
+            };
+            match field {
+                "port_forward" => exec.port_forward = Some("9090".into()),
+                "timeout" => exec.timeout = Some("30s".into()),
+                "requires" => exec.requires = Some(vec!["other-tool".into()]),
+                "inputs" => exec.inputs = Some(BTreeMap::new()),
+                _ => unreachable!(),
+            }
+            let error = prepare_below(
+                &config,
+                &cache,
+                &tampered,
+                &["resource-summary".into()],
+                true,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                error.contains("contradicts the catalog entry") && error.contains(field),
+                "{field}: {error}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(config);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trash_refuses_live_and_dangling_symlinked_marker_without_touching_target() {
+        let config = scratch("symlink-trash-marker");
+        let trash_dir = config.join(TRASH);
+        std::fs::create_dir_all(&trash_dir).unwrap();
+
+        let live_target = config.join("important.txt");
+        std::fs::write(&live_target, "do not overwrite").unwrap();
+        let marker = trash_dir.join(TRASH_MARKER);
+        std::os::unix::fs::symlink(&live_target, &marker).unwrap();
+
+        let error = trash(&config).unwrap_err();
+        assert!(
+            error.contains("refusing non-regular trash marker"),
+            "{error}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&live_target).unwrap(),
+            "do not overwrite"
+        );
+        std::fs::remove_file(&marker).unwrap();
+
+        let dangling_target = config.join("must-not-exist.txt");
+        std::os::unix::fs::symlink(&dangling_target, &marker).unwrap();
+        let error = trash(&config).unwrap_err();
+        assert!(
+            error.contains("refusing non-regular trash marker"),
+            "{error}"
+        );
+        assert!(
+            !dangling_target.exists(),
+            "claiming trash created the dangling symlink target"
+        );
+
+        let _ = std::fs::remove_dir_all(config);
     }
 }

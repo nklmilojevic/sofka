@@ -103,14 +103,21 @@ pub fn input_arg(value: &str, inputs: &BTreeMap<String, String>) -> String {
 }
 
 /// Single pass over `value`, so text inserted for one token is never rescanned.
-/// Earlier entries win when one token is a prefix of another.
+/// Earlier entries win when one token is a prefix of another; a token only
+/// matches on an identifier boundary (the next byte is not `[A-Za-z0-9_]`).
 pub fn replace_placeholders(value: &str, tokens: &[(&str, &str)]) -> String {
     let mut out = String::with_capacity(value.len());
     let mut rest = value;
     while let Some(i) = rest.find('$') {
         out.push_str(&rest[..i]);
         rest = &rest[i..];
-        match tokens.iter().find(|(token, _)| rest.starts_with(token)) {
+        match tokens.iter().find(|(token, _)| {
+            rest.starts_with(token)
+                && !rest
+                    .as_bytes()
+                    .get(token.len())
+                    .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        }) {
             Some((token, replacement)) => {
                 out.push_str(replacement);
                 rest = &rest[token.len()..];
@@ -365,36 +372,93 @@ fn requires_version(requirement: &semver::VersionReq, minimum: &semver::Version)
 /// the author wrote, not the absolute path this process resolved it to.
 pub fn read_package_manifest(dir: &Path) -> Result<(Vec<Plugin>, Option<Package>), String> {
     let path = dir.join("plugin.toml");
-    use std::io::Read;
-    let mut bytes = Vec::new();
-    std::fs::File::open(&path)
-        .map_err(|e| e.to_string())?
-        .take((MAX_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    if bytes.len() > MAX_BYTES {
-        return Err("manifest exceeds 1 MiB".into());
-    }
+    let bytes = match crate::plugin_catalog::read_regular_limited(&path, MAX_BYTES) {
+        Ok(bytes) => bytes,
+        Err(crate::plugin_catalog::ReadLimitedError::TooLarge) => {
+            return Err("manifest exceeds 1 MiB".into());
+        }
+        Err(crate::plugin_catalog::ReadLimitedError::Io(e)) => return Err(e.to_string()),
+    };
     read_manifest(std::str::from_utf8(&bytes).map_err(|e| e.to_string())?)
+}
+
+fn is_shell_binary(command: &str) -> bool {
+    let name = command
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(command)
+        .trim_end_matches(|c: char| c == '.' || c.is_ascii_whitespace());
+    let stem = [".exe", ".com", ".cmd", ".bat"]
+        .iter()
+        .find_map(|suffix| {
+            let bytes = name.as_bytes();
+            if bytes.len() >= suffix.len()
+                && bytes[bytes.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+            {
+                Some(&name[..name.len() - suffix.len()])
+            } else {
+                None
+            }
+        })
+        .unwrap_or(name)
+        .trim_end_matches(|c: char| c == '.' || c.is_ascii_whitespace());
+    matches!(
+        stem.to_ascii_lowercase().as_str(),
+        "sh" | "bash"
+            | "zsh"
+            | "dash"
+            | "ash"
+            | "ksh"
+            | "csh"
+            | "tcsh"
+            | "mksh"
+            | "fish"
+            | "cmd"
+            | "powershell"
+            | "pwsh"
+            | "env"
+    )
+}
+
+fn resolve_package_path(dir: &Path, raw: &str, kind: &str) -> Result<String, String> {
+    let has_path =
+        raw == "." || raw == ".." || raw.contains(['/', '\\', ':']) || Path::new(raw).is_absolute();
+    if !has_path {
+        return Ok(raw.to_string());
+    }
+    if raw.contains('\\') {
+        return Err(format!(
+            "{kind} path must use forward slashes and stay inside package directory"
+        ));
+    }
+    let candidate = Path::new(raw);
+    let joined = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        dir.join(candidate)
+    };
+    let resolved = executable_path(joined, std::env::consts::EXE_SUFFIX)
+        .canonicalize()
+        .map_err(|e| format!("{kind} {raw:?}: {e}"))?;
+    if !resolved.starts_with(dir) || resolved == dir {
+        return Err(format!("{kind} escapes package directory"));
+    }
+    Ok(resolved.to_string_lossy().into_owned())
 }
 
 pub fn read_package(dir: &Path) -> Result<Vec<Plugin>, String> {
     let dir = dir.canonicalize().map_err(|e| e.to_string())?;
     let mut commands = read_package_manifest(&dir)?.0;
     for plugin in &mut commands {
-        if plugin.command.starts_with("./") {
-            let command = executable_path(dir.join(&plugin.command), std::env::consts::EXE_SUFFIX)
-                .canonicalize()
-                .map_err(|e| e.to_string())?;
-            if !command.starts_with(&dir) {
-                return Err("relative command escapes package directory".into());
-            }
-            plugin.command = command.to_string_lossy().into_owned();
+        if is_shell_binary(&plugin.command) {
+            return Err("packages must use an executable adapter, not a shell binary".into());
+        }
+        plugin.command = resolve_package_path(&dir, &plugin.command, "command")?;
+        if is_shell_binary(&plugin.command) {
+            return Err("packages must use an executable adapter, not a shell binary".into());
         }
         for requirement in &mut plugin.requires {
-            if requirement.starts_with("./") {
-                *requirement = dir.join(&*requirement).to_string_lossy().into_owned();
-            }
+            *requirement = resolve_package_path(&dir, requirement, "requirement")?;
         }
         if !plugin.requires.contains(&plugin.command) {
             plugin.requires.push(plugin.command.clone());
@@ -549,6 +613,9 @@ pub fn validate_plugin(plugin: &Plugin) -> Result<(), String> {
     }
     if plugin.shell {
         return Err("packages must use an executable adapter, not shell = true".into());
+    }
+    if is_shell_binary(&plugin.command) {
+        return Err("packages must use an executable adapter, not a shell binary".into());
     }
     for (name, spec) in &plugin.inputs {
         if let Some(field) = spec.unknown_fields.keys().next() {
@@ -806,37 +873,135 @@ impl Drop for Task {
     }
 }
 
+#[cfg(windows)]
+struct WindowsJob(std::os::windows::io::OwnedHandle);
+
+#[cfg(windows)]
+impl WindowsJob {
+    fn new() -> std::io::Result<Self> {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::System::JobObjects::{
+            CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject,
+        };
+        // SAFETY: null pointers request an unnamed job with a non-inheritable handle.
+        let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if handle.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: CreateJobObjectW returned a new handle owned by this function.
+        let job = Self(unsafe { OwnedHandle::from_raw_handle(handle) });
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        // SAFETY: the handle is live and the buffer and size match the information class.
+        let result = unsafe {
+            SetInformationJobObject(
+                job.0.as_raw_handle(),
+                JobObjectExtendedLimitInformation,
+                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of_val(&limits) as u32,
+            )
+        };
+        if result == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(job)
+    }
+
+    fn assign(&self, child: &tokio::process::Child) -> std::io::Result<()> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+        if let Some(handle) = child.raw_handle() {
+            // SAFETY: both handles are live while `child` is unreaped.
+            if unsafe { AssignProcessToJobObject(self.0.as_raw_handle(), handle) } == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+}
+
 struct Process {
     child: tokio::process::Child,
     #[cfg(unix)]
     group: u32,
+    #[cfg(windows)]
+    _job: WindowsJob,
 }
 impl Process {
     fn spawn(command: &mut tokio::process::Command) -> std::io::Result<Self> {
+        #[cfg(windows)]
+        let job = WindowsJob::new()?;
         command.kill_on_drop(true);
         #[cfg(unix)]
         command.process_group(0);
         let child = command.spawn()?;
+        #[cfg(windows)]
+        job.assign(&child)?;
         Ok(Self {
             #[cfg(unix)]
             group: child.id().unwrap_or_default(),
             child,
+            #[cfg(windows)]
+            _job: job,
         })
+    }
+
+    async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        let status = self.child.wait().await?;
+        #[cfg(unix)]
+        {
+            // Reaping releases the PID back to the OS immediately, so `Drop`
+            // must never signal `-group` after `wait()` completes.
+            self.group = 0;
+        }
+        Ok(status)
     }
 }
 impl Drop for Process {
     fn drop(&mut self) {
-        // Adapters may launch scanners; cancel the whole private process group.
+        // Adapters may launch scanners; cancel the whole private process group
+        // only while the leader is still unreaped so a recycled PGID is never killed.
         #[cfg(unix)]
-        if let Ok(group) = libc::pid_t::try_from(self.group)
+        if self.child.id().is_some()
+            && let Ok(group) = libc::pid_t::try_from(self.group)
             && group > 0
         {
+            self.group = 0;
             // SAFETY: kill has no memory preconditions. A negative pid names
-            // the process group this adapter leads.
+            // the process group led by our still-unreaped child.
             unsafe { libc::kill(-group, libc::SIGKILL) };
         }
         let _ = self.child.start_kill();
     }
+}
+
+struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+async fn drain_bounded(mut stream: impl AsyncRead + Unpin, limit: usize) -> Vec<u8> {
+    let mut captured = Vec::new();
+    let mut chunk = [0u8; 1024];
+    loop {
+        match stream.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let room = limit.saturating_sub(captured.len());
+                if room > 0 {
+                    captured.extend_from_slice(&chunk[..n.min(room)]);
+                }
+            }
+        }
+    }
+    captured
 }
 
 async fn read_limited(
@@ -868,16 +1033,24 @@ async fn forward(spec: &Forward) -> std::io::Result<(u16, Option<(Process, Task)
     if let Some(port) = spec.local {
         return Ok((port, None));
     }
+    let Some((program, args)) = spec.argv.split_first() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "port-forward command argv is empty",
+        ));
+    };
     use tokio::io::{AsyncBufReadExt, BufReader};
-    let mut cmd = tokio::process::Command::new(&spec.argv[0]);
-    cmd.args(&spec.argv[1..])
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args)
         .arg(format!(":{}", spec.remote))
         .arg("--address=127.0.0.1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     let mut child = Process::spawn(&mut cmd)?;
     let mut stdout = BufReader::new(child.child.stdout.take().unwrap());
+    let stderr = child.child.stderr.take().unwrap();
+    let mut stderr_drain = AbortOnDrop(Some(tokio::spawn(drain_bounded(stderr, 4096))));
     let mut line = Vec::new();
     loop {
         let n = (&mut stdout)
@@ -885,9 +1058,31 @@ async fn forward(spec: &Forward) -> std::io::Result<(u16, Option<(Process, Task)
             .read_until(b'\n', &mut line)
             .await?;
         if n == 0 || line.len() >= 4096 {
-            return Err(std::io::Error::other(
-                "port-forward failed before becoming ready",
-            ));
+            drop(stdout);
+            drop(child);
+            let detail = match stderr_drain.0.take() {
+                Some(handle) => tokio::time::timeout(std::time::Duration::from_millis(200), handle)
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .map(|bytes| {
+                        activity::plain_text(&bytes)
+                            .lines()
+                            .map(str::trim)
+                            .find(|line| !line.is_empty())
+                            .unwrap_or_default()
+                            .chars()
+                            .take(160)
+                            .collect::<String>()
+                    })
+                    .unwrap_or_default(),
+                None => String::new(),
+            };
+            return Err(std::io::Error::other(if detail.is_empty() {
+                "port-forward failed before becoming ready".to_string()
+            } else {
+                format!("port-forward failed before becoming ready: {detail}")
+            }));
         }
         let text = String::from_utf8_lossy(&line);
         if let Some(port) = text
@@ -896,6 +1091,7 @@ async fn forward(spec: &Forward) -> std::io::Result<(u16, Option<(Process, Task)
             .and_then(|p| p.parse().ok())
         {
             let drain = Task(tokio::spawn(async move {
+                let _stderr = stderr_drain;
                 let _ = tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await;
             }));
             return Ok((port, Some((child, drain))));
@@ -928,6 +1124,14 @@ pub async fn execute_with_activity(
     mut job: Job,
     activity: Option<(activity::Activity, String)>,
 ) -> std::io::Result<std::process::Output> {
+    let Some((program, args)) = job.argv.split_first() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "plugin command argv is empty",
+        ));
+    };
+    let program = program.clone();
+    let args = args.to_vec();
     let mut forward_owner = None;
     if let Some(spec) = &job.forward {
         let (port, owner) = forward(spec).await?;
@@ -961,9 +1165,9 @@ pub async fn execute_with_activity(
             Ok::<_, std::io::Error>(writer.0)
         })
         .transpose()?;
-    let mut command = tokio::process::Command::new(&job.argv[0]);
+    let mut command = tokio::process::Command::new(&program);
     command
-        .args(&job.argv[1..])
+        .args(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -977,17 +1181,25 @@ pub async fn execute_with_activity(
 
     let write = async {
         if let Some(input) = input {
-            stdin.write_all(&input).await?;
+            match stdin.write_all(&input).await {
+                Ok(()) => {}
+                // Early-exiting adapters may close stdin before reading the
+                // full request; preserve their real stderr and exit status.
+                Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {}
+                Err(error) => return Err(error),
+            }
         }
         drop(stdin);
         Ok::<_, std::io::Error>(())
     };
-    let (_, stdout, stderr, status) = tokio::try_join!(
+    // Drain pipes before reaping so any error or cancellation signals `-group`
+    // while the leader is still unreaped, then reap and clear `group = 0`.
+    let (_, stdout, stderr) = tokio::try_join!(
         write,
         read_limited(stdout, None),
         read_limited(stderr, activity),
-        process.child.wait()
     )?;
+    let status = process.wait().await?;
     drop(forward_owner);
     Ok(std::process::Output {
         status,
@@ -1679,5 +1891,223 @@ default = "false"
         tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
         assert!(!marker.exists(), "a descendant survived cancellation");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn read_package_enforces_containment_and_bans_shell_binaries() {
+        let root =
+            std::env::temp_dir().join(format!("sofka-pkg-containment-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let pkg = root.join("pkg");
+        let bin = pkg.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(root.join("outside"), b"outside").unwrap();
+        std::fs::write(bin.join("adapter"), b"adapter").unwrap();
+        std::fs::write(pkg.join("helper"), b"helper").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("outside"), pkg.join("escape-link")).unwrap();
+
+        let write_manifest = |command: &str, requires: &[&str]| {
+            let reqs = requires
+                .iter()
+                .map(|r| format!("{r:?}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            std::fs::write(
+                pkg.join("plugin.toml"),
+                format!(
+                    "schema_version = 1\n[plugin]\nname = \"Demo\"\npalette = \"demo\"\n\
+                     command = {command:?}\nrequires = [{reqs}]\noutput = \"report\"\nmutating = false\n"
+                ),
+            )
+            .unwrap();
+        };
+
+        // Valid paths inside the package directory succeed.
+        write_manifest("bin/adapter", &["./helper"]);
+        let loaded = read_package(&pkg).unwrap();
+        assert_eq!(
+            PathBuf::from(&loaded[0].command),
+            bin.join("adapter").canonicalize().unwrap()
+        );
+        assert!(
+            loaded[0].requires.contains(
+                &pkg.join("helper")
+                    .canonicalize()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            )
+        );
+
+        // Path-bearing escapes in `command` are rejected.
+        let outside_abs = root.join("outside").to_string_lossy().into_owned();
+        for bad_cmd in [
+            "../outside",
+            "bin/../../outside",
+            &outside_abs,
+            "bin\\adapter",
+            ".",
+            "..",
+            #[cfg(unix)]
+            "./escape-link",
+            #[cfg(unix)]
+            "escape-link/../outside",
+        ] {
+            write_manifest(bad_cmd, &[]);
+            assert!(
+                read_package(&pkg).is_err(),
+                "accepted escaping command {bad_cmd:?}"
+            );
+        }
+
+        // Path-bearing escapes in `requires` are rejected.
+        for bad_req in [
+            "../outside",
+            "./../outside",
+            &outside_abs,
+            "bin\\helper",
+            #[cfg(unix)]
+            "./escape-link",
+        ] {
+            write_manifest("bin/adapter", &[bad_req]);
+            assert!(
+                read_package(&pkg).is_err(),
+                "accepted escaping requirement {bad_req:?}"
+            );
+        }
+
+        // Raw shells and `env` trampoline are banned in packaged manifests.
+        for shell in [
+            "sh",
+            "/bin/sh",
+            "bash",
+            "/usr/bin/bash",
+            "zsh",
+            "dash",
+            "ash",
+            "ksh",
+            "csh",
+            "tcsh",
+            "mksh",
+            "fish",
+            "env",
+            "/usr/bin/env",
+            "cmd",
+            "cmd.",
+            "cmd.exe",
+            "cmd.exe.",
+            "cmd.exe ",
+            "cmd.bat",
+            "CMD.EXE",
+            "powershell",
+            "powershell.exe",
+            "pwsh",
+            "pwsh.exe",
+            "./sh",
+        ] {
+            write_manifest(shell, &[]);
+            let error = read_package(&pkg).unwrap_err();
+            assert!(
+                error.contains("shell binary"),
+                "accepted or gave wrong error for {shell:?}: {error}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn replace_placeholders_respects_identifier_boundaries() {
+        let tokens = [("$NAMESPACE", "prod"), ("$NS", "prod"), ("$NAME", "web")];
+        assert_eq!(
+            replace_placeholders(
+                "$NS_OVERRIDE $NS2 $NS $NAMESPACE $NAME-pod $NAME.yaml",
+                &tokens
+            ),
+            "$NS_OVERRIDE $NS2 prod prod web-pod web.yaml"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn process_clears_group_after_wait_and_broken_pipe_preserves_stderr() {
+        // After `wait()` reaps the child, `group` must be cleared so `Drop`
+        // cannot send SIGKILL to a recycled PGID.
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        cmd.args(["-c", "exit 0"]);
+        let mut proc = Process::spawn(&mut cmd).unwrap();
+        assert!(proc.group > 0);
+        let status = proc.wait().await.unwrap();
+        assert!(status.success());
+        assert_eq!(proc.group, 0);
+
+        // An early-exiting adapter that ignores a large stdin payload (exceeding
+        // the kernel pipe buffer) must still deliver its real stderr and exit
+        // status instead of failing with `BrokenPipe`.
+        let mut cmd = job(
+            "/bin/sh",
+            &["-c", "printf 'real adapter failure\\n' >&2; exit 42"],
+        );
+        cmd.request = Some(serde_json::json!({
+            "payload": "x".repeat(256 * 1024)
+        }));
+        let output = execute_with_activity(cmd, None).await.unwrap();
+        assert_eq!(output.status.code(), Some(42));
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("real adapter failure"),
+            "{:?}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_argv_returns_invalid_input_and_forward_captures_stderr() {
+        let err = execute_with_activity(
+            Job {
+                label: "empty".into(),
+                namespace: String::new(),
+                argv: Vec::new(),
+                directory: None,
+                request: None,
+                object: None,
+                forward: None,
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+        let err = forward(&Forward {
+            argv: Vec::new(),
+            remote: 80,
+            local: None,
+        })
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+        #[cfg(unix)]
+        {
+            let err = forward(&Forward {
+                argv: vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "printf 'pod not found in namespace\\n' >&2; exit 1".into(),
+                    "forward".into(),
+                ],
+                remote: 80,
+                local: None,
+            })
+            .await
+            .err()
+            .unwrap();
+            assert!(
+                err.to_string().contains("pod not found in namespace"),
+                "{err}"
+            );
+        }
     }
 }
