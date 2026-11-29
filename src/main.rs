@@ -168,11 +168,10 @@ fn main() -> Result<()> {
             sofka::k8s::detach_exec_plugins(exe);
         }
     }
-    // Before completion too: it loads the kubeconfig to suggest names, and
-    // kube-rs refuses one over an unusable NO_PROXY entry. Completion output
-    // must stay clean, so the warnings are only reported by `run_main`.
-    // SAFETY: single-threaded here — no runtime has started yet.
-    let proxy_warnings = unsafe { sofka::k8s::sanitize_no_proxy_env() };
+    // Inspect NO_PROXY without mutating the environment so child processes keep
+    // their original settings; warnings are reported by `run_main` so
+    // completion output stays clean.
+    let proxy_warnings = sofka::k8s::check_no_proxy_env();
     if completion::try_complete() {
         return Ok(());
     }

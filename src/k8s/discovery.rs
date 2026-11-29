@@ -1,12 +1,21 @@
 use std::cmp::Reverse;
+use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
+use futures_util::StreamExt;
+use http_body_util::BodyExt;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::APIResourceList;
 use kube::Client;
 use kube::core::Version;
 use kube::core::discovery::v2::{ACCEPT_AGGREGATED_DISCOVERY_V2, APIGroupDiscoveryList};
 
 use super::{ApiResource, Kind};
+
+/// Maximum number of per-group legacy discovery requests in flight at once.
+const LEGACY_DISCOVERY_CONCURRENCY: usize = 8;
+/// Per-group timeout for legacy discovery probes so a dead or 503-stalled
+/// aggregated API server cannot stall startup for minutes.
+const LEGACY_GROUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(super) struct Resource {
     pub kind: Kind,
@@ -21,21 +30,40 @@ pub(super) struct Discovered {
     pub fallback: Option<String>,
 }
 
+enum AggregatedOutcome {
+    Resources(Vec<Resource>),
+    /// Server does not support aggregated discovery (HTTP 406 or legacy kind).
+    Unsupported,
+    /// Server returned an aggregated discovery document that failed schema
+    /// parsing or validation; fall back to legacy discovery and record why.
+    SchemaMismatch(String),
+}
+
 // Keep short names from the wire documents. kube's Discovery conversion drops them.
 pub(super) async fn discover(client: &Client) -> Result<Discovered> {
     let mut skipped = Vec::new();
     let mut fallback = None;
-    let resources = match aggregated(client).await {
-        Ok(Some(resources)) => resources,
-        Ok(None) => legacy(client, &mut skipped).await?,
-        Err(e) => {
+    let resources = match aggregated(client).await? {
+        AggregatedOutcome::Resources(resources) => resources,
+        AggregatedOutcome::Unsupported => {
+            legacy_with_timeout(client, &mut skipped, LEGACY_GROUP_TIMEOUT).await?
+        }
+        AggregatedOutcome::SchemaMismatch(reason) => {
             fallback = Some(format!(
-                "Aggregated API discovery failed: {e}. Sofka read each API group separately."
+                "Aggregated API discovery failed: {reason}. Sofka read each API group separately."
             ));
-            legacy(client, &mut skipped).await?
+            legacy_with_timeout(client, &mut skipped, LEGACY_GROUP_TIMEOUT).await?
         }
     };
     Ok(select(resources, skipped, fallback))
+}
+
+fn dedup_key(r: &Resource) -> (&str, bool, &str) {
+    if r.kind.ar.kind.is_empty() {
+        (&r.kind.ar.group, true, &r.kind.ar.plural)
+    } else {
+        (&r.kind.ar.group, false, &r.kind.ar.kind)
+    }
 }
 
 // Keep one resource per kind in each group, because the registry resolves a kind
@@ -43,23 +71,30 @@ pub(super) async fn discover(client: &Client) -> Result<Discovered> {
 // OpenShift's template.openshift.io serves Template as create-only
 // `processedtemplates` and as listable `templates`. A resource that can be listed
 // wins, then the most stable served version, including kinds absent from the
-// group's preferred version.
+// group's preferred version. Resources missing `responseKind` (empty `kind`) are
+// deduplicated by `(group, plural)` so distinct resources are not collapsed.
 pub(super) fn select(
     mut resources: Vec<Resource>,
     skipped: Vec<String>,
     fallback: Option<String>,
 ) -> Discovered {
     resources.sort_by_cached_key(|r| {
+        let missing_kind = r.kind.ar.kind.is_empty();
+        let identity = if missing_kind {
+            r.kind.ar.plural.clone()
+        } else {
+            r.kind.ar.kind.clone()
+        };
         (
             r.kind.ar.group.clone(),
-            r.kind.ar.kind.clone(),
+            missing_kind,
+            identity,
             Reverse(r.listable),
             Reverse(Version::parse(&r.kind.ar.version).priority()),
         )
     });
     let child_kinds = child_candidates(&resources);
-    resources
-        .dedup_by(|a, b| a.kind.ar.group == b.kind.ar.group && a.kind.ar.kind == b.kind.ar.kind);
+    resources.dedup_by(|a, b| dedup_key(a) == dedup_key(b));
     Discovered {
         resources,
         child_kinds,
@@ -68,41 +103,70 @@ pub(super) fn select(
     }
 }
 
-async fn aggregated(client: &Client) -> Result<Option<Vec<Resource>>> {
-    let groups = aggregated_endpoint(client, "/apis", "APIGroupList").await?;
-    let core = aggregated_endpoint(client, "/api", "APIVersions").await?;
-    let (Some(groups), Some(core)) = (groups, core) else {
-        return Ok(None);
+enum EndpointOutcome {
+    List(APIGroupDiscoveryList),
+    Unsupported,
+    SchemaMismatch(String),
+}
+
+async fn aggregated(client: &Client) -> Result<AggregatedOutcome> {
+    let groups = match aggregated_endpoint(client, "/apis", "APIGroupList").await? {
+        EndpointOutcome::List(list) => list,
+        EndpointOutcome::Unsupported => return Ok(AggregatedOutcome::Unsupported),
+        EndpointOutcome::SchemaMismatch(reason) => {
+            return Ok(AggregatedOutcome::SchemaMismatch(reason));
+        }
+    };
+    let core = match aggregated_endpoint(client, "/api", "APIVersions").await? {
+        EndpointOutcome::List(list) => list,
+        EndpointOutcome::Unsupported => return Ok(AggregatedOutcome::Unsupported),
+        EndpointOutcome::SchemaMismatch(reason) => {
+            return Ok(AggregatedOutcome::SchemaMismatch(reason));
+        }
     };
     let mut resources = Vec::new();
-    append_aggregated(&mut resources, groups)?;
-    append_aggregated(&mut resources, core)?;
-    Ok(Some(resources))
+    if let Err(err) = append_aggregated(&mut resources, groups)
+        .and_then(|()| append_aggregated(&mut resources, core))
+    {
+        return Ok(AggregatedOutcome::SchemaMismatch(err.to_string()));
+    }
+    Ok(AggregatedOutcome::Resources(resources))
 }
 
 async fn aggregated_endpoint(
     client: &Client,
     path: &str,
     legacy_kind: &str,
-) -> Result<Option<APIGroupDiscoveryList>> {
-    let document: serde_json::Value = client
-        .request(
-            http::Request::get(path)
-                .header(http::header::ACCEPT, ACCEPT_AGGREGATED_DISCOVERY_V2)
-                .body(Vec::new())?,
-        )
-        .await?;
+) -> Result<EndpointOutcome> {
+    let req = http::Request::get(path)
+        .header(http::header::ACCEPT, ACCEPT_AGGREGATED_DISCOVERY_V2)
+        .body(Vec::new())
+        .context("running API discovery")?;
+    let document: serde_json::Value = match client.request(req).await {
+        Ok(document) => document,
+        Err(kube::Error::Api(status)) if status.code == 406 => {
+            return Ok(EndpointOutcome::Unsupported);
+        }
+        Err(kube::Error::SerdeError(err)) => {
+            return Ok(EndpointOutcome::SchemaMismatch(err.to_string()));
+        }
+        Err(err) => return Err(err).context("running API discovery"),
+    };
     // The typed list discards the response kind and defaults missing items to [].
     // Check the format first so a valid empty list does not trigger legacy discovery.
     if document["kind"].as_str() == Some(legacy_kind) {
-        return Ok(None);
+        return Ok(EndpointOutcome::Unsupported);
     }
-    ensure!(
-        document["kind"].as_str() == Some("APIGroupDiscoveryList"),
-        "unexpected discovery response kind at {path}: {}",
-        document["kind"]
-    );
-    Ok(Some(parse_aggregated(document)?))
+    if document["kind"].as_str() != Some("APIGroupDiscoveryList") {
+        return Ok(EndpointOutcome::SchemaMismatch(format!(
+            "unexpected discovery response kind at {path}: {}",
+            document["kind"]
+        )));
+    }
+    match parse_aggregated(document) {
+        Ok(list) => Ok(EndpointOutcome::List(list)),
+        Err(err) => Ok(EndpointOutcome::SchemaMismatch(err.to_string())),
+    }
 }
 
 // Some aggregated APIs (KubeVirt's subresources.kubevirt.io) send `"verbs": null`.
@@ -178,8 +242,13 @@ fn append_aggregated(out: &mut Vec<Resource>, list: APIGroupDiscoveryList) -> Re
     Ok(())
 }
 
-async fn legacy(client: &Client, skipped: &mut Vec<String>) -> Result<Vec<Resource>> {
+async fn legacy_with_timeout(
+    client: &Client,
+    skipped: &mut Vec<String>,
+    group_timeout: Duration,
+) -> Result<Vec<Resource>> {
     let mut resources = Vec::new();
+    let mut group_versions = Vec::new();
     for group in client
         .list_api_groups()
         .await
@@ -194,16 +263,24 @@ async fn legacy(client: &Client, skipped: &mut Vec<String>) -> Result<Vec<Resour
             continue;
         }
         for version in group.versions {
-            let gv = version.group_version;
-            let result = match client.list_api_group_resources(&gv).await {
-                Ok(list) => append_legacy(&mut resources, list),
-                Err(e) => Err(e.into()),
-            };
-            if let Err(e) = result {
-                skipped.push(format!("API discovery could not read {gv}: {e}"));
-            }
+            group_versions.push(version.group_version);
         }
     }
+
+    let mut fetches = futures_util::stream::iter(group_versions)
+        .map(|gv| async move {
+            let result = fetch_legacy_group(client, &gv, group_timeout).await;
+            (gv, result)
+        })
+        .buffered(LEGACY_DISCOVERY_CONCURRENCY);
+
+    while let Some((gv, result)) = fetches.next().await {
+        let result = result.and_then(|list| append_legacy(&mut resources, list));
+        if let Err(e) = result {
+            skipped.push(format!("API discovery could not read {gv}: {e}"));
+        }
+    }
+
     let core = client
         .list_core_api_versions()
         .await
@@ -220,6 +297,33 @@ async fn legacy(client: &Client, skipped: &mut Vec<String>) -> Result<Vec<Resour
     Ok(resources)
 }
 
+/// Fetch one legacy `/apis/{group}/{version}` resource list bypassing kube's
+/// default 503 retry policy and bounded by `timeout`.
+async fn fetch_legacy_group(
+    client: &Client,
+    gv: &str,
+    timeout: Duration,
+) -> Result<APIResourceList> {
+    let req = http::Request::get(format!("/apis/{gv}"))
+        .extension(crate::legacy_tls::NoRetry)
+        .body(kube::client::Body::empty())?;
+    let fetch = async {
+        let resp = client.send(req).await?;
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await?.to_bytes();
+        if !status.is_success() {
+            if let Ok(err) = serde_json::from_slice::<kube::core::Status>(&bytes) {
+                return Err(kube::Error::Api(Box::new(err)).into());
+            }
+            anyhow::bail!("HTTP {status}");
+        }
+        Ok(serde_json::from_slice(&bytes)?)
+    };
+    tokio::time::timeout(timeout, fetch)
+        .await
+        .map_err(|_| anyhow::anyhow!("timed out after {}s", timeout.as_secs()))?
+}
+
 fn append_legacy(out: &mut Vec<Resource>, list: APIResourceList) -> Result<()> {
     let gv: kube::core::GroupVersion = list.group_version.parse()?;
     let scalable: std::collections::HashSet<_> = list
@@ -232,12 +336,21 @@ fn append_legacy(out: &mut Vec<Resource>, list: APIResourceList) -> Result<()> {
         if resource.name.contains('/') {
             continue;
         }
+        let group = resource
+            .group
+            .filter(|g| !g.is_empty())
+            .unwrap_or_else(|| gv.group.clone());
+        let version = resource
+            .version
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| gv.version.clone());
+        let api_version = api_version(&group, &version);
         out.push(Resource {
             kind: Kind {
                 ar: ApiResource {
-                    group: resource.group.unwrap_or_else(|| gv.group.clone()),
-                    version: resource.version.unwrap_or_else(|| gv.version.clone()),
-                    api_version: gv.api_version(),
+                    group,
+                    version,
+                    api_version,
                     kind: resource.kind,
                     plural: resource.name.clone(),
                 },
@@ -300,6 +413,8 @@ fn child_candidates(resources: &[Resource]) -> Vec<Kind> {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn scale_capability_requires_patch_in_each_discovery_version() {
@@ -448,5 +563,244 @@ mod tests {
         ] {
             assert!(parse_aggregated(document).is_err());
         }
+    }
+
+    #[test]
+    fn legacy_discovery_inherits_group_and_version_when_fields_are_empty_strings() {
+        let mut resources = Vec::new();
+        append_legacy(
+            &mut resources,
+            serde_json::from_value(json!({
+                "groupVersion": "apps/v1",
+                "resources": [{
+                    "name": "deployments",
+                    "group": "",
+                    "version": "",
+                    "kind": "Deployment",
+                    "namespaced": true,
+                    "verbs": ["list"]
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(resources.len(), 1);
+        assert_eq!(resources[0].kind.ar.group, "apps");
+        assert_eq!(resources[0].kind.ar.version, "v1");
+        assert_eq!(resources[0].kind.ar.api_version, "apps/v1");
+    }
+
+    #[test]
+    fn resources_missing_response_kind_are_not_collapsed_together() {
+        let mut resources = Vec::new();
+        append_aggregated(
+            &mut resources,
+            parse_aggregated(json!({
+                "kind": "APIGroupDiscoveryList",
+                "items": [{
+                    "metadata": {"name": "custom.io"},
+                    "versions": [{
+                        "version": "v1",
+                        "resources": [
+                            {"resource": "alphas", "scope": "Namespaced", "verbs": ["list"]},
+                            {"resource": "betas", "scope": "Namespaced", "verbs": ["list"]}
+                        ]
+                    }]
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let selected = select(resources, Vec::new(), None).resources;
+        let plurals: Vec<&str> = selected.iter().map(|r| r.kind.ar.plural.as_str()).collect();
+        assert_eq!(plurals, vec!["alphas", "betas"]);
+    }
+
+    #[tokio::test]
+    async fn discovery_only_falls_back_on_406_and_never_on_401_403_or_transport() {
+        for status_code in [401u16, 403, 500] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let calls_svc = calls.clone();
+            let service = tower::service_fn(move |_req: http::Request<kube::client::Body>| {
+                let calls = calls_svc.clone();
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let body = json!({
+                        "kind": "Status",
+                        "status": "Failure",
+                        "reason": "Error",
+                        "message": "denied",
+                        "code": status_code
+                    })
+                    .to_string();
+                    Ok::<_, std::convert::Infallible>(
+                        http::Response::builder()
+                            .status(status_code)
+                            .header("content-type", "application/json")
+                            .body(kube::client::Body::from(body.into_bytes()))
+                            .unwrap(),
+                    )
+                }
+            });
+            let client = Client::new(service, "default");
+            let err = discover(&client)
+                .await
+                .err()
+                .expect("non-406 error must not fall back");
+            assert!(
+                format!("{err:#}").contains("running API discovery"),
+                "{err:#}"
+            );
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "status {status_code} must not trigger legacy fallback"
+            );
+        }
+
+        // HTTP 406 cleanly falls back to legacy discovery without fallback warning.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_svc = calls.clone();
+        let service = tower::service_fn(move |req: http::Request<kube::client::Body>| {
+            let calls = calls_svc.clone();
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let accept = req
+                    .headers()
+                    .get(http::header::ACCEPT)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default();
+                let (status, body) = if accept.contains("APIGroupDiscoveryList") {
+                    (
+                        406,
+                        json!({"kind":"Status","status":"Failure","code":406}).to_string(),
+                    )
+                } else {
+                    match req.uri().path() {
+                        "/apis" => (
+                            200,
+                            json!({"kind":"APIGroupList","apiVersion":"v1","groups":[]}).to_string(),
+                        ),
+                        "/api" => (
+                            200,
+                            json!({"kind":"APIVersions","versions":["v1"]}).to_string(),
+                        ),
+                        "/api/v1" => (
+                            200,
+                            json!({
+                                "kind":"APIResourceList",
+                                "groupVersion":"v1",
+                                "resources":[{"name":"pods","kind":"Pod","namespaced":true,"verbs":["list"]}]
+                            })
+                            .to_string(),
+                        ),
+                        other => (404, format!("unexpected path {other}")),
+                    }
+                };
+                Ok::<_, std::convert::Infallible>(
+                    http::Response::builder()
+                        .status(status)
+                        .header("content-type", "application/json")
+                        .body(kube::client::Body::from(body.into_bytes()))
+                        .unwrap(),
+                )
+            }
+        });
+        let client = Client::new(service, "default");
+        let discovered = discover(&client).await.unwrap();
+        assert!(discovered.fallback.is_none());
+        assert_eq!(discovered.resources.len(), 1);
+        assert_eq!(discovered.resources[0].kind.ar.plural, "pods");
+        assert!(calls.load(Ordering::SeqCst) >= 4);
+    }
+
+    #[tokio::test]
+    async fn legacy_group_discovery_runs_concurrently_with_per_group_timeout() {
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let in_flight_svc = in_flight.clone();
+        let max_svc = max_in_flight.clone();
+
+        let service = tower::service_fn(move |req: http::Request<kube::client::Body>| {
+            let in_flight = in_flight_svc.clone();
+            let max_in_flight = max_svc.clone();
+            async move {
+                let path = req.uri().path().to_string();
+                let (status, body) = match path.as_str() {
+                    "/apis" => (
+                        200,
+                        json!({
+                            "kind": "APIGroupList",
+                            "apiVersion": "v1",
+                            "groups": [
+                                {"name": "a.example", "versions": [{"groupVersion": "a.example/v1", "version": "v1"}]},
+                                {"name": "b.example", "versions": [{"groupVersion": "b.example/v1", "version": "v1"}]},
+                                {"name": "slow.example", "versions": [{"groupVersion": "slow.example/v1", "version": "v1"}]}
+                            ]
+                        })
+                        .to_string(),
+                    ),
+                    "/apis/slow.example/v1" => {
+                        assert!(req.extensions().get::<crate::legacy_tls::NoRetry>().is_some());
+                        std::future::pending::<()>().await;
+                        unreachable!()
+                    }
+                    p if p.starts_with("/apis/") => {
+                        assert!(req.extensions().get::<crate::legacy_tls::NoRetry>().is_some());
+                        let cur = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_in_flight.fetch_max(cur, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        in_flight.fetch_sub(1, Ordering::SeqCst);
+                        let gv = p.trim_start_matches("/apis/");
+                        let plural = if gv.starts_with("a.") { "as" } else { "bs" };
+                        (
+                            200,
+                            json!({
+                                "kind": "APIResourceList",
+                                "groupVersion": gv,
+                                "resources": [{"name": plural, "kind": "Item", "namespaced": true, "verbs": ["list"]}]
+                            })
+                            .to_string(),
+                        )
+                    }
+                    "/api" => (
+                        200,
+                        json!({"kind": "APIVersions", "versions": ["v1"]}).to_string(),
+                    ),
+                    "/api/v1" => (
+                        200,
+                        json!({
+                            "kind": "APIResourceList",
+                            "groupVersion": "v1",
+                            "resources": [{"name": "pods", "kind": "Pod", "namespaced": true, "verbs": ["list"]}]
+                        })
+                        .to_string(),
+                    ),
+                    other => (404, format!("unexpected {other}")),
+                };
+                Ok::<_, std::convert::Infallible>(
+                    http::Response::builder()
+                        .status(status)
+                        .header("content-type", "application/json")
+                        .body(kube::client::Body::from(body.into_bytes()))
+                        .unwrap(),
+                )
+            }
+        });
+        let client = Client::new(service, "default");
+        let mut skipped = Vec::new();
+        let resources = legacy_with_timeout(&client, &mut skipped, Duration::from_millis(150))
+            .await
+            .unwrap();
+        assert!(
+            max_in_flight.load(Ordering::SeqCst) >= 2,
+            "must probe concurrently"
+        );
+        assert_eq!(skipped.len(), 1);
+        assert!(
+            skipped[0].contains("slow.example/v1") && skipped[0].contains("timed out"),
+            "{skipped:?}"
+        );
+        assert_eq!(resources.len(), 3);
     }
 }

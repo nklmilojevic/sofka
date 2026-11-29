@@ -18,6 +18,7 @@ mod discovery;
 mod exec_auth;
 mod flux;
 mod guardrails_hardening;
+mod k8s_network;
 mod karpenter;
 mod kubeconfig;
 mod label_filter;
@@ -510,13 +511,15 @@ async fn mock_gzip_api() -> (
 }
 
 /// A `Cluster` whose client talks to `url` instead of a real API server.
-fn mock_cluster(url: &str) -> Cluster {
+async fn mock_cluster(url: &str) -> Cluster {
     let mut config = kube::Config::new(url.parse().expect("mock url"));
     // The client's own retry policy would turn each 403 into a long stall;
     // this test is about the app's fallback, not the client's retries.
     config.default_retry = false;
     let mut cluster = Cluster::fake();
-    cluster.client = crate::k8s::build_client(config, false, false).expect("mock client");
+    cluster.client = crate::k8s::build_client(config, false, false)
+        .await
+        .expect("mock client");
     cluster.cluster_url = url.into();
     cluster
 }
@@ -529,7 +532,7 @@ fn mock_cluster(url: &str) -> Cluster {
 async fn node_pods_survives_a_forbidden_watch_without_hammering_the_api() {
     let (url, seen) = mock_pods_api().await;
     let (tx, mut rx) = mpsc::channel(1024);
-    let mut app = App::new(mock_cluster(&url), tx);
+    let mut app = App::new(mock_cluster(&url).await, tx);
 
     app.spawn_node_pods_poll();
 
@@ -574,7 +577,7 @@ async fn node_pods_counts_follow_the_watch_incrementally() {
 
     let (url, frames, _seen) = mock_pods_stream_api(vec![INITIAL]).await;
     let (tx, mut rx) = mpsc::channel(1024);
-    let mut app = App::new(mock_cluster(&url), tx);
+    let mut app = App::new(mock_cluster(&url).await, tx);
     app.spawn_node_pods_poll();
 
     // Nothing is published until `InitDone`: a partial initial list would walk
@@ -623,7 +626,7 @@ async fn node_pods_rebuilds_counts_after_a_desync_resync() {
 
     let (url, frames, _seen) = mock_pods_stream_api(vec![INITIAL, AFTER_RESYNC]).await;
     let (tx, mut rx) = mpsc::channel(1024);
-    let mut app = App::new(mock_cluster(&url), tx);
+    let mut app = App::new(mock_cluster(&url).await, tx);
     app.spawn_node_pods_poll();
 
     await_counts(&mut rx, &[("node-a", 2)]).await;
@@ -646,7 +649,7 @@ async fn node_pods_rebuilds_counts_after_a_desync_resync() {
 async fn node_pods_backs_off_when_the_initial_list_keeps_failing() {
     let (url, attempts) = mock_pods_failing_api().await;
     let (tx, _rx) = mpsc::channel(1024);
-    let mut app = App::new(mock_cluster(&url), tx);
+    let mut app = App::new(mock_cluster(&url).await, tx);
     app.spawn_node_pods_poll();
 
     // Three attempts is enough to see the interval grow: the delays are
@@ -683,7 +686,7 @@ async fn node_pods_backs_off_when_the_initial_list_keeps_failing() {
 async fn the_client_negotiates_and_inflates_gzip() {
     let (url, headers, _frames) = mock_gzip_api().await;
     let (tx, mut rx) = mpsc::channel(1024);
-    let mut app = App::new(mock_cluster(&url), tx);
+    let mut app = App::new(mock_cluster(&url).await, tx);
 
     app.spawn_node_pods_poll();
 
@@ -701,7 +704,7 @@ async fn the_client_negotiates_and_inflates_gzip() {
 async fn refresh_keeps_pod_updates_and_deletes_working_with_gzip_available() {
     let (url, headers, frames) = mock_gzip_api().await;
     let (tx, mut rx) = mpsc::channel(1024);
-    let mut app = App::new(mock_cluster(&url), tx);
+    let mut app = App::new(mock_cluster(&url).await, tx);
     app.kind = app.cluster.resolve("pods");
     app.kind_plural = "pods".into();
     app.namespace = "default".into();
@@ -18504,6 +18507,7 @@ async fn expired_sso_keeps_context_picker_usable() {
         .unwrap(),
     );
     let error = crate::k8s::build_client(config, false, false)
+        .await
         .err()
         .unwrap();
     let (mut app, _rx) = test_app();
@@ -18550,10 +18554,12 @@ printf '%s' '{"apiVersion":"client.authentication.k8s.io/v1","kind":"ExecCredent
             }))
             .unwrap(),
         );
-        let client = crate::k8s::build_client(config, false, false).unwrap();
+        let client = crate::k8s::build_client(config, false, false)
+            .await
+            .unwrap();
         std::fs::write(
             &marker,
-            format!("{provider_error}: private-provider-output"),
+            format!("{provider_error}: token=private-provider-output"),
         )
         .unwrap();
         let ar = kube::discovery::ApiResource::from_gvk(&kube::core::GroupVersionKind::gvk(
@@ -37202,7 +37208,9 @@ async fn read_pods_with_tls_and_auth(
         }
     });
     let (mut app, mut rx) = test_app();
-    app.cluster.client = crate::k8s::build_client(config, false, false).unwrap();
+    app.cluster.client = crate::k8s::build_client(config, false, false)
+        .await
+        .unwrap();
     app.kind = app.cluster.resolve("pods");
     app.kind_plural = "pods".into();
     app.handle_key(press(KeyCode::Char('r'))).unwrap();
@@ -37258,7 +37266,9 @@ async fn refresh_key_reports_oidc_refresh_failure_for_an_expired_token() {
             .unwrap(),
         );
         let (mut app, mut rx) = test_app();
-        app.cluster.client = crate::k8s::build_client(config, false, false).unwrap();
+        app.cluster.client = crate::k8s::build_client(config, false, false)
+            .await
+            .unwrap();
         app.kind = app.cluster.resolve("pods");
         app.kind_plural = "pods".into();
         app.handle_key(press(KeyCode::Char('r'))).unwrap();

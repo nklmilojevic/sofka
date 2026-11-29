@@ -11,6 +11,8 @@
 //! keeps renewing every 30 seconds until the watch recovers or a new client
 //! is installed.
 
+use std::time::{Duration, Instant};
+
 use super::{App, ConfirmAction, Mode, Msg, WatchFailure};
 use crate::k8s::ExecClient;
 
@@ -18,23 +20,41 @@ use k8s_openapi::jiff::{SignedDuration, Timestamp};
 
 /// How long before expiry to renew, leaving room for clock skew.
 const RENEW_BEFORE: SignedDuration = SignedDuration::from_secs(60);
-/// Pause between attempts. A plugin may return its cached certificate until
-/// it expires, or fail until the user logs in again.
-const RETRY_AFTER: SignedDuration = SignedDuration::from_secs(30);
+/// Pause between attempts (measured monotonically so clock jumps cannot stall
+/// or storm retries). A plugin may return its cached certificate until it
+/// expires, issue short-lived certificates, or fail until the user logs in.
+const RETRY_AFTER: Duration = Duration::from_secs(30);
+/// Bound each background credential renewal so a stuck plugin never wedges
+/// `credential_attempt` permanently.
+const RENEW_TIMEOUT: Duration = Duration::from_secs(30);
 const EXPIRED: &str =
     "The client certificate has expired. Log in with your credential provider, then retry.";
 
 impl App {
     pub fn renew_credentials(&mut self) {
-        self.renew_credentials_at(Timestamp::now());
+        self.renew_credentials_with(Timestamp::now(), Instant::now());
     }
 
+    #[cfg(test)]
     pub(super) fn renew_credentials_at(&mut self, now: Timestamp) {
+        self.renew_credentials_with(now, Instant::now());
+    }
+
+    pub(super) fn renew_credentials_with(&mut self, now: Timestamp, mono: Instant) {
+        self.renew_credentials_with_timeout(now, mono, RENEW_TIMEOUT);
+    }
+
+    pub(super) fn renew_credentials_with_timeout(
+        &mut self,
+        now: Timestamp,
+        mono: Instant,
+        timeout: Duration,
+    ) {
         self.restart_pending_watch();
         if self.credential_attempt.is_some()
             || self.context_switch_target.is_some()
             || !self.cluster.connected
-            || self.credential_retry_at.is_some_and(|at| now < at)
+            || self.credential_retry_at.is_some_and(|at| mono < at)
         {
             return;
         }
@@ -52,13 +72,16 @@ impl App {
         self.credential_attempts += 1;
         let attempt = self.credential_attempts;
         self.credential_attempt = Some(attempt);
-        self.credential_retry_at = Some(now + RETRY_AFTER);
+        self.credential_retry_at = Some(mono + RETRY_AFTER);
         let tx = self.tx.clone();
         tokio::spawn(async move {
-            let result = match tokio::task::spawn_blocking(renew).await {
+            let result = match tokio::time::timeout(timeout, renew).await {
                 Ok(Ok(client)) => Ok(Box::new(client)),
                 Ok(Err(error)) => Err(format!("{error:#}")),
-                Err(error) => Err(error.to_string()),
+                Err(_) => Err(format!(
+                    "credential renewal timed out after {}s",
+                    timeout.as_secs()
+                )),
             };
             let _ = tx.send(Msg::CredentialsRenewed { attempt, result }).await;
         });
@@ -68,6 +91,16 @@ impl App {
         &mut self,
         attempt: u64,
         result: Result<Box<ExecClient>, String>,
+    ) {
+        self.apply_renewed_credentials_at(attempt, result, Timestamp::now(), Instant::now());
+    }
+
+    pub(super) fn apply_renewed_credentials_at(
+        &mut self,
+        attempt: u64,
+        result: Result<Box<ExecClient>, String>,
+        now: Timestamp,
+        mono: Instant,
     ) {
         // A context switch replaced the client this renewal was for, even
         // when it reconnected to the same context with the same expiry, or
@@ -87,10 +120,10 @@ impl App {
                 );
                 self.flash_warn(&format!("credential renewal failed: {error}"));
                 self.credential_error = Some(error);
+                self.credential_retry_at = Some(mono + RETRY_AFTER);
                 return;
             }
         };
-        let now = Timestamp::now();
         let expires = *renewed.client.valid_until();
         if expires.is_some_and(|expires| expires <= now) {
             // Nothing usable came back: keep explaining why requests fail.
@@ -101,12 +134,14 @@ impl App {
             );
             self.credential_error
                 .get_or_insert_with(|| EXPIRED.to_string());
+            self.credential_retry_at = Some(mono + RETRY_AFTER);
             return;
         }
         // The plugin handed back the certificate the client already sends,
         // as a plugin that caches it until expiry does. A token is new each
         // time and always replaces the client.
         if self.cluster.has_certificate_of(&renewed) {
+            self.credential_retry_at = Some(mono + RETRY_AFTER);
             return;
         }
         crate::log_info!(
@@ -117,7 +152,12 @@ impl App {
         self.cluster.install_exec_client(*renewed);
         self.credential_rejected = false;
         self.credential_error = None;
-        self.credential_retry_at = None;
+        // If the replacement certificate is already inside the renewal window
+        // (e.g. a very short-lived cert), keep the retry backoff so the 1s tick
+        // does not storm renewals and watch restarts.
+        let still_expiring =
+            expires.is_some_and(|expiry| now.duration_until(expiry) <= RENEW_BEFORE);
+        self.credential_retry_at = still_expiring.then_some(mono + RETRY_AFTER);
         self.resume_pending = Some("renewed cluster credentials");
         self.restart_pending_watch();
     }
@@ -182,7 +222,7 @@ impl App {
             "'{context}' needs terminal input to authenticate, such as an MFA code. Run its auth plugin now?"
         );
         self.arm_confirm(ConfirmAction::Authenticate { context, switch });
-        self.confirm_return = Mode::Table;
+        self.confirm_return = self.mode;
         self.mode = Mode::Confirm;
         true
     }

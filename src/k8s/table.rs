@@ -17,6 +17,8 @@ use crate::server_table::{Column, Table, Update};
 use crate::store::Msg;
 
 const ACCEPT: &str = "application/json;as=Table;g=meta.k8s.io;v=v1,application/json";
+const ACCEPT_METADATA: &str =
+    "application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1,application/json";
 const RETRY_INTERVAL: Duration = Duration::from_secs(5);
 const REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -95,21 +97,44 @@ impl Feed {
         }
     }
 
-    async fn list_page(&self, params: &ListParams) -> Result<Value> {
+    async fn list_page(&self, params: &ListParams, mid_pagination: bool) -> Result<Value> {
         let request = table_request(self.request.list(params)?)?;
         let result = timeout(REQUEST_TIMEOUT, self.client.request(request))
             .await
             .context("Table request timed out")?;
         match result {
             Err(kube::Error::Api(status)) if status.code == 406 => {
-                let mut request = self.request.list(params)?;
-                request.headers_mut().insert(
+                ensure!(!mid_pagination, "Table response changed during pagination");
+                // Confirm the resource is readable without downloading 500 full
+                // objects: probe with limit=1 and prefer
+                // PartialObjectMetadataList before plain JSON.
+                let mut probe = self.params.clone();
+                probe.limit = Some(1);
+                probe.continue_token = None;
+                probe.resource_version = None;
+                probe.version_match = None;
+
+                let mut req = self.request.list(&probe)?;
+                req.headers_mut().insert(
                     http::header::ACCEPT,
-                    http::HeaderValue::from_static("application/json"),
+                    http::HeaderValue::from_static(ACCEPT_METADATA),
                 );
-                Ok(timeout(REQUEST_TIMEOUT, self.client.request(request))
+                match timeout(REQUEST_TIMEOUT, self.client.request(req))
                     .await
-                    .context("JSON fallback timed out")??)
+                    .context("JSON fallback timed out")?
+                {
+                    Err(kube::Error::Api(status)) if status.code == 406 => {
+                        let mut req = self.request.list(&probe)?;
+                        req.headers_mut().insert(
+                            http::header::ACCEPT,
+                            http::HeaderValue::from_static("application/json"),
+                        );
+                        Ok(timeout(REQUEST_TIMEOUT, self.client.request(req))
+                            .await
+                            .context("JSON fallback timed out")??)
+                    }
+                    other => Ok(other?),
+                }
             }
             other => Ok(other?),
         }
@@ -122,7 +147,7 @@ impl Feed {
         let mut tokens = HashSet::new();
         let mut keys = HashSet::new();
         loop {
-            let value = self.list_page(&params).await?;
+            let value = self.list_page(&params, result.is_some()).await?;
             if value["kind"] != "Table" {
                 ensure!(
                     value["items"].is_array(),
@@ -160,6 +185,10 @@ impl Feed {
                 "Table pagination did not advance"
             );
             params.continue_token = Some(token);
+            // Kubernetes rejects `resourceVersion` / `resourceVersionMatch`
+            // combined with a `continue` pagination token.
+            params.resource_version = None;
+            params.version_match = None;
         }
     }
 
@@ -204,6 +233,7 @@ impl Feed {
         let mut last_error = None;
         while !self.tx.is_closed() {
             let started = Instant::now();
+            let mut wait = retry_interval;
             match self.list().await {
                 Ok(None) => {
                     let _ = self.send(Update::Unavailable).await;
@@ -215,11 +245,17 @@ impl Feed {
                     if self.send(Update::Replace(table)).await.is_err() {
                         return;
                     }
-                    if watch_supported && !version.is_empty() {
+                    // `resourceVersion=0` would replay the entire collection on
+                    // watch instead of streaming incremental updates.
+                    if watch_supported && !version.is_empty() && version != "0" {
                         match timeout(refresh_interval, self.watch(&version, columns)).await {
-                            Ok(Ok(supported)) => {
-                                watch_supported = supported;
+                            Ok(Ok(true)) => {
                                 last_error = None;
+                            }
+                            Ok(Ok(false)) => {
+                                watch_supported = false;
+                                last_error = None;
+                                wait = refresh_interval;
                             }
                             Ok(Err(error))
                                 if matches!(
@@ -228,6 +264,8 @@ impl Feed {
                                 ) =>
                             {
                                 watch_supported = false;
+                                last_error = None;
+                                wait = refresh_interval;
                             }
                             Ok(Err(error)) if api_code(&error) == Some(410) => {}
                             Ok(Err(error)) => self.report(&error, &mut last_error).await,
@@ -237,13 +275,15 @@ impl Feed {
                         }
                     } else {
                         last_error = None;
+                        wait = refresh_interval;
                     }
                 }
                 Err(error) => self.report(&error, &mut last_error).await,
             }
-            // One list cycle per five seconds at most, independent of row count
-            // or UI ticks. A healthy watch also refreshes relative time cells.
-            sleep_until(started + retry_interval).await;
+            tokio::select! {
+                () = self.tx.closed() => return,
+                () = sleep_until(started + wait) => {}
+            }
         }
     }
 }
