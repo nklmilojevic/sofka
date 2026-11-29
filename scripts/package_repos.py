@@ -1,6 +1,7 @@
 """Build, verify, and publish the signed Linux package repositories."""
 
 import argparse
+import contextlib
 import functools
 import hashlib
 import http.server
@@ -14,6 +15,7 @@ import sys
 import tempfile
 import threading
 import time
+from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parent.parent
 REPOSITORY = "nklmilojevic/sofka"
@@ -104,12 +106,29 @@ created="$(gpg --batch --with-colons --list-secret-keys | awk -F: '/^sec:/ { pri
 test -n "$fpr" && test -n "$created"
 """
 
+class ContainerSpec(NamedTuple):
+    image: str
+    install: str | None
+    sign: str
+    prepare: str | None = None
+
+
+# Drop all default Linux capabilities in signing containers, retaining only the
+# filesystem permissions needed to read host-owned 0600 keys, write into /repo,
+# and chown generated outputs back to HOST_UID:HOST_GID.
+SIGNING_CAPS = (
+    "--cap-drop", "ALL",
+    "--cap-add", "CHOWN",
+    "--cap-add", "DAC_OVERRIDE",
+    "--cap-add", "FOWNER",
+    "--security-opt", "no-new-privileges:true",
+)
+
 CONTAINERS = {
-    "deb": ("debian:stable", """
-export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq
-apt-get install -y -qq apt-utils gnupg > /dev/null
-""" + GPG_IMPORT + """
+    "deb": ContainerSpec(
+        image="debian:stable",
+        install="export DEBIAN_FRONTEND=noninteractive && apt-get update -qq && apt-get install -y -qq apt-utils gnupg > /dev/null",
+        sign=GPG_IMPORT + """
 cd /repo/deb
 for arch in amd64 arm64; do
     mkdir -p "dists/stable/main/binary-$arch"
@@ -128,13 +147,15 @@ apt-ftparchive \\
 # fetched from different publishes.
 gpg --batch --yes --local-user "$fpr" --clearsign -o dists/stable/InRelease /tmp/Release
 gpg --batch --armor --export "$fpr" > /repo/sofka.asc
-"""),
+""",
+    ),
     # A fixed signature time keeps re-signed packages byte-identical between runs,
     # so cached copies always match the checksums in the new metadata. A signature
     # cannot predate its key, so packages built earlier use the key creation time.
-    "rpm": ("fedora:latest", """
-dnf install -y -q createrepo_c rpm-sign gnupg2 > /dev/null
-""" + GPG_IMPORT + """
+    "rpm": ContainerSpec(
+        image="fedora:latest",
+        install="dnf install -y -q createrepo_c rpm-sign gnupg2 > /dev/null",
+        sign=GPG_IMPORT + """
 for arch in x86_64 aarch64; do
     dir="/repo/rpm/$arch"
     test -d "$dir" || continue
@@ -151,8 +172,12 @@ for arch in x86_64 aarch64; do
     createrepo_c --quiet --general-compress-type=gz "$dir"
     gpg --batch --yes --local-user "$fpr" --armor --detach-sign "$dir/repodata/repomd.xml"
 done
-"""),
-    "arch": ("archlinux:base", GPG_IMPORT + """
+""",
+    ),
+    "arch": ContainerSpec(
+        image="archlinux:base",
+        install=None,
+        sign=GPG_IMPORT + """
 for arch in x86_64 aarch64; do
     dir="/repo/arch/$arch"
     test -d "$dir" || continue
@@ -162,34 +187,46 @@ for arch in x86_64 aarch64; do
     done
     repo-add --quiet --sign --key "$fpr" --include-sigs sofka.db.tar.zst *.pkg.tar.zst
 done
-"""),
-    "alpine": ("alpine:3.23", """
-apk add -q abuild openssl
-openssl rsa -in /keys/sofka.rsa -pubout -out /repo/alpine/sofka.rsa.pub 2> /dev/null
+""",
+    ),
+    "alpine": ContainerSpec(
+        image="alpine:3.23",
+        install="apk add -q abuild openssl",
+        prepare="""
 for arch in x86_64 aarch64; do
     dir="/repo/alpine/$arch"
     test -d "$dir" || continue
     cd "$dir"
     apk index --quiet --allow-untrusted -o APKINDEX.tar.gz *.apk
+done
+""",
+        sign="""
+openssl rsa -in /keys/sofka.rsa -pubout -out /repo/alpine/sofka.rsa.pub 2> /dev/null
+for arch in x86_64 aarch64; do
+    dir="/repo/alpine/$arch"
+    test -d "$dir" || continue
+    cd "$dir"
     abuild-sign -q -k /keys/sofka.rsa -p sofka.rsa.pub APKINDEX.tar.gz
 done
-"""),
+""",
+    ),
 }
 
-KEYGEN = """
-export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq
-apt-get install -y -qq gnupg openssl > /dev/null
+KEYGEN = ContainerSpec(
+    image="debian:stable",
+    install="export DEBIAN_FRONTEND=noninteractive && apt-get update -qq && apt-get install -y -qq gnupg openssl > /dev/null",
+    sign="""
 export GNUPGHOME="$(mktemp -d)"
 gpg --batch --pinentry-mode loopback --passphrase '' --quick-gen-key "$KEY_UID" rsa4096 sign never
 gpg --batch --armor --export-secret-keys "$KEY_UID" > /keys/gpg.asc
 openssl genrsa -out /keys/sofka.rsa 4096 2> /dev/null
 chown "$HOST_UID:$HOST_GID" /keys/gpg.asc /keys/sofka.rsa
-"""
+""",
+)
 
 
-def run(*args, **kwargs):
-    return subprocess.run([str(arg) for arg in args], check=True, **kwargs)
+def run(*args, check=True, **kwargs):
+    return subprocess.run([str(arg) for arg in args], check=check, **kwargs)
 
 
 def output(*args):
@@ -207,15 +244,40 @@ def classify(name):
     raise ValueError(f"Unknown package file: {name}")
 
 
-def container(image, script, *volumes, network=False):
-    command = ["docker", "run", "--rm", "--env", f"HOST_UID={os.getuid()}", "--env", f"HOST_GID={os.getgid()}"]
-    for source, target, mode in volumes:
-        command += ["--volume", f"{Path(source).resolve()}:{target}:{mode}"]
-    if network:
-        command += ["--network", "host"]
-    if image.startswith("archlinux"):
+@contextlib.contextmanager
+def tool_image(name, base_image, install_script):
+    """Build an ephemeral local tool image with packages installed and zero secret mounts."""
+    if not install_script:
+        yield base_image
+        return
+    tag = f"sofka-repo-tools-{name}:{os.getpid()}"
+    dockerfile = f"FROM {base_image}\nRUN set -eu; {install_script.strip()}\n"
+    command = ["docker", "build", "--tag", tag]
+    if base_image.startswith("archlinux"):
         # Arch Linux publishes no ARM image; arm64 hosts run it emulated.
         command += ["--platform", "linux/amd64"]
+    command.append("-")
+    run(*command, input=dockerfile, text=True)
+    try:
+        yield tag
+    finally:
+        run("docker", "image", "rm", "--force", tag, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def container(image, script, *volumes, network="none", platform=None, drop_caps=False):
+    if any(target == "/keys" for _, target, _ in volumes) and network != "none":
+        raise ValueError("Containers mounting /keys must run with --network none")
+    command = ["docker", "run", "--rm", "--network", network,
+               "--env", f"HOST_UID={os.getuid()}", "--env", f"HOST_GID={os.getgid()}"]
+    if drop_caps:
+        command += list(SIGNING_CAPS)
+    for source, target, mode in volumes:
+        command += ["--volume", f"{Path(source).resolve()}:{target}:{mode}"]
+    if platform is None and image.startswith("archlinux"):
+        # Arch Linux publishes no ARM image; arm64 hosts run it emulated.
+        platform = "linux/amd64"
+    if platform:
+        command += ["--platform", platform]
     run(*command, image, "sh", "-eu", "-c", script)
 
 
@@ -335,9 +397,15 @@ def build(packages, keys, tree):
     (tree / "rpm").mkdir(exist_ok=True)
     (tree / "rpm/sofka.repo").write_text(RPM_REPO.format(base=BASE_URL))
     (tree / "alpine").mkdir(exist_ok=True)
-    for family, (image, script) in CONTAINERS.items():
-        script += '\nchown -R "$HOST_UID:$HOST_GID" /repo\n'
-        container(image, script, (tree, "/repo", "rw"), (keys, "/keys", "ro"))
+    for family, spec in CONTAINERS.items():
+        platform = "linux/amd64" if spec.image.startswith("archlinux") else None
+        with tool_image(family, spec.image, spec.install) as image:
+            if spec.prepare:
+                prepare_script = spec.prepare + '\nchown -R "$HOST_UID:$HOST_GID" /repo\n'
+                container(image, prepare_script, (tree, "/repo", "rw"), network="none", platform=platform, drop_caps=True)
+            sign_script = spec.sign + '\nchown -R "$HOST_UID:$HOST_GID" /repo\n'
+            container(image, sign_script, (tree, "/repo", "rw"), (keys, "/keys", "ro"),
+                      network="none", platform=platform, drop_caps=True)
     materialize_links(tree)
     check_tree(tree)
     (tree.parent / (tree.name + ".versions.json")).write_text(json.dumps(versions))
@@ -346,7 +414,10 @@ def build(packages, keys, tree):
 
 def opensuse_guard(tree, version, base):
     """Skip zypper while the newest RPM still requires Fedora's libgcc package name."""
-    name = next((tree / "rpm/x86_64").glob(f"sofka-{version}-*.x86_64.rpm")).name.replace("x86_64", "$(uname -m)")
+    package = next(iter(sorted((tree / "rpm/x86_64").glob(f"sofka-{version}-*.x86_64.rpm"))), None)
+    if package is None:
+        raise ValueError(f"Missing x86_64 RPM for sofka {version} in {tree / 'rpm/x86_64'}")
+    name = package.name.replace("x86_64", "$(uname -m)")
     return (f'curl -fsSLo /tmp/sofka.rpm "{base}/rpm/$(uname -m)/{name}"\n'
             "if rpm -qp --requires /tmp/sofka.rpm | grep -qx libgcc; then\n"
             f'    echo "Skipping zypper: sofka {version} requires libgcc, which openSUSE does not provide"\n'
@@ -402,10 +473,10 @@ def verify(tree):
                               f'test "$(sofka --version)" = "sofka {older_versions[-1]}"', upgrade, check, remove]
                 steps.append("test ! -e /usr/bin/sofka")
                 print(f"Verifying {snippet} on {image}", flush=True)
-                container(image, "\n".join(step for step in steps if step), network=True)
+                container(image, "\n".join(step for step in steps if step), network="host")
                 if snippet == "pacman":
                     print(f"Verifying that pacman rejects an unsigned database on {image}", flush=True)
-                    container(image, unsigned_database_check(prepare, root + "/unsigned"), network=True)
+                    container(image, unsigned_database_check(prepare, root + "/unsigned"), network="host")
         finally:
             server.shutdown()
     print(f"Verified package repositories for sofka {versions['deb'][-1]}")
@@ -440,7 +511,8 @@ def upload(tree, bucket, now=None):
 
 def keygen(out):
     out.mkdir(parents=True, exist_ok=False)
-    container("debian:stable", f"KEY_UID='{KEY_UID}'\n" + KEYGEN, (out, "/keys", "rw"))
+    with tool_image("keygen", KEYGEN.image, KEYGEN.install) as image:
+        container(image, f"KEY_UID='{KEY_UID}'\n" + KEYGEN.sign, (out, "/keys", "rw"), network="none", drop_caps=True)
     print(f"Generated signing keys in {out}")
 
 

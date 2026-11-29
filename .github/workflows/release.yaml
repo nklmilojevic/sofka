@@ -69,7 +69,7 @@ jobs:
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: "0.13.10"
-          python-version: "3.12"
+          python-version: "3.14"
 
       - name: Verify all target SBOMs
         run: uv run --locked python scripts/release_packages.py verify-sboms --directory dist --version "${RELEASE_TAG#v}"
@@ -114,9 +114,10 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
+      REF: ${{ github.ref_name }}
     steps:
       - name: Dispatch package repository publish
-        run: gh workflow run package-repos.yaml --ref main
+        run: gh workflow run package-repos.yaml --ref "$REF"
 
   # Kick the tap's bump workflow so `brew install nklmilojevic/sofka/sofka`
   # picks up the new version immediately instead of waiting for the tap's
@@ -186,10 +187,10 @@ jobs:
           persist-credentials: false
 
       - name: Setup Nix
-        uses: ./.github/actions/setup-nix # zizmor: ignore[self-repository]
+        uses: $/.github/actions/setup-nix
 
-      # CI no longer runs any Nix job, so this is where flake/packaging
-      # breakage surfaces.
+      # CI runs flake and Home Manager checks, not the sofka package build,
+      # so Nix package build breakage can still first surface here.
       - name: Flake check
         run: nix flake check --no-build
 

@@ -57,19 +57,36 @@ def summarize(result):
             result['summary'][name][operation + '_ms'] = stats(samples[name])
 
 
-def main():
+def select_unique_running_pod(pods):
+    """Return a running pod whose name is not a substring of any other pod name."""
+    names = [p['metadata']['name'] for p in pods]
+    selected = next(
+        (p['metadata']['name'] for p in pods
+         if p.get('status', {}).get('phase') == 'Running'
+         and sum(p['metadata']['name'] in n for n in names) == 1),
+        None,
+    )
+    if selected is None:
+        raise SystemExit('No running pod has a unique substring name for filter benchmarking')
+    return selected
+
+
+def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--context', required=True)
     ap.add_argument('--sofka', default='target/release/sofka')
-    ap.add_argument('--k9s', default=shutil.which('k9s'))
+    ap.add_argument('--k9s')
     ap.add_argument('--pairs', type=int, default=10)
     ap.add_argument('--output', required=True)
     ap.add_argument('--finish-commands', action='store_true',
                     help='Keep saved TUI trials and repeat only command measurements')
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
     if args.pairs < 1:
         ap.error('--pairs must be positive')
-    binaries = {'sofka': str(Path(args.sofka).resolve()), 'k9s': str(Path(args.k9s).resolve())}
+    k9s = args.k9s if args.k9s is not None else shutil.which('k9s')
+    if not k9s:
+        raise SystemExit('k9s not found on PATH; pass --k9s')
+    binaries = {'sofka': str(Path(args.sofka).resolve()), 'k9s': str(Path(k9s).resolve())}
     kubectl = ['kubectl', '--context', args.context, '--request-timeout=30s']
     def objects(kind):
         return json.loads(run(kubectl + ['get', kind, '-A', '-o', 'json']))['items']
@@ -89,10 +106,7 @@ def main():
         return
     pods = objects('pods')
     # Use a running pod with a unique name. Do not store its name in the result.
-    names = [p['metadata']['name'] for p in pods]
-    selected = next(p['metadata']['name'] for p in pods
-                    if p.get('status', {}).get('phase') == 'Running'
-                    and sum(p['metadata']['name'] in n for n in names) == 1)
+    selected = select_unique_running_pod(pods)
     threshold = int(len(pods) * 0.95)
     sts_count = len(objects('statefulsets'))
     if threshold < 20 or sts_count == 0:
