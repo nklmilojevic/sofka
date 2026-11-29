@@ -343,6 +343,8 @@ async fn ctrl_s_saves_a_decoded_secret_readable_only_by_the_user() {
 async fn ctrl_s_shortens_a_title_too_long_for_a_file_name() {
     let (mut app, mut rx) = test_app();
     let dir = save_dir("long");
+    std::fs::create_dir_all(&dir).unwrap();
+    let dir = std::fs::canonicalize(&dir).unwrap();
     app.save_dir = Some(dir.display().to_string());
     let name = format!("{}é", "a".repeat(252));
     document(&mut app, Mode::Detail, &format!("{name} — YAML"), true);

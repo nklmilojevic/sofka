@@ -72,6 +72,7 @@ async fn wrapped_kubeconfig_reaches_discovery_on_startup_and_context_selection()
     std::fs::remove_dir_all(directory).unwrap();
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn plugin_reload_reads_the_changed_kubeconfig_file() {
     const CHILD: &str = "SOFKA_TEST_PLUGIN_KUBECONFIG";

@@ -159,7 +159,7 @@ fn flags_fixed_values_paths_and_free_text() {
     let dir = f.0.join("folder");
     std::fs::write(&file, "").unwrap();
     std::fs::create_dir(&dir).unwrap();
-    let prefix = format!("{}/f", f.0.display());
+    let prefix = f.0.join("f").to_string_lossy().into_owned();
     let files = f.complete("bash", config, &["sofka", "--kubeconfig", &prefix]);
     assert!(
         files.contains(&file.to_string_lossy().into_owned()),

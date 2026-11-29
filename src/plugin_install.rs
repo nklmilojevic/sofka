@@ -1025,6 +1025,12 @@ fn extract_bounded_verified(
             if count > FILE_MAX {
                 return Err(format!("archive contains more than {FILE_MAX} entries"));
             }
+            if entry.path_bytes().contains(&b'\\') {
+                return Err(format!(
+                    "archive path contains backslash: {}",
+                    entry.path_bytes().escape_ascii()
+                ));
+            }
             let path = entry
                 .path()
                 .map_err(|e| format!("invalid archive path: {e}"))?
@@ -1497,8 +1503,18 @@ mod tests {
             header.set_entry_type(*kind);
             header.set_mode(if *name == "adapter" { 0o755 } else { 0o644 });
             header.set_size(bytes.len() as u64);
-            header.set_cksum();
-            builder.append_data(&mut header, name, *bytes).unwrap();
+            if name.contains('\\') {
+                // Write raw bytes directly into the GNU TAR header name field so
+                // Windows `tar::Builder::append_data` does not normalize `\` to `/`.
+                let gnu = header.as_gnu_mut().unwrap();
+                assert!(name.len() < gnu.name.len());
+                gnu.name[..name.len()].copy_from_slice(name.as_bytes());
+                header.set_cksum();
+                builder.append(&header, *bytes).unwrap();
+            } else {
+                header.set_cksum();
+                builder.append_data(&mut header, name, *bytes).unwrap();
+            }
         }
         builder.into_inner().unwrap();
     }

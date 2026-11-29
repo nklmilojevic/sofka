@@ -286,7 +286,9 @@ fn license_files(package: &Package) -> Result<Vec<(String, String)>> {
         .into_iter()
         .map(|path| {
             Ok((
-                path.strip_prefix(root)?.to_string_lossy().into_owned(),
+                path.strip_prefix(root)?
+                    .to_string_lossy()
+                    .replace('\\', "/"),
                 fs::read_to_string(&path)
                     .with_context(|| format!("Cannot read {}", path.display()))?,
             ))

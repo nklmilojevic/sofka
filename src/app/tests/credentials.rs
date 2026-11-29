@@ -50,15 +50,21 @@ fn app_with_exec_certificate_until(valid_until: Timestamp) -> (App, Receiver<Msg
 pub(super) fn give_exec_certificate(app: &mut App, valid_until: Timestamp) {
     app.cluster.client = client_until(valid_until);
     let mut config = kube::Config::new("https://127.0.0.1:6443".parse().unwrap());
-    config.auth_info.exec = Some(
-        serde_json::from_value(json!({
-            "apiVersion": "client.authentication.k8s.io/v1",
-            "command": "sh",
-            "args": ["-c", "echo 'login expired' >&2; exit 1"],
-            "interactiveMode": "Never"
-        }))
-        .unwrap(),
-    );
+    #[cfg(windows)]
+    let exec = json!({
+        "apiVersion": "client.authentication.k8s.io/v1",
+        "command": "cmd",
+        "args": ["/C", "echo login expired 1>&2 & exit /B 1"],
+        "interactiveMode": "Never"
+    });
+    #[cfg(not(windows))]
+    let exec = json!({
+        "apiVersion": "client.authentication.k8s.io/v1",
+        "command": "sh",
+        "args": ["-c", "echo 'login expired' >&2; exit 1"],
+        "interactiveMode": "Never"
+    });
+    config.auth_info.exec = Some(serde_json::from_value(exec).unwrap());
     app.cluster.keep_credential_source(config, INSTALLED);
 }
 

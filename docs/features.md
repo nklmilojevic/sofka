@@ -371,11 +371,14 @@ include those conditions. Row filters can search the route paths.
   view history.
 - **Command palette** (`:`) - fuzzy search over the full resource catalog, your
   saved bookmarks and workspaces, and the built-in commands (`ctx`, `helm`,
-  `workloads`, `ns-resources`, `api-resources`, `pulse`, `xray`, `explain`, `timeline`, `gitops`, `argocd`, `adjacent`, `users`, `groups`, `policy`, `can-i`, `journal`,
-  `debug`,
-  `debug-clean`, `bundle`, `bundle-save`, `snapshot`, `snapshots`, `diff`,
-  `events`, `pf`, `notify`, `find`, `vlogs`, `rightsize`, `fleet`, `skin`,
-  `reload`, `config`, `info`). `:` and `?` open the palette and help from every
+  `workloads`, `ns-resources`, `api-resources`, `pulse`, `xray`, `explain`,
+  `timeline`, `rollout-history`, `gitops`, `argocd`, `adjacent`, `users`,
+  `groups`, `policy`, `can-i`, `journal`, `debug`, `debug-clean`, `bundle`,
+  `bundle-save`, `snapshot`, `snapshots`, `dir`, `diff`, `events`, `pf`,
+  `notify`, `find`, `vlogs`, `rightsize`, `fleet`, `skin`, `mouse`, `layout`,
+  `reload`, `config`, `info`, `check-update`, `pvc-explore`, `pvc-clean`,
+  `plugin-activity`, `quit`). Use `:quit` (`:q`) to exit. `:` and `?` open the
+  palette and help from every
   navigation screen, then close back to the screen where they were opened.
   `→` fills the highlighted suggestion into the command so you can keep typing
   a namespace, `@context`, or `/filter`.
@@ -993,7 +996,8 @@ include those conditions. Row filters can search the route paths.
 - **Shell failure recovery** keeps command errors visible until dismissed.
   A missing shell offers the built-in debug image prompt for the same target,
   without plugins. Creation requires explicit acceptance and obeys guardrails.
-- **Ephemeral debug containers** and **node debug pods** (`:debug`). See
+- **Ephemeral debug containers** and **node debug pods** (`:debug`, and
+  `:debug-clean` to delete node debugger pods launched this session). See
   [Debug containers and pods](debugging.md#debug-containers-and-pods).
 - **Logs** (`l`) - combined logs for marked pods, per-container on a pod, or aggregated across all matching
   pods on a workload/service, with filtering, previous-container logs, and

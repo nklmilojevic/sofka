@@ -54,6 +54,7 @@ async fn reload_removes_deleted_aliases_and_restores_shadowed_builtins() {
 
 #[tokio::test]
 async fn context_switch_updates_forwards_notify_and_merges_all_warnings() {
+    let _theme = crate::theme::test_guard();
     let dir = std::env::temp_dir().join(format!("sofka-ctx-config-apply-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     write_config(
@@ -176,6 +177,7 @@ cursor = "wavy"
 
 #[tokio::test]
 async fn startup_apply_config_collects_warnings_and_preserves_session_toggles() {
+    let _theme = crate::theme::test_guard();
     let dir = std::env::temp_dir().join(format!("sofka-startup-apply-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     write_config(
@@ -251,6 +253,7 @@ bogus_swatch = "not-hex"
 
 #[tokio::test]
 async fn invalid_context_override_keeps_cluster_readonly_and_guardrails() {
+    let _theme = crate::theme::test_guard();
     let dir = std::env::temp_dir().join(format!("sofka-ctx-bad-override-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     write_config(

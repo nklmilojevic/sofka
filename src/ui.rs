@@ -210,7 +210,10 @@ fn render_line_slice(
                     buf[(x, dst.y)].set_symbol(grapheme).set_style(span.style);
                 }
                 for dx in 1..width {
-                    buf[(x + dx as u16, dst.y)].reset();
+                    let cell = &mut buf[(x + dx as u16, dst.y)];
+                    let bg = span.style.bg.unwrap_or(cell.bg);
+                    cell.reset();
+                    cell.set_bg(bg);
                 }
             }
             render_col += width;
@@ -2812,42 +2815,63 @@ fn draw_logs(frame: &mut Frame, app: &mut App, area: Rect) {
     }
 }
 
-/// Display rows `raw` occupies when char-wrapped to `width` columns: ANSI
-/// escapes are zero-width (they're stripped at render time) and East-Asian
-/// wide glyphs take two columns. Must stay the exact greedy fill
-/// [`wrap_line`] performs — the scroll math depends on them agreeing.
-pub(crate) fn wrapped_height(raw: &str, width: usize) -> usize {
-    let width = width.max(1);
-    // Fast path: printable ASCII wraps at exactly `width` bytes. Control
-    // characters stay on the general path because ratatui assigns them no
-    // display width; counting a tab as one byte would drift from `wrap_line`.
-    if raw.is_ascii() && !raw.bytes().any(|b| b.is_ascii_control()) {
-        return raw.len().div_ceil(width).max(1);
+/// Display width of a single extended grapheme cluster in terminal columns.
+/// Control-only graphemes (such as `\t`) take 0 columns, matching ratatui's
+/// `Span::render` skipping control graphemes.
+fn grapheme_width(g: &str) -> usize {
+    if g.chars().all(char::is_control) {
+        0
+    } else {
+        UnicodeWidthStr::width(g)
+    }
+}
+
+/// Display rows `s` (already free of ANSI escapes) occupies when
+/// grapheme-wrapped to `width` columns. Must match [`wrap_line`].
+fn wrapped_height_plain(s: &str, width: usize) -> usize {
+    // Fast path: printable ASCII wraps at exactly `width` bytes, and ASCII
+    // controls have zero display width.
+    if s.is_ascii() {
+        let cols = if s.bytes().any(|b| b.is_ascii_control()) {
+            s.bytes().filter(|b| !b.is_ascii_control()).count()
+        } else {
+            s.len()
+        };
+        return cols.div_ceil(width).max(1);
     }
     let mut rows = 1usize;
     let mut col = 0usize;
-    let mut chars = raw.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\x1b' {
-            // Mirror ansi_runs: swallow a whole CSI sequence, or a lone ESC.
-            if chars.peek() == Some(&'[') {
-                chars.next();
-                for pc in chars.by_ref() {
-                    if !(pc.is_ascii_digit() || pc == ';') {
-                        break;
-                    }
-                }
-            }
-            continue;
-        }
-        let w = UnicodeWidthChar::width(c).unwrap_or(0);
-        if col + w > width && col > 0 {
+    for g in s.graphemes(true) {
+        let w = grapheme_width(g);
+        if w > 0 && col + w > width && col > 0 {
             rows += 1;
             col = 0;
         }
         col += w;
     }
     rows
+}
+
+/// Display rows `raw` occupies when grapheme-wrapped to `width` columns: ANSI
+/// escapes are zero-width (they're stripped at render time) and East-Asian
+/// wide glyphs / emoji clusters take two columns. Must stay the exact greedy
+/// fill [`wrap_line`] performs — the scroll math depends on them agreeing.
+pub(crate) fn wrapped_height(raw: &str, width: usize) -> usize {
+    let width = width.max(1);
+    if memchr::memchr(0x1b, raw.as_bytes()).is_none() {
+        return wrapped_height_plain(raw, width);
+    }
+    if raw.is_ascii() {
+        let mut cols = 0usize;
+        for part in AnsiIter::new(raw) {
+            if let AnsiPart::Text(chunk) = part {
+                cols += chunk.bytes().filter(|b| !b.is_ascii_control()).count();
+            }
+        }
+        return cols.div_ceil(width).max(1);
+    }
+    let stripped = strip_ansi(raw);
+    wrapped_height_plain(&stripped, width)
 }
 
 /// Drop the first `skip` display columns of a styled line, keeping the spans'
@@ -2881,9 +2905,10 @@ fn skip_columns(line: Line<'_>, skip: usize) -> Line<'static> {
 }
 
 /// Greedily split a styled line into rows of at most `width` display columns,
-/// breaking spans mid-way as needed. A wide glyph that doesn't fit in the
-/// remaining columns moves whole to the next row. Counterpart of
-/// [`wrapped_height`] — keep the fill rules identical.
+/// keeping extended grapheme clusters intact and breaking spans mid-way as
+/// needed. A wide grapheme that doesn't fit in the remaining columns moves
+/// whole to the next row. Counterpart of [`wrapped_height`] — keep the fill
+/// rules identical.
 fn wrap_line<'a>(line: Line<'a>, width: usize) -> Vec<Line<'a>> {
     let line_style = line.style;
     let alignment = line.alignment;
@@ -2894,9 +2919,9 @@ fn wrap_line<'a>(line: Line<'a>, width: usize) -> Vec<Line<'a>> {
     for span in line.spans {
         let style = span.style;
         let mut buf = String::new();
-        for c in span.content.chars() {
-            let w = UnicodeWidthChar::width(c).unwrap_or(0);
-            if col + w > width && col > 0 {
+        for g in span.content.graphemes(true) {
+            let w = grapheme_width(g);
+            if w > 0 && col + w > width && col > 0 {
                 if !buf.is_empty() {
                     cur.push(Span::styled(std::mem::take(&mut buf), style));
                 }
@@ -2907,7 +2932,7 @@ fn wrap_line<'a>(line: Line<'a>, width: usize) -> Vec<Line<'a>> {
                 });
                 col = 0;
             }
-            buf.push(c);
+            buf.push_str(g);
             col += w;
         }
         if !buf.is_empty() {
@@ -2922,34 +2947,61 @@ fn wrap_line<'a>(line: Line<'a>, width: usize) -> Vec<Line<'a>> {
     out
 }
 
-/// Render a log line: an optional `[source]` prefix (pod/container/component)
-/// in its own stable color, an optional leading RFC3339 timestamp dimmed (k9s
-/// style), then the message body in its severity color with search matches
-/// highlighted on top.
+/// Render a log line: parse ANSI escapes first so control sequences never leak
+/// into or split prefixes, then style an unstyled leading `[source]` prefix
+/// (pod/container/component) in its own stable color and an optional leading
+/// RFC3339 timestamp dimmed (k9s style), followed by the styled body with
+/// search matches highlighted on top.
 fn render_log_line_in(line: &str, needle: &str, base: Color) -> Line<'static> {
+    let mut runs = ansi_runs(line);
     let mut spans: Vec<Span<'static>> = Vec::new();
-    let mut rest = line;
 
-    // 1. Source prefix in its per-source color (bold).
-    if let Some((end, color)) = source_prefix(rest) {
-        let (prefix, r) = rest.split_at(end);
-        spans.push(Span::styled(
-            prefix.to_string(),
-            Style::default().fg(color).add_modifier(Modifier::BOLD),
-        ));
-        rest = r;
-    }
+    if let Some(first) = runs.first()
+        && first.color.is_none()
+        && !first.bold
+    {
+        let next_starts_ws = runs
+            .get(1)
+            .is_none_or(|next| next.text.starts_with(' ') || next.text.starts_with('\t'));
+        let mut start = 0usize;
 
-    // 2. Leading timestamp (from `--timestamps`) dimmed, like k9s.
-    if let Some(len) = leading_timestamp(rest) {
-        let (ts, r) = rest.split_at(len);
-        spans.push(Span::styled(ts.to_string(), theme::dim()));
-        rest = r;
+        // 1. Source prefix in its per-source color (bold).
+        if let Some((end, color)) = source_prefix(&first.text[start..]) {
+            spans.push(Span::styled(
+                first.text[start..start + end].to_string(),
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
+            ));
+            start += end;
+        }
+
+        // 2. Leading timestamp (from `--timestamps`) dimmed, like k9s.
+        if let Some(len) = leading_timestamp(&first.text[start..])
+            && (start + len < first.text.len() || next_starts_ws)
+        {
+            spans.push(Span::styled(
+                first.text[start..start + len].to_string(),
+                theme::dim(),
+            ));
+            start += len;
+        }
+
+        if start > 0 {
+            runs[0].text.drain(..start);
+        }
     }
 
     // 3. Message body: honor embedded ANSI colors (from the source app),
     //    falling back to the severity color, with search matches on top.
-    spans.extend(render_body(rest, needle, base));
+    for run in runs {
+        if run.text.is_empty() {
+            continue;
+        }
+        let mut style = Style::default().fg(run.color.unwrap_or(base));
+        if run.bold {
+            style = style.add_modifier(Modifier::BOLD);
+        }
+        push_highlighted(&mut spans, &run.text, needle, style);
+    }
     Line::from(spans)
 }
 
@@ -3174,21 +3226,6 @@ fn source_color(label: &str) -> Color {
     palette[(h as usize) % palette.len()]
 }
 
-/// Render a log-line body: split it into runs by any embedded ANSI SGR codes
-/// (escape bytes stripped), style each run by its ANSI color — or `base` when
-/// it carries none — and overlay search-match highlights.
-fn render_body(body: &str, needle: &str, base: Color) -> Vec<Span<'static>> {
-    let mut spans = Vec::new();
-    for run in ansi_runs(body) {
-        let mut style = Style::default().fg(run.color.unwrap_or(base));
-        if run.bold {
-            style = style.add_modifier(Modifier::BOLD);
-        }
-        push_highlighted(&mut spans, &run.text, needle, style);
-    }
-    spans
-}
-
 /// Append `text` to `spans` styled with `base`, highlighting case-insensitive
 /// occurrences of `needle` on top.
 fn push_highlighted(spans: &mut Vec<Span<'static>>, text: &str, needle: &str, base: Style) {
@@ -3261,9 +3298,154 @@ struct AnsiRun {
     bold: bool,
 }
 
+/// One slice yielded by the unified ECMA-48 escape sequence parser.
+enum AnsiPart<'a> {
+    /// Visible text containing no ESC byte.
+    Text(&'a str),
+    /// Standard CSI SGR parameter list (`ESC [ <params> m`, no intermediates
+    /// or private parameter prefix).
+    Sgr(&'a str),
+}
+
+/// Single-pass ECMA-48 escape sequence parser shared by [`ansi_runs`],
+/// [`strip_ansi`], and [`wrapped_height`].
+struct AnsiIter<'a> {
+    s: &'a str,
+    pos: usize,
+}
+
+impl<'a> AnsiIter<'a> {
+    fn new(s: &'a str) -> Self {
+        Self { s, pos: 0 }
+    }
+}
+
+impl<'a> Iterator for AnsiIter<'a> {
+    type Item = AnsiPart<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let bytes = self.s.as_bytes();
+        while self.pos < bytes.len() {
+            if bytes[self.pos] != 0x1b {
+                let start = self.pos;
+                let end = match memchr::memchr(0x1b, &bytes[start..]) {
+                    Some(offset) => start + offset,
+                    None => bytes.len(),
+                };
+                self.pos = end;
+                return Some(AnsiPart::Text(&self.s[start..end]));
+            }
+
+            let esc = self.pos;
+            let Some(&intro) = bytes.get(esc + 1) else {
+                self.pos = bytes.len();
+                return None;
+            };
+
+            match intro {
+                b'[' => {
+                    // CSI: ESC [ <0x30..=0x3F>* <0x20..=0x2F>* <0x40..=0x7E>
+                    let param_start = esc + 2;
+                    let mut j = param_start;
+                    while bytes.get(j).is_some_and(|&b| (0x30..=0x3f).contains(&b)) {
+                        j += 1;
+                    }
+                    let param_end = j;
+                    let inter_start = j;
+                    while bytes.get(j).is_some_and(|&b| (0x20..=0x2f).contains(&b)) {
+                        j += 1;
+                    }
+                    let inter_end = j;
+                    match bytes.get(j).copied() {
+                        Some(final_byte) if (0x40..=0x7e).contains(&final_byte) => {
+                            self.pos = j + 1;
+                            let params = &self.s[param_start..param_end];
+                            let is_standard_sgr = final_byte == b'm'
+                                && inter_start == inter_end
+                                && !params.bytes().any(|b| b >= 0x3c);
+                            if is_standard_sgr {
+                                return Some(AnsiPart::Sgr(params));
+                            }
+                        }
+                        Some(0x18 | 0x1a) => {
+                            self.pos = j + 1;
+                        }
+                        None => {
+                            self.pos = bytes.len();
+                        }
+                        Some(_) => {
+                            self.pos = j;
+                        }
+                    }
+                }
+                b']' => {
+                    // OSC: ESC ] ... (BEL | ST)
+                    self.pos = scan_control_string(bytes, esc + 2, true);
+                }
+                b'P' | b'X' | b'^' | b'_' => {
+                    // DCS / SOS / PM / APC: ESC <intro> ... ST
+                    self.pos = scan_control_string(bytes, esc + 2, false);
+                }
+                _ => {
+                    // 2-byte / nF ESC: ESC <0x20..=0x2F>* <0x30..=0x7E>
+                    let mut j = esc + 1;
+                    while bytes.get(j).is_some_and(|&b| (0x20..=0x2f).contains(&b)) {
+                        j += 1;
+                    }
+                    match bytes.get(j).copied() {
+                        Some(b) if (0x30..=0x7e).contains(&b) => {
+                            self.pos = j + 1;
+                        }
+                        Some(0x18 | 0x1a) => {
+                            self.pos = j + 1;
+                        }
+                        None => {
+                            self.pos = bytes.len();
+                        }
+                        Some(_) => {
+                            self.pos = j.max(esc + 1);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Advance past an ECMA-48 control string (`OSC`, `DCS`, `SOS`, `PM`, `APC`)
+/// starting after its introducer. Stops on ST (`ESC \` or UTF-8 `U+009C`),
+/// BEL (`0x07`, when `allow_bel`), CAN/SUB (`0x18`/`0x1A`), before an
+/// interrupting `ESC` sequence, or at EOF.
+fn scan_control_string(bytes: &[u8], start: usize, allow_bel: bool) -> usize {
+    let mut j = start;
+    while j < bytes.len() {
+        match bytes[j] {
+            0x07 if allow_bel => return j + 1,
+            0x18 | 0x1a => return j + 1,
+            0xc2 if bytes.get(j + 1) == Some(&0x9c) => return j + 2,
+            0x1b => {
+                return match bytes.get(j + 1) {
+                    Some(b'\\') => j + 2,
+                    None => bytes.len(),
+                    Some(_) => j,
+                };
+            }
+            _ => j += 1,
+        }
+    }
+    bytes.len()
+}
+
 /// Concatenated visible text of `s` with all ANSI escapes removed.
 fn strip_ansi(s: &str) -> String {
-    ansi_runs(s).into_iter().map(|r| r.text).collect()
+    let mut out = String::with_capacity(s.len());
+    for part in AnsiIter::new(s) {
+        if let AnsiPart::Text(chunk) = part {
+            out.push_str(chunk);
+        }
+    }
+    out
 }
 
 pub(crate) fn strip_ansi_if_present(s: &str) -> std::borrow::Cow<'_, str> {
@@ -3274,47 +3456,39 @@ pub(crate) fn strip_ansi_if_present(s: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-/// Split a string into styled runs by parsing ANSI SGR (`\x1b[…m`) sequences,
-/// dropping the escape bytes. Non-SGR CSI sequences (cursor moves, etc.) are
-/// swallowed too. Standard 8/16 foreground colors map onto the active skin so
-/// embedded colors stay theme-consistent; 256-color (`38;5;n`) and truecolor
-/// (`38;2;r;g;b`) pass through verbatim. A string with no escapes yields a
-/// single run.
+/// Split a string into styled runs by parsing ECMA-48 escape sequences,
+/// dropping the escape bytes. Standard SGR (`\x1b[…m`, including colon
+/// subparameters) updates foreground color and bold; all other CSI, OSC,
+/// DCS/SOS/PM/APC, and 2-byte ESC sequences are swallowed cleanly. Standard
+/// 8/16 foreground colors map onto the active skin so embedded colors stay
+/// theme-consistent; 256-color (`38;5;n` / `38:5:n`) and truecolor
+/// (`38;2;r;g;b` / `38:2::r:g:b`) pass through verbatim. A string with no
+/// escapes yields a single run.
 fn ansi_runs(s: &str) -> Vec<AnsiRun> {
     let mut runs = Vec::new();
     let mut cur = String::new();
     let mut color: Option<Color> = None;
     let mut bold = false;
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\x1b' && chars.peek() == Some(&'[') {
-            chars.next(); // consume '['
-            let mut params = String::new();
-            let mut final_byte = None;
-            for pc in chars.by_ref() {
-                if pc.is_ascii_digit() || pc == ';' {
-                    params.push(pc);
-                } else {
-                    final_byte = Some(pc);
-                    break;
+    for part in AnsiIter::new(s) {
+        match part {
+            AnsiPart::Text(chunk) => cur.push_str(chunk),
+            AnsiPart::Sgr(params) => {
+                let mut next_color = color;
+                let mut next_bold = bold;
+                apply_sgr(params, &mut next_color, &mut next_bold);
+                if (next_color, next_bold) != (color, bold) {
+                    if !cur.is_empty() {
+                        runs.push(AnsiRun {
+                            text: std::mem::take(&mut cur),
+                            color,
+                            bold,
+                        });
+                    }
+                    color = next_color;
+                    bold = next_bold;
                 }
             }
-            if final_byte == Some('m') {
-                if !cur.is_empty() {
-                    runs.push(AnsiRun {
-                        text: std::mem::take(&mut cur),
-                        color,
-                        bold,
-                    });
-                }
-                apply_sgr(&params, &mut color, &mut bold);
-            }
-            continue; // non-'m' CSI (or a truncated one) is dropped
         }
-        if c == '\x1b' {
-            continue; // lone / non-CSI escape — drop the ESC byte
-        }
-        cur.push(c);
     }
     if !cur.is_empty() || runs.is_empty() {
         runs.push(AnsiRun {
@@ -3326,15 +3500,15 @@ fn ansi_runs(s: &str) -> Vec<AnsiRun> {
     runs
 }
 
-/// Apply one SGR parameter list (the digits/semicolons between `\x1b[` and `m`)
-/// to the running foreground color and bold flag.
+/// Apply one SGR parameter list (digits, semicolons, and colon subparameters
+/// between `\x1b[` and `m`) to the running foreground color and bold flag.
 fn apply_sgr(params: &str, color: &mut Option<Color>, bold: &mut bool) {
     if params.is_empty() {
         *color = None; // bare `\x1b[m` == reset
         *bold = false;
         return;
     }
-    let mut it = params.split(';');
+    let mut it = params.split(';').peekable();
     while let Some(tok) = it.next() {
         match tok {
             "" | "0" => {
@@ -3344,13 +3518,15 @@ fn apply_sgr(params: &str, color: &mut Option<Color>, bold: &mut bool) {
             "1" => *bold = true,
             "22" => *bold = false,
             "39" => *color = None,
-            "38" => match it.next() {
+            "38" => match it.peek().copied() {
                 Some("5") => {
+                    it.next();
                     if let Some(n) = it.next().and_then(|v| v.parse::<u8>().ok()) {
                         *color = Some(Color::Indexed(n));
                     }
                 }
                 Some("2") => {
+                    it.next();
                     let r = it.next().and_then(|v| v.parse::<u8>().ok());
                     let g = it.next().and_then(|v| v.parse::<u8>().ok());
                     let b = it.next().and_then(|v| v.parse::<u8>().ok());
@@ -3360,6 +3536,46 @@ fn apply_sgr(params: &str, color: &mut Option<Color>, bold: &mut bool) {
                 }
                 _ => {}
             },
+            "48" | "58" => match it.peek().copied() {
+                // Skip extended background / underline color args so numeric
+                // channel values are not mistaken for foreground/bold SGR codes.
+                Some("5") => {
+                    it.next();
+                    let _ = it.next();
+                }
+                Some("2") => {
+                    it.next();
+                    let _ = (it.next(), it.next(), it.next());
+                }
+                _ => {}
+            },
+            tok if tok.contains(':') => {
+                let mut parts = tok.split(':');
+                if parts.next() == Some("38") {
+                    match parts.next() {
+                        Some("5") => {
+                            if let Some(n) = parts.next().and_then(|v| v.parse::<u8>().ok()) {
+                                *color = Some(Color::Indexed(n));
+                            }
+                        }
+                        Some("2") => {
+                            let rest: Vec<&str> = parts.collect();
+                            let rgb = match rest.as_slice() {
+                                [r, g, b] => Some((*r, *g, *b)),
+                                [_, r, g, b, ..] => Some((*r, *g, *b)),
+                                _ => None,
+                            };
+                            if let Some((r, g, b)) = rgb
+                                && let (Ok(r), Ok(g), Ok(b)) =
+                                    (r.parse::<u8>(), g.parse::<u8>(), b.parse::<u8>())
+                            {
+                                *color = Some(Color::Rgb(r, g, b));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
             other => {
                 if let Some(c) = other.parse::<u8>().ok().and_then(ansi_16_color) {
                     *color = Some(c);
@@ -3591,9 +3807,9 @@ fn wrap_help_span(span: Span<'static>, width: usize, needle: &str) -> Vec<Line<'
     rows
 }
 
-type HelpSections = Vec<(String, u16)>;
+pub(crate) type HelpSections = Vec<(String, u16)>;
 
-fn build_help(app: &App, width: usize) -> (Vec<Line<'static>>, String, HelpSections) {
+pub(crate) fn build_help(app: &App, width: usize) -> (Vec<Line<'static>>, String, HelpSections) {
     let bind = |k: &str, d: &str| {
         Line::from(vec![
             Span::styled(k.to_string(), Style::default().fg(theme::yellow())),
@@ -3639,6 +3855,9 @@ fn build_help(app: &App, width: usize) -> (Vec<Line<'static>>, String, HelpSecti
         let owned;
         if scope != previous_scope {
             if previous_scope == "table" {
+                lines.push(Line::from(
+                    "  Range selection keeps separate marks; other keys end the range.",
+                ));
                 lines.append(&mut plugin_lines);
             }
             lines.push(Line::from(""));
@@ -3736,10 +3955,13 @@ fn build_help(app: &App, width: usize) -> (Vec<Line<'static>>, String, HelpSecti
         };
         lines.push(bind(app.keymap.label(scope, action), description));
     }
-    lines.push(Line::from(
-        "  Range selection keeps separate marks; other keys end the range.",
-    ));
+    if previous_scope == "table" {
+        lines.push(Line::from(
+            "  Range selection keeps separate marks; other keys end the range.",
+        ));
+    }
     lines.append(&mut plugin_lines);
+    lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
         "  Commands (enter in the command palette)",
         theme::title(),
@@ -3765,6 +3987,10 @@ fn build_help(app: &App, width: usize) -> (Vec<Line<'static>>, String, HelpSecti
         "switch context (launch: sofka ctx) · cluster-health dashboard",
     ));
     lines.push(bind(
+        ":helm · :hm",
+        "Helm releases: ⏎ history → values · y manifest · d notes · r rollback",
+    ));
+    lines.push(bind(
         ":fleet",
         "cross-context health dashboard for configured contexts",
     ));
@@ -3785,6 +4011,18 @@ fn build_help(app: &App, width: usize) -> (Vec<Line<'static>>, String, HelpSecti
         "hierarchical tree · live-vs-last-applied diff",
     ));
     lines.push(bind(
+        ":explain · :timeline",
+        "explain why the selection is unhealthy · session-local state-change timeline",
+    ));
+    lines.push(bind(
+        ":adjacent",
+        "owners, children, and objects named by or naming the selection",
+    ));
+    lines.push(bind(
+        ":find <text>",
+        "global fuzzy find over object names across common kinds, all namespaces",
+    ));
+    lines.push(bind(
         ":rollout-history",
         "deployment/statefulset/daemonset revisions: ⏎ diff · r rollback",
     ));
@@ -3793,6 +4031,10 @@ fn build_help(app: &App, width: usize) -> (Vec<Line<'static>>, String, HelpSecti
         "browse events in this namespace · 0 for all",
     ));
     lines.push(bind(":pf", "view/stop background port-forwards"));
+    lines.push(bind(
+        ":vlogs",
+        "VictoriaLogs history or configured log UI link for the selection",
+    ));
     lines.push(bind(":skin", "preview and switch color skin"));
     lines.push(bind(
         ":mouse",
@@ -3885,8 +4127,8 @@ fn build_help(app: &App, width: usize) -> (Vec<Line<'static>>, String, HelpSecti
         "browse local manifests · a diffs then applies · d deletes their resources",
     ));
     lines.push(bind(
-        ":pvc-clean",
-        "delete helper pods left behind by a session that exited uncleanly (:pvc-cleanup)",
+        ":pvc-explore · :pvc-clean",
+        "browse the selected PVC (:pvc-browse) · delete leftover helper pods (:pvc-cleanup)",
     ));
     lines.push(bind(
         ":plugin-cancel",
@@ -3896,6 +4138,7 @@ fn build_help(app: &App, width: usize) -> (Vec<Line<'static>>, String, HelpSecti
         ":plugin-activity",
         "reopen plugin activity or its completed report",
     ));
+    lines.push(bind(":quit · :q", "quit sofka"));
     lines.push(bind(
         "Esc / Ctrl+C (activity)",
         "hide without cancelling / cancel the focused plugin",
@@ -3994,7 +4237,7 @@ fn build_help(app: &App, width: usize) -> (Vec<Line<'static>>, String, HelpSecti
             if is_section(&line) {
                 whole_section = matched;
             }
-            let binding = if line.spans.len() != 2 {
+            let binding = if is_section(&line) {
                 heading = Some(line);
                 None
             } else {
@@ -7510,6 +7753,21 @@ mod tests {
                             row,
                             selected.then(theme::selected_row),
                         );
+                        // Ratatui's `Span::render` resets trailing cells of
+                        // wide glyphs to `Color::Reset`, whereas
+                        // `render_line_slice` preserves the cell background.
+                        if !selected {
+                            let mut x = 0u16;
+                            while x < width {
+                                let w = expected[(x, 0)].symbol().width().max(1) as u16;
+                                for dx in 1..w {
+                                    if x + dx < width {
+                                        expected[(x + dx, 0)].set_bg(Color::Blue);
+                                    }
+                                }
+                                x += w;
+                            }
+                        }
                         assert_eq!(
                             actual, expected,
                             "{width} {alignment:?} {selected} {value:?}"
@@ -7748,6 +8006,7 @@ mod tests {
         use ratatui::Terminal;
         use ratatui::backend::TestBackend;
 
+        let _theme = theme::test_guard();
         let (tx, _rx) = tokio::sync::mpsc::channel(16);
         let mut app = App::new(Cluster::fake(), tx);
         app.command = "de".into();
@@ -8358,6 +8617,232 @@ mod tests {
         assert_eq!(runs[0].text, "X");
         assert_eq!(runs[0].color, Some(Color::Rgb(10, 20, 30)));
         assert_eq!(strip_ansi("\x1b[1;31mE\x1b[0mrror"), "Error");
+    }
+
+    #[test]
+    fn ecma48_parser_handles_csi_osc_strings_esc_and_truncated_sequences() {
+        // Private CSI (`?`, `>`), intermediates, and colon-separated SGR.
+        assert_eq!(
+            strip_ansi("\x1b[?25l\x1b[?2004h\x1b[>4;2m\x1b[2 qvisible\x1b[?25h"),
+            "visible"
+        );
+        let colon_rgb = ansi_runs("\x1b[1;38:2::255:0:128;4:3mhi\x1b[0m");
+        assert_eq!(colon_rgb.len(), 1);
+        assert_eq!(colon_rgb[0].text, "hi");
+        assert_eq!(colon_rgb[0].color, Some(Color::Rgb(255, 0, 128)));
+        assert!(colon_rgb[0].bold);
+
+        let colon_short = ansi_runs("\x1b[38:2:10:20:30mA\x1b[38:5:196mB\x1b[39mC");
+        assert_eq!(colon_short[0].color, Some(Color::Rgb(10, 20, 30)));
+        assert_eq!(colon_short[1].color, Some(Color::Indexed(196)));
+        assert_eq!(colon_short[2].color, None);
+
+        // Extended background/underline codes must not corrupt foreground/bold.
+        let bg = ansi_runs("\x1b[48;5;31mX\x1b[48;2;1;32;0mY\x1b[58;5;33mZ");
+        assert_eq!(bg.len(), 1);
+        assert_eq!(bg[0].text, "XYZ");
+        assert_eq!(bg[0].color, None);
+        assert!(!bg[0].bold);
+
+        // OSC terminated by BEL, 7-bit ST, and 8-bit ST (U+009C).
+        assert_eq!(
+            strip_ansi("\x1b]8;;https://example.com\x07click\x1b]8;;\x07"),
+            "click"
+        );
+        assert_eq!(
+            strip_ansi("\x1b]0;window 日本語\x1b\\body\x1b]0;u\u{009c}end"),
+            "bodyend"
+        );
+
+        // DCS, SOS, PM, APC control strings.
+        assert_eq!(
+            strip_ansi("a\x1bP+q544e\x1b\\b\x1bXsos\x1b\\c\x1b^pm\x1b\\d\x1b_Gapc\x1b\\e"),
+            "abcde"
+        );
+
+        // 2-byte / nF ESC sequences.
+        assert_eq!(strip_ansi("\x1b(B\x1b7hello\x1b8\x1b)0"), "hello");
+
+        // Truncated, cancelled (CAN/SUB), and interrupted escapes never panic
+        // and preserve subsequent text/escapes.
+        for truncated in [
+            "\x1b",
+            "ok\x1b",
+            "ok\x1b[",
+            "ok\x1b[31",
+            "ok\x1b[?25",
+            "ok\x1b]0;title",
+            "ok\x1bPpayload",
+            "ok\x1b(",
+        ] {
+            let stripped = strip_ansi(truncated);
+            assert!(
+                !stripped.contains('\x1b'),
+                "leaked ESC in {truncated:?} -> {stripped:?}"
+            );
+            assert_eq!(stripped, if truncated == "\x1b" { "" } else { "ok" });
+        }
+        assert_eq!(strip_ansi("\x1b[31\x18after"), "after");
+        assert_eq!(strip_ansi("\x1b[31\x1aafter"), "after");
+        assert_eq!(strip_ansi("\x1b]0;title\x1b\x1b\\visible"), "visible");
+        assert_eq!(strip_ansi("\x1b日本語"), "日本語");
+        let recovered = ansi_runs("\x1b]0;broken\x1b[31mred\x1b[0m");
+        assert_eq!(recovered[0].text, "red");
+        assert_eq!(recovered[0].color, Some(theme::red()));
+    }
+
+    #[test]
+    fn render_log_line_parses_ansi_before_source_prefix() {
+        // ANSI SGR inside `[...]` must not leak ESC bytes or lose its color.
+        let colored_level = render_log_line("[\x1b[34mINFO\x1b[0m] WAF started", "");
+        let text: String = colored_level
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert_eq!(text, "[INFO] WAF started");
+        assert!(!text.contains('\x1b'));
+        let info = colored_level
+            .spans
+            .iter()
+            .find(|s| s.content == "INFO")
+            .unwrap();
+        assert_eq!(info.style.fg, Some(theme::blue()));
+
+        // OSC (`ESC ]`) inside `[...]` must not split the OSC at `]`.
+        let osc = render_log_line("[pod\x1b]0;title\x07] hello", "");
+        let osc_text: String = osc.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(osc_text, "[pod] hello");
+        assert!(!osc_text.contains('\x1b'));
+
+        // A leading app-colored `[ERROR]` keeps its ANSI red color.
+        let app_colored = render_log_line("\x1b[31m[ERROR]\x1b[0m failed", "");
+        assert_eq!(app_colored.spans[0].content, "[ERROR]");
+        assert_eq!(app_colored.spans[0].style.fg, Some(theme::red()));
+
+        // Plain `[source]` followed by ANSI keeps both source color and body color.
+        let prefixed = render_log_line("[rod] \x1b[31mboom\x1b[0m", "");
+        assert_eq!(prefixed.spans[0].content, "[rod] ");
+        assert_eq!(prefixed.spans[0].style.fg, Some(source_color("rod")));
+        assert_eq!(prefixed.spans[1].content, "boom");
+        assert_eq!(prefixed.spans[1].style.fg, Some(theme::red()));
+    }
+
+    #[test]
+    fn wrap_line_and_wrapped_height_keep_grapheme_clusters_intact() {
+        let cases = [
+            "cafe\u{301}!",
+            "👩‍💻x👩‍💻",
+            "🇺🇸🇷🇸!",
+            "⚠️⚠️x",
+            "\x1b[38:2::255:0:0m日本語\x1b[0m 👩‍💻 \x1b]8;;https://example.com\x07link\x1b]8;;\x07",
+            "[\x1b[34mINFO\x1b[0m] cafe\u{301} 日本語 👩‍💻",
+            "日\t",
+            "\x1b[?25l\x1b[31mwarn\x1b[0m",
+        ];
+        for width in [1usize, 2, 3, 4, 5, 8, 20] {
+            for raw in cases {
+                let rendered = render_log_line(raw, "");
+                let wrapped = wrap_line(rendered, width);
+                assert_eq!(
+                    wrapped_height(raw, width),
+                    wrapped.len(),
+                    "height/wrap disagree for {raw:?} at width {width}"
+                );
+                // Rejoining wrapped rows preserves every grapheme cluster intact.
+                let rejoined: String = wrapped.iter().map(Line::to_string).collect();
+                assert_eq!(rejoined, strip_ansi(raw));
+            }
+        }
+        // Combining mark stays attached to its base character on wrap.
+        let rows: Vec<String> = wrap_line(Line::from("cafe\u{301}"), 3)
+            .into_iter()
+            .map(|l| l.to_string())
+            .collect();
+        assert_eq!(rows, ["caf", "e\u{301}"]);
+        // ZWJ emoji is 2 columns, not 4, and stays on one row at width 2.
+        let emoji_rows: Vec<String> = wrap_line(Line::from("👩‍💻a"), 2)
+            .into_iter()
+            .map(|l| l.to_string())
+            .collect();
+        assert_eq!(emoji_rows, ["👩‍💻", "a"]);
+    }
+
+    #[test]
+    fn wide_char_preserves_cell_and_span_background() {
+        use ratatui::buffer::Buffer;
+
+        let _theme = theme::test_guard();
+        let area = Rect::new(0, 0, 6, 1);
+        let mut buf = Buffer::empty(area);
+        let base_bg = Color::Rgb(30, 30, 46);
+        let hl_bg = Color::Rgb(249, 226, 175);
+        buf.set_style(area, Style::default().bg(base_bg));
+
+        let text = Text::from(Line::from(vec![
+            Span::raw("界"),
+            Span::styled("日", Style::default().bg(hl_bg)),
+            Span::raw("a"),
+        ]));
+        RenderCell::from(text).render(area, &mut buf, Style::default(), None);
+
+        // Both the leading and trailing cells of "界" keep the base background.
+        assert_eq!(buf[(0, 0)].symbol(), "界");
+        assert_eq!(buf[(0, 0)].bg, base_bg);
+        assert_eq!(buf[(1, 0)].symbol(), " ");
+        assert_eq!(buf[(1, 0)].bg, base_bg);
+        // Both cells of highlighted "日" carry the span's highlight background.
+        assert_eq!(buf[(2, 0)].symbol(), "日");
+        assert_eq!(buf[(2, 0)].bg, hl_bg);
+        assert_eq!(buf[(3, 0)].symbol(), " ");
+        assert_eq!(buf[(3, 0)].bg, hl_bg);
+        assert_eq!(buf[(4, 0)].symbol(), "a");
+        assert_eq!(buf[(4, 0)].bg, base_bg);
+    }
+
+    #[tokio::test]
+    async fn help_places_range_selection_note_under_table_keys_and_filters_cleanly() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        let mut app = App::new(crate::k8s::Cluster::fake(), tx);
+        let key = |c| KeyEvent::new(c, KeyModifiers::NONE);
+
+        // Drive `?` through handle_key.
+        app.handle_key(key(KeyCode::Char('?'))).unwrap();
+        assert_eq!(app.mode, Mode::Help);
+        let (lines, _, sections) = build_help(&app, 120);
+        let texts: Vec<String> = lines.iter().map(Line::to_string).collect();
+        let table_idx = sections
+            .iter()
+            .position(|(name, _)| name == "Keys: table")
+            .expect("Keys: table section");
+        let table_start = usize::from(sections[table_idx].1);
+        let table_end = usize::from(sections[table_idx + 1].1);
+        let note_row = texts
+            .iter()
+            .position(|line| line.contains("Range selection keeps separate marks"))
+            .expect("range selection note");
+        assert!(
+            note_row > table_start && note_row < table_end,
+            "note at row {note_row} must sit inside Keys: table ({table_start}..{table_end})"
+        );
+
+        // Filtering for the note via `/` keeps its `Keys: table` heading.
+        app.handle_key(key(KeyCode::Char('/'))).unwrap();
+        for c in "separate marks".chars() {
+            app.handle_key(key(KeyCode::Char(c))).unwrap();
+        }
+        app.handle_key(key(KeyCode::Enter)).unwrap();
+        let (filtered, _, filtered_sections) = build_help(&app, 120);
+        assert_eq!(filtered_sections.len(), 1);
+        assert_eq!(filtered_sections[0].0, "Keys: table");
+        assert!(
+            filtered
+                .iter()
+                .map(Line::to_string)
+                .any(|line| line.contains("Range selection keeps separate marks"))
+        );
     }
 
     #[test]

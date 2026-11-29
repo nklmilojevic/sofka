@@ -715,45 +715,52 @@ impl Sampler {
     ///
     /// Cancel-safe: `Lines::next_line` keeps its state in `self`, and an
     /// abandoned walk is a number nobody needs.
+    async fn sample_local_with(
+        &mut self,
+        walk: impl std::future::Future<Output = pvc::Measure>,
+    ) -> Option<u64> {
+        let Sampler::Local {
+            tick, owed, limit, ..
+        } = self
+        else {
+            return None;
+        };
+        // Paid at the top, not after measuring: sleeping the debt
+        // off before the *next* walk keeps the number just measured
+        // from ageing on the way out.
+        if *owed > Duration::ZERO {
+            tokio::time::sleep(*owed).await;
+            // Cleared after the sleep, not before: a sample dropped
+            // mid-sleep would otherwise forget it owed anything.
+            *owed = Duration::ZERO;
+        }
+        tick.tick().await;
+        let started = std::time::Instant::now();
+        let measured = match tokio::time::timeout(*limit, walk).await {
+            Ok(measured) => measured,
+            // Too much destination to measure at this cadence,
+            // which is what the cap means as well.
+            Err(_) => pvc::Measure::TooBig,
+        };
+        *owed = rest_after(started.elapsed());
+        match measured {
+            pvc::Measure::Bytes(bytes) => Some(bytes),
+            // Not there yet, or not readable this time round: one
+            // `lstat`, and asking again is the whole point.
+            pvc::Measure::Absent => None,
+            // Over the entry cap, which it will not come back under.
+            pvc::Measure::TooBig => {
+                *self = Sampler::Idle;
+                None
+            }
+        }
+    }
+
     async fn sample(&mut self) -> Option<u64> {
         match self {
-            Sampler::Local {
-                path,
-                tick,
-                owed,
-                cap,
-                limit,
-            } => {
-                // Paid at the top, not after measuring: sleeping the debt
-                // off before the *next* walk keeps the number just measured
-                // from ageing on the way out.
-                if *owed > Duration::ZERO {
-                    tokio::time::sleep(*owed).await;
-                    // Cleared after the sleep, not before: a sample dropped
-                    // mid-sleep would otherwise forget it owed anything.
-                    *owed = Duration::ZERO;
-                }
-                tick.tick().await;
-                let started = std::time::Instant::now();
+            Sampler::Local { path, cap, .. } => {
                 let walk = local_size(path.clone(), *cap);
-                let measured = match tokio::time::timeout(*limit, walk).await {
-                    Ok(measured) => measured,
-                    // Too much destination to measure at this cadence,
-                    // which is what the cap means as well.
-                    Err(_) => pvc::Measure::TooBig,
-                };
-                *owed = rest_after(started.elapsed());
-                match measured {
-                    pvc::Measure::Bytes(bytes) => Some(bytes),
-                    // Not there yet, or not readable this time round: one
-                    // `lstat`, and asking again is the whole point.
-                    pvc::Measure::Absent => None,
-                    // Over the entry cap, which it will not come back under.
-                    pvc::Measure::TooBig => {
-                        *self = Sampler::Idle;
-                        None
-                    }
-                }
+                self.sample_local_with(walk).await
             }
             Sampler::Remote(watcher) => loop {
                 let lines = &mut watcher.lines;
@@ -801,6 +808,7 @@ mod tests {
     /// and watcher scripts run here against a real directory, and `cp` being
     /// an argv like any other, a script that writes slowly stands in for the
     /// copy.
+    #[cfg(unix)]
     fn local_job(cp: &str, upload: bool, src: &Path, dest: &Path, tx: Sender<Msg>) -> TransferJob {
         TransferJob {
             cp: vec!["sh".into(), "-c".into(), cp.into()],
@@ -816,6 +824,7 @@ mod tests {
     }
 
     /// Every progress report a run produced, and its result.
+    #[cfg(unix)]
     async fn drain(mut rx: tokio::sync::mpsc::Receiver<Msg>) -> (Vec<(u64, Option<u64>)>, String) {
         let mut seen = Vec::new();
         let mut outcome = String::new();
@@ -834,6 +843,7 @@ mod tests {
         (seen, outcome)
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_run_sizes_its_source_and_follows_its_destination() {
         let dir = scratch("run");
@@ -876,6 +886,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn what_was_already_at_the_destination_is_not_progress() {
         let dir = scratch("baseline");
@@ -915,6 +926,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_copy_that_cannot_be_watched_draws_no_bar_at_all() {
         // The watcher could not start — denied, no shell, a pod that went
@@ -943,6 +955,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_bar_that_was_drawn_and_then_cannot_be_kept_is_taken_away() {
         // The sampler stops mid-copy — the watcher's exec dies, the pod
@@ -980,6 +993,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_run_does_not_end_before_it_has_closed_its_watcher() {
         // `reap` waits on a watcher that has not been told to stop, and the
@@ -1002,6 +1016,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn an_upload_measures_its_destination_before_the_copy_touches_it() {
         // Through the real watcher script, against a destination that
@@ -1029,17 +1044,11 @@ mod tests {
         // the entry cap mid-copy. Same answer — no bar rather than one
         // frozen at whatever fraction it had reached.
         let dir = scratch("collapse");
-        let src = dir.join("src.bin");
-        std::fs::write(&src, vec![7u8; 4096]).unwrap();
         let dest = dir.join("dest");
         std::fs::create_dir_all(&dest).unwrap();
         for i in 0..8 {
             std::fs::write(dest.join(format!("f{i}")), b"x").unwrap();
         }
-        let cp = format!("sleep 0.5; printf '%2048s' '' > '{}/new'", dest.display());
-        let (tx, rx) = tokio::sync::mpsc::channel(64);
-        let mut job = local_job(&cp, false, &src, &dest, tx);
-        job.dest = dest.display().to_string();
         // Run it with a cap the destination is already over.
         let mut sampler = Sampler::Local {
             path: dest.clone(),
@@ -1050,8 +1059,6 @@ mod tests {
         };
         assert_eq!(sampler.sample().await, None, "an over-cap walk gave a size");
         assert!(matches!(sampler, Sampler::Idle), "the sampler kept walking");
-        drop(job);
-        let _ = drain(rx).await;
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1060,26 +1067,28 @@ mod tests {
         // The other way a destination stops being measurable. Left alone,
         // a walk that cannot finish would be started again every ceiling,
         // and the bar would sit at the fraction it reached.
-        let dir = scratch("slow");
-        // Enough entries that the walk is still running when its ceiling is
-        // checked; a handful of files can finish before the first poll.
-        for i in 0..3_000 {
-            std::fs::write(dir.join(format!("f{i}")), b"x").unwrap();
-        }
         let mut sampler = Sampler::Local {
-            path: dir.clone(),
+            path: PathBuf::from("/slow"),
             tick: tokio::time::interval(Duration::from_millis(1)),
             owed: Duration::ZERO,
             cap: pvc::MAX_SIZE_ENTRIES,
-            // No walk of three thousand entries finishes in a nanosecond.
-            limit: Duration::from_nanos(1),
+            limit: Duration::from_millis(5),
         };
-        assert_eq!(sampler.sample().await, None);
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stop_flag = stopped.clone();
+        let slow_walk = async move {
+            let _raised = Stop(stop_flag);
+            std::future::pending::<pvc::Measure>().await
+        };
+        assert_eq!(sampler.sample_local_with(slow_walk).await, None);
+        assert!(
+            stopped.load(Ordering::Relaxed),
+            "timeout must drop the walk and raise the stop flag"
+        );
         assert!(
             matches!(sampler, Sampler::Idle),
             "a walk that cannot finish was left to be started again"
         );
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[tokio::test]
@@ -1113,6 +1122,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_destination_that_shrinks_does_not_walk_the_bar_backwards() {
         // A destination is walked while it is being written, so a sample can
@@ -1145,6 +1155,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn the_watcher_script_samples_a_growing_destination_and_stops_on_close() {
         let dir = scratch("watch");
@@ -1285,6 +1296,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn nothing_is_reported_after_the_result() {
         // `store.rs` promises a copy's progress never follows its result,

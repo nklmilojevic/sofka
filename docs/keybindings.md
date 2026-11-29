@@ -91,7 +91,7 @@ there the action only shows a message.
   editing and cancellation. For example, use `down = "ctrl-w"` for the next
   suggestion or `accept = "esc"` to accept it.
 
-Text input modes are `command`, `filter`, `log_filter`, `doc_filter`, `prompt`,
+Text input modes are `drain`, `command`, `filter`, `log_filter`, `doc_filter`, `prompt`,
 `plugin_form`, `sort_picker`, `copy_picker`, `namespaces`, and `context_filter`.
 `contexts` is the context browser; `context_filter` is its text entry state.
 Ordinary text and required confirmation text remain input. External editors
@@ -231,7 +231,7 @@ Each text input mode also has `clear_line = "ctrl-u"` and
 
 Navigation screens also have `command = ":"` and `help = "?"`. These are the
 table, documents, logs, help, containers, confirm, dashboards, explain, timeline,
-gitops, argocd, adjacent, action menus, port-forwards, skins, snapshots, fleet,
+gitops, argocd, adjacent, rbac, action menus, port-forwards, skins, snapshots, fleet,
 find, PVC browser, and manifest browser. In help, `?` closes the view instead.
 
 `back` clears a search or returns to the previous view, depending on the mode.
@@ -256,6 +256,24 @@ for those operations.
 | `up`                | `k`, `up`        |
 | `yaml`              | `y`              |
 
+### `[keys.argocd]`
+
+| Action              | Default bindings |
+| ------------------- | ---------------- |
+| `accept`            | `enter`          |
+| `action_menu`       | `t`              |
+| `back`              | `esc`            |
+| `close`             | `q`              |
+| `discover_children` | `c`              |
+| `down`              | `j`, `down`      |
+| `first`             | `g`, `home`      |
+| `last`              | `G`, `end`       |
+| `mark`              | `space`          |
+| `refresh`           | `r`              |
+| `sync_selected`     | `s`              |
+| `up`                | `k`, `up`        |
+| `wrap`              | `w`              |
+
 ### `[keys.command]`
 
 | Action      | Default bindings      |
@@ -269,59 +287,79 @@ for those operations.
 
 ### `[keys.confirm]`
 
-| Action    | Default bindings     |
-| --------- | -------------------- |
-| `accept`  | `y`, `Y`, `enter`    |
-| `back`    | `esc`, `n`, `N`, `q` |
-| `cascade` | `c`, `C`             |
-| `force`   | `f`, `F`             |
+| Action           | Default bindings     |
+| ---------------- | -------------------- |
+| `accept`         | `y`, `Y`, `enter`    |
+| `back`           | `esc`, `n`, `N`, `q` |
+| `cascade`        | `c`, `C`             |
+| `force`          | `f`, `F`             |
+| `half_page_down` | unbound              |
+| `half_page_up`   | unbound              |
+| `page_down`      | `pagedown`           |
+| `page_up`        | `pageup`             |
 
 ### `[keys.containers]`
 
-| Action          | Default bindings |
-| --------------- | ---------------- |
-| `back`          | `esc`            |
-| `close`         | `q`              |
-| `debug`         | `d`              |
-| `down`          | `j`, `down`      |
-| `logs`          | `enter`, `l`     |
-| `previous_logs` | `p`              |
-| `provider_logs` | `L`              |
-| `shell`         | `s`              |
-| `transfer`      | `t`              |
-| `up`            | `k`, `up`        |
+| Action           | Default bindings |
+| ---------------- | ---------------- |
+| `back`           | `esc`            |
+| `close`          | `q`              |
+| `debug`          | `d`              |
+| `down`           | `j`, `down`      |
+| `half_page_down` | unbound          |
+| `half_page_up`   | unbound          |
+| `logs`           | `enter`, `l`     |
+| `page_down`      | `pagedown`       |
+| `page_up`        | `pageup`         |
+| `previous_logs`  | `p`              |
+| `provider_logs`  | `L`              |
+| `shell`          | `s`              |
+| `transfer`       | `t`              |
+| `up`             | `k`, `up`        |
 
 ### `[keys.context_filter]`
 
-| Action      | Default bindings      |
-| ----------- | --------------------- |
-| `accept`    | `enter`               |
-| `back`      | `esc`                 |
-| `backspace` | `backspace`, `ctrl-h` |
-| `down`      | `down`                |
-| `up`        | `up`                  |
+| Action           | Default bindings      |
+| ---------------- | --------------------- |
+| `accept`         | `enter`               |
+| `back`           | `esc`                 |
+| `backspace`      | `backspace`, `ctrl-h` |
+| `down`           | `down`                |
+| `half_page_down` | unbound               |
+| `half_page_up`   | unbound               |
+| `page_down`      | `pagedown`            |
+| `page_up`        | `pageup`              |
+| `up`             | `up`                  |
 
 ### `[keys.contexts]`
 
-| Action       | Default bindings |
-| ------------ | ---------------- |
-| `accept`     | `enter`          |
-| `back`       | `esc`            |
-| `down`       | `down`, `j`      |
-| `filter`     | `/`              |
-| `fleet_mark` | `space`          |
-| `rename`     | `r`, `R`         |
-| `up`         | `up`, `k`        |
+| Action           | Default bindings |
+| ---------------- | ---------------- |
+| `accept`         | `enter`          |
+| `back`           | `esc`            |
+| `down`           | `down`, `j`      |
+| `filter`         | `/`              |
+| `fleet_mark`     | `space`          |
+| `half_page_down` | unbound          |
+| `half_page_up`   | unbound          |
+| `page_down`      | `pagedown`       |
+| `page_up`        | `pageup`         |
+| `rename`         | `r`, `R`         |
+| `up`             | `up`, `k`        |
 
 ### `[keys.copy_picker]`
 
-| Action      | Default bindings      |
-| ----------- | --------------------- |
-| `accept`    | `enter`               |
-| `back`      | `esc`                 |
-| `backspace` | `backspace`, `ctrl-h` |
-| `down`      | `down`, `ctrl-n`      |
-| `up`        | `up`, `ctrl-p`        |
+| Action           | Default bindings      |
+| ---------------- | --------------------- |
+| `accept`         | `enter`               |
+| `back`           | `esc`                 |
+| `backspace`      | `backspace`, `ctrl-h` |
+| `down`           | `down`, `ctrl-n`      |
+| `half_page_down` | unbound               |
+| `half_page_up`   | unbound               |
+| `page_down`      | `pagedown`            |
+| `page_up`        | `pageup`              |
+| `up`             | `up`, `ctrl-p`        |
 
 ### `[keys.detail]`
 
@@ -337,10 +375,12 @@ for those operations.
 | `edit`                | `e`                           |
 | `filter`              | `/`                           |
 | `first`               | `g`, `home`                   |
+| `fullscreen`          | `F`                           |
 | `half_page_down`      | unbound                       |
 | `half_page_up`        | unbound                       |
 | `last`                | `G`, `end`                    |
 | `left`                | `h`, `left`                   |
+| `managed_fields`      | `m`                           |
 | `next_match`          | `n`                           |
 | `page_down`           | `pagedown`, `space`, `ctrl-f` |
 | `page_up`             | `pageup`, `ctrl-b`            |
@@ -357,6 +397,7 @@ for those operations.
 | Action                | Default bindings              |
 | --------------------- | ----------------------------- |
 | `apply`               | `a`                           |
+| `auto_refresh`        | `r`                           |
 | `back`                | `esc`                         |
 | `close`               | `q`                           |
 | `copy`                | `c`                           |
@@ -364,6 +405,7 @@ for those operations.
 | `down`                | `j`, `down`                   |
 | `filter`              | `/`                           |
 | `first`               | `g`, `home`                   |
+| `fullscreen`          | `F`                           |
 | `half_page_down`      | unbound                       |
 | `half_page_up`        | unbound                       |
 | `last`                | `G`, `end`                    |
@@ -372,6 +414,7 @@ for those operations.
 | `page_down`           | `pagedown`, `space`, `ctrl-f` |
 | `page_up`             | `pageup`, `ctrl-b`            |
 | `previous_match`      | `N`                           |
+| `reset_baseline`      | `R`                           |
 | `right`               | `l`, `right`                  |
 | `save`                | `ctrl-s`                      |
 | `select_lines`        | `V`                           |
@@ -381,22 +424,24 @@ for those operations.
 
 ### `[keys.dir]`
 
-| Action      | Default bindings     |
-| ----------- | -------------------- |
-| `accept`    | `enter`              |
-| `apply`     | `a`                  |
-| `back`      | `esc`                |
-| `close`     | `q`                  |
-| `delete`    | `d`                  |
-| `down`      | `j`, `down`          |
-| `edit`      | `e`                  |
-| `first`     | `g`, `home`          |
-| `last`      | `G`, `end`           |
-| `page_down` | `pagedown`, `ctrl-f` |
-| `page_up`   | `pageup`, `ctrl-b`   |
-| `parent`    | `backspace`, `-`     |
-| `refresh`   | `r`                  |
-| `up`        | `k`, `up`            |
+| Action           | Default bindings     |
+| ---------------- | -------------------- |
+| `accept`         | `enter`              |
+| `apply`          | `a`                  |
+| `back`           | `esc`                |
+| `close`          | `q`                  |
+| `delete`         | `d`                  |
+| `down`           | `j`, `down`          |
+| `edit`           | `e`                  |
+| `first`          | `g`, `home`          |
+| `half_page_down` | unbound              |
+| `half_page_up`   | unbound              |
+| `last`           | `G`, `end`           |
+| `page_down`      | `pagedown`, `ctrl-f` |
+| `page_up`        | `pageup`, `ctrl-b`   |
+| `parent`         | `backspace`, `-`     |
+| `refresh`        | `r`                  |
+| `up`             | `k`, `up`            |
 
 ### `[keys.doc_filter]`
 
@@ -405,6 +450,21 @@ for those operations.
 | `accept`    | `enter`               |
 | `back`      | `esc`                 |
 | `backspace` | `backspace`, `ctrl-h` |
+
+### `[keys.drain]`
+
+| Action           | Default bindings      |
+| ---------------- | --------------------- |
+| `accept`         | `enter`               |
+| `back`           | `esc`                 |
+| `backspace`      | `backspace`, `ctrl-h` |
+| `down`           | `tab`, `down`         |
+| `half_page_down` | unbound               |
+| `half_page_up`   | unbound               |
+| `page_down`      | `pagedown`            |
+| `page_up`        | `pageup`              |
+| `toggle`         | `space`               |
+| `up`             | `backtab`, `up`       |
 
 ### `[keys.events]`
 
@@ -418,6 +478,7 @@ for those operations.
 | `faults`              | `ctrl-z`                      |
 | `filter`              | `/`                           |
 | `first`               | `g`, `home`                   |
+| `fullscreen`          | `F`                           |
 | `half_page_down`      | unbound                       |
 | `half_page_up`        | unbound                       |
 | `last`                | `G`, `end`                    |
@@ -435,18 +496,20 @@ for those operations.
 
 ### `[keys.explain]`
 
-| Action    | Default bindings |
-| --------- | ---------------- |
-| `accept`  | `enter`          |
-| `back`    | `esc`            |
-| `close`   | `q`              |
-| `down`    | `j`, `down`      |
-| `events`  | `E`              |
-| `first`   | `g`, `home`      |
-| `last`    | `G`, `end`       |
-| `logs`    | `l`              |
-| `refresh` | `r`              |
-| `up`      | `k`, `up`        |
+| Action         | Default bindings |
+| -------------- | ---------------- |
+| `accept`       | `enter`          |
+| `auto_refresh` | `R`              |
+| `back`         | `esc`            |
+| `close`        | `q`              |
+| `down`         | `j`, `down`      |
+| `events`       | `E`              |
+| `first`        | `g`, `home`      |
+| `last`         | `G`, `end`       |
+| `logs`         | `l`              |
+| `refresh`      | `r`              |
+| `up`           | `k`, `up`        |
+| `wrap`         | `w`              |
 
 ### `[keys.filter]`
 
@@ -481,31 +544,17 @@ for those operations.
 
 ### `[keys.flux_menu]`
 
-| Action   | Default bindings |
-| -------- | ---------------- |
-| `accept` | `enter`          |
-| `back`   | `esc`            |
-| `close`  | `q`              |
-| `down`   | `j`, `down`      |
-| `up`     | `k`, `up`        |
-
-### `[keys.argocd]`
-
-| Action              | Default bindings |
-| ------------------- | ---------------- |
-| `accept`            | `enter`          |
-| `action_menu`       | `t`              |
-| `back`              | `esc`            |
-| `close`             | `q`              |
-| `discover_children` | `c`              |
-| `down`              | `j`, `down`      |
-| `first`             | `g`, `home`      |
-| `last`              | `G`, `end`       |
-| `mark`              | `space`          |
-| `refresh`           | `r`              |
-| `sync_selected`     | `s`              |
-| `up`                | `k`, `up`        |
-| `wrap`              | `w`              |
+| Action           | Default bindings |
+| ---------------- | ---------------- |
+| `accept`         | `enter`          |
+| `back`           | `esc`            |
+| `close`          | `q`              |
+| `down`           | `j`, `down`      |
+| `half_page_down` | unbound          |
+| `half_page_up`   | unbound          |
+| `page_down`      | `pagedown`       |
+| `page_up`        | `pageup`         |
+| `up`             | `k`, `up`        |
 
 ### `[keys.gitops]`
 
@@ -519,6 +568,7 @@ for those operations.
 | `last`    | `G`, `end`       |
 | `refresh` | `r`              |
 | `up`      | `k`, `up`        |
+| `wrap`    | `w`              |
 
 ### `[keys.help]`
 
@@ -569,8 +619,11 @@ for those operations.
 | `fullscreen`          | `F`                           |
 | `half_page_down`      | unbound                       |
 | `half_page_up`        | unbound                       |
+| `json`                | `J`                           |
 | `last`                | `G`, `end`                    |
 | `left`                | `h`, `left`                   |
+| `log_marker`          | `m`                           |
+| `log_warnings`        | `ctrl-z`                      |
 | `lookback`            | `T`                           |
 | `page_down`           | `pagedown`, `space`, `ctrl-f` |
 | `page_up`             | `pageup`, `ctrl-b`            |
@@ -579,20 +632,23 @@ for those operations.
 | `select_lines`        | `V`                           |
 | `selection_other_end` | `o`                           |
 | `stream`              | `x`                           |
-| `json`                | `J`                           |
 | `timestamps`          | `t`                           |
 | `up`                  | `k`, `up`                     |
 | `wrap`                | `w`                           |
 
 ### `[keys.namespaces]`
 
-| Action      | Default bindings      |
-| ----------- | --------------------- |
-| `accept`    | `enter`               |
-| `back`      | `esc`                 |
-| `backspace` | `backspace`, `ctrl-h` |
-| `down`      | `down`                |
-| `up`        | `up`                  |
+| Action           | Default bindings      |
+| ---------------- | --------------------- |
+| `accept`         | `enter`               |
+| `back`           | `esc`                 |
+| `backspace`      | `backspace`, `ctrl-h` |
+| `down`           | `down`                |
+| `half_page_down` | unbound               |
+| `half_page_up`   | unbound               |
+| `page_down`      | `pagedown`            |
+| `page_up`        | `pageup`              |
+| `up`             | `up`                  |
 
 ### `[keys.plugin_form]`
 
@@ -608,13 +664,18 @@ for those operations.
 
 ### `[keys.port_forward_picker]`
 
-| Action   | Default bindings |
-| -------- | ---------------- |
-| `accept` | `enter`          |
-| `back`   | `esc`            |
-| `close`  | `q`              |
-| `down`   | `j`, `down`      |
-| `up`     | `k`, `up`        |
+| Action           | Default bindings |
+| ---------------- | ---------------- |
+| `accept`         | `enter`          |
+| `back`           | `esc`            |
+| `close`          | `q`              |
+| `down`           | `j`, `down`      |
+| `edit`           | `e`              |
+| `half_page_down` | unbound          |
+| `half_page_up`   | unbound          |
+| `page_down`      | `pagedown`       |
+| `page_up`        | `pageup`         |
+| `up`             | `k`, `up`        |
 
 ### `[keys.port_forwards]`
 
@@ -629,11 +690,15 @@ for those operations.
 
 ### `[keys.prompt]`
 
-| Action      | Default bindings      |
-| ----------- | --------------------- |
-| `accept`    | `enter`               |
-| `back`      | `esc`                 |
-| `backspace` | `backspace`, `ctrl-h` |
+| Action           | Default bindings      |
+| ---------------- | --------------------- |
+| `accept`         | `enter`               |
+| `back`           | `esc`                 |
+| `backspace`      | `backspace`, `ctrl-h` |
+| `half_page_down` | unbound               |
+| `half_page_up`   | unbound               |
+| `page_down`      | `pagedown`            |
+| `page_up`        | `pageup`              |
 
 ### `[keys.pulse]`
 
@@ -662,109 +727,159 @@ for those operations.
 | `switch_pane` | `tab`, `backtab` |
 | `up`          | `k`, `up`        |
 
+### `[keys.rbac]`
+
+| Action           | Default bindings     |
+| ---------------- | -------------------- |
+| `accept`         | `enter`              |
+| `back`           | `esc`                |
+| `close`          | `q`                  |
+| `down`           | `j`, `down`          |
+| `first`          | `g`, `home`          |
+| `half_page_down` | unbound              |
+| `half_page_up`   | unbound              |
+| `last`           | `G`, `end`           |
+| `left`           | `h`, `left`          |
+| `page_down`      | `ctrl-f`, `pagedown` |
+| `page_up`        | `ctrl-b`, `pageup`   |
+| `refresh`        | `r`                  |
+| `right`          | `l`, `right`         |
+| `toggle`         | `t`                  |
+| `up`             | `k`, `up`            |
+
 ### `[keys.set_image]`
 
-| Action   | Default bindings |
-| -------- | ---------------- |
-| `accept` | `enter`          |
-| `back`   | `esc`            |
-| `close`  | `q`              |
-| `down`   | `j`, `down`      |
-| `up`     | `k`, `up`        |
+| Action           | Default bindings |
+| ---------------- | ---------------- |
+| `accept`         | `enter`          |
+| `back`           | `esc`            |
+| `close`          | `q`              |
+| `down`           | `j`, `down`      |
+| `half_page_down` | unbound          |
+| `half_page_up`   | unbound          |
+| `page_down`      | `pagedown`       |
+| `page_up`        | `pageup`         |
+| `up`             | `k`, `up`        |
 
 ### `[keys.skins]`
 
-| Action   | Default bindings |
-| -------- | ---------------- |
-| `accept` | `enter`          |
-| `back`   | `esc`            |
-| `close`  | `q`              |
-| `down`   | `j`, `down`      |
-| `up`     | `k`, `up`        |
+| Action           | Default bindings |
+| ---------------- | ---------------- |
+| `accept`         | `enter`          |
+| `back`           | `esc`            |
+| `close`          | `q`              |
+| `down`           | `j`, `down`      |
+| `half_page_down` | unbound          |
+| `half_page_up`   | unbound          |
+| `page_down`      | `pagedown`       |
+| `page_up`        | `pageup`         |
+| `up`             | `k`, `up`        |
 
 ### `[keys.snapshots]`
 
-| Action   | Default bindings |
-| -------- | ---------------- |
-| `accept` | `enter`          |
-| `back`   | `esc`            |
-| `close`  | `q`              |
-| `delete` | `d`              |
-| `down`   | `j`, `down`      |
-| `up`     | `k`, `up`        |
+| Action           | Default bindings |
+| ---------------- | ---------------- |
+| `accept`         | `enter`          |
+| `back`           | `esc`            |
+| `close`          | `q`              |
+| `delete`         | `d`              |
+| `down`           | `j`, `down`      |
+| `half_page_down` | unbound          |
+| `half_page_up`   | unbound          |
+| `page_down`      | `pagedown`       |
+| `page_up`        | `pageup`         |
+| `up`             | `k`, `up`        |
 
 ### `[keys.sort_picker]`
 
-| Action      | Default bindings      |
-| ----------- | --------------------- |
-| `accept`    | `enter`               |
-| `back`      | `esc`                 |
-| `backspace` | `backspace`, `ctrl-h` |
-| `down`      | `down`, `ctrl-n`      |
-| `up`        | `up`, `ctrl-p`        |
+| Action           | Default bindings      |
+| ---------------- | --------------------- |
+| `accept`         | `enter`               |
+| `back`           | `esc`                 |
+| `backspace`      | `backspace`, `ctrl-h` |
+| `down`           | `down`, `ctrl-n`      |
+| `half_page_down` | unbound               |
+| `half_page_up`   | unbound               |
+| `page_down`      | `pagedown`            |
+| `page_up`        | `pageup`              |
+| `up`             | `up`, `ctrl-p`        |
 
 ### `[keys.table]`
 
-| Action               | Default bindings     |
-| -------------------- | -------------------- |
-| `action_menu`        | `t`                  |
-| `adjacent`           | `u`                  |
-| `all_namespaces`     | `0`                  |
-| `api_resources`      | `ctrl-a`             |
-| `approve`            | `V`                  |
-| `attach`             | `a`                  |
-| `back`               | `esc`                |
-| `contexts`           | unbound              |
-| `copy_cell`          | `Y`                  |
-| `copy_name`          | `c`                  |
-| `cordon`             | `C`                  |
-| `delete`             | `ctrl-d`             |
-| `deny`               | `N`                  |
-| `describe`           | `d`                  |
-| `down`               | `j`, `down`          |
-| `drain`              | `D`                  |
-| `edit`               | `e`                  |
-| `events`             | `E`                  |
-| `exit`               | `q`                  |
-| `explain`            | `X`                  |
-| `faults`             | `ctrl-z`             |
-| `filter`             | `/`                  |
-| `first`              | `g`, `home`          |
-| `force_delete`       | `ctrl-k`             |
-| `half_page_down`     | unbound              |
-| `half_page_up`       | unbound              |
-| `history_back`       | `[`                  |
-| `history_forward`    | `]`                  |
-| `inspect`            | `x`                  |
-| `invert_sort`        | `I`                  |
-| `last`               | `G`, `end`           |
-| `left`               | `left`               |
-| `logs`               | `l`                  |
-| `mark`               | `space`              |
-| `namespaces`         | `n`                  |
-| `next_view`          | `tab`                |
-| `ns_resources`       | `R`                  |
-| `node`               | `o`                  |
-| `open`               | `enter`              |
-| `owner`              | `J`                  |
-| `page_down`          | `pagedown`, `ctrl-f` |
-| `page_up`            | `pageup`, `ctrl-b`   |
-| `port_forward`       | `f`, `F`             |
-| `previous_logs`      | `p`                  |
-| `previous_view`      | `backtab`            |
-| `provider_logs`      | `L`                  |
-| `refresh`            | `ctrl-r`             |
-| `restart_or_refresh` | `r`                  |
-| `right`              | `right`              |
-| `set_image`          | `i`                  |
-| `shell_or_scale`     | `s`                  |
-| `sort`               | `S`                  |
-| `timeline`           | `T`                  |
-| `toggle_owned`       | `O`                  |
-| `uncordon`           | `U`                  |
-| `up`                 | `k`, `up`            |
-| `wide`               | `w`                  |
-| `yaml`               | `y`                  |
+| Action                 | Default bindings     |
+| ---------------------- | -------------------- |
+| `action_menu`          | `t`                  |
+| `adjacent`             | `u`                  |
+| `all_namespaces`       | `0`                  |
+| `api_resources`        | `ctrl-a`             |
+| `approve`              | `V`                  |
+| `attach`               | `a`                  |
+| `back`                 | `esc`                |
+| `contexts`             | unbound              |
+| `copy_cell`            | `Y`                  |
+| `copy_name`            | `c`                  |
+| `cordon`               | `C`                  |
+| `delete`               | `ctrl-d`             |
+| `deny`                 | `N`                  |
+| `describe`             | `d`                  |
+| `down`                 | `j`, `down`          |
+| `drain`                | `D`                  |
+| `edit`                 | `e`                  |
+| `events`               | `E`                  |
+| `exit`                 | `q`                  |
+| `explain`              | `X`                  |
+| `faults`               | `ctrl-z`             |
+| `favorite_namespace_1` | `1`                  |
+| `favorite_namespace_2` | `2`                  |
+| `favorite_namespace_3` | `3`                  |
+| `favorite_namespace_4` | `4`                  |
+| `favorite_namespace_5` | `5`                  |
+| `favorite_namespace_6` | `6`                  |
+| `favorite_namespace_7` | `7`                  |
+| `favorite_namespace_8` | `8`                  |
+| `favorite_namespace_9` | `9`                  |
+| `filter`               | `/`                  |
+| `first`                | `g`, `home`          |
+| `force_delete`         | `ctrl-k`             |
+| `half_page_down`       | unbound              |
+| `half_page_up`         | unbound              |
+| `history_back`         | `[`                  |
+| `history_forward`      | `]`                  |
+| `inspect`              | `x`                  |
+| `invert_sort`          | `I`                  |
+| `last`                 | `G`, `end`           |
+| `left`                 | `left`               |
+| `logs`                 | `l`                  |
+| `mark`                 | `space`              |
+| `mark_range`           | `ctrl-space`         |
+| `namespace_selected`   | `W`                  |
+| `namespaces`           | `n`                  |
+| `next_view`            | `tab`                |
+| `node`                 | `o`                  |
+| `ns_resources`         | `R`                  |
+| `open`                 | `enter`              |
+| `owner`                | `J`                  |
+| `page_down`            | `pagedown`, `ctrl-f` |
+| `page_up`              | `pageup`, `ctrl-b`   |
+| `port_forward`         | `f`, `F`             |
+| `previous_logs`        | `p`                  |
+| `previous_view`        | `backtab`            |
+| `provider_logs`        | `L`                  |
+| `range_down`           | `shift-down`         |
+| `range_up`             | `shift-up`           |
+| `refresh`              | `ctrl-r`             |
+| `restart_or_refresh`   | `r`                  |
+| `right`                | `right`              |
+| `set_image`            | `i`                  |
+| `shell_or_scale`       | `s`                  |
+| `sort`                 | `S`                  |
+| `sort_age`             | `A`                  |
+| `timeline`             | `T`                  |
+| `toggle_owned`         | `O`                  |
+| `uncordon`             | `U`                  |
+| `up`                   | `k`, `up`            |
+| `wide`                 | `w`                  |
+| `yaml`                 | `y`                  |
 
 ### `[keys.timeline]`
 
@@ -779,13 +894,17 @@ for those operations.
 
 ### `[keys.transfer_menu]`
 
-| Action   | Default bindings |
-| -------- | ---------------- |
-| `accept` | `enter`          |
-| `back`   | `esc`            |
-| `close`  | `q`              |
-| `down`   | `j`, `down`      |
-| `up`     | `k`, `up`        |
+| Action           | Default bindings |
+| ---------------- | ---------------- |
+| `accept`         | `enter`          |
+| `back`           | `esc`            |
+| `close`          | `q`              |
+| `down`           | `j`, `down`      |
+| `half_page_down` | unbound          |
+| `half_page_up`   | unbound          |
+| `page_down`      | `pagedown`       |
+| `page_up`        | `pageup`         |
+| `up`             | `k`, `up`        |
 
 ### `[keys.xray]`
 
