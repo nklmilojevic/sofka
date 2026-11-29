@@ -808,14 +808,10 @@ fn cache_dir_from(
 }
 
 pub fn config_dir() -> Result<PathBuf, String> {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|p| !p.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| crate::config::home_dir().map(|home| PathBuf::from(home).join(".config")))
-        .ok_or_else(|| {
-            "cannot determine config directory: set XDG_CONFIG_HOME or HOME".to_string()
-        })?;
-    Ok(base.join("sofka"))
+    crate::config::config_dir().ok_or_else(|| {
+        "cannot determine config directory: set SOFKA_CONFIG_DIR, XDG_CONFIG_HOME, or HOME"
+            .to_string()
+    })
 }
 
 pub(crate) fn open_regular_nofollow(path: &Path) -> std::io::Result<std::fs::File> {

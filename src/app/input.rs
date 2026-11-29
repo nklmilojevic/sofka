@@ -351,8 +351,9 @@ impl App {
     pub fn configure_keys(&mut self, cfg: &crate::config::KeysConfig) -> Vec<String> {
         let paths = self
             .config
-            .base_path()
+            .xdg_dropin_paths()
             .into_iter()
+            .chain(self.config.base_path())
             .chain(self.config.dropin_paths())
             .chain(
                 self.config

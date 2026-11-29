@@ -104,7 +104,7 @@ impl App {
                 .config
                 .dir()
                 .map(Path::to_path_buf)
-                .ok_or("no config directory: set XDG_CONFIG_HOME or HOME"),
+                .ok_or("no config directory: set SOFKA_CONFIG_DIR, XDG_CONFIG_HOME, or HOME"),
             Level::Cluster => self
                 .config
                 .cluster_dir(&cluster)

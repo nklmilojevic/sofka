@@ -47676,3 +47676,54 @@ async fn command_failure_footer_styles_its_keys() {
         &["d", "esc/enter", "PgUp/PgDn"],
     );
 }
+
+#[tokio::test]
+async fn config_view_and_reload_layer_xdg_search_dirs_before_user_config() {
+    let root = std::env::temp_dir().join(format!("sofka-app-xdg-config-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+
+    let data_dir = root.join("share/sofka");
+    let cfg_dir = root.join("etc-xdg/sofka");
+    let user_dir = root.join("user/sofka");
+    std::fs::create_dir_all(data_dir.join("conf.d")).unwrap();
+    std::fs::create_dir_all(cfg_dir.join("conf.d")).unwrap();
+    std::fs::create_dir_all(&user_dir).unwrap();
+
+    let data_file = data_dir.join("conf.d/10-cluster.yaml");
+    let sys_file = cfg_dir.join("conf.d/10-sys.toml");
+    let user_base = user_dir.join("config.toml");
+    std::fs::write(
+        &data_file,
+        "plugins:\n  - name: cluster-tool\n    palette: cluster-tool\n    command: echo\n",
+    )
+    .unwrap();
+    std::fs::write(&sys_file, "[aliases]\nsys = \"deployments\"\n").unwrap();
+    std::fs::write(&user_base, "[skin]\nname = \"nord\"\n").unwrap();
+
+    let (mut app, _rx) = test_app();
+    app.config =
+        crate::config::ConfigLoader::from_dirs(Some(user_dir), vec![cfg_dir], vec![data_dir]);
+    palette(&mut app, "reload");
+    assert!(!app.flash_err, "{}", app.flash);
+    assert!(app.plugins.iter().any(|p| p.name == "cluster-tool"));
+    assert_eq!(
+        app.user_aliases.get("sys").map(String::as_str),
+        Some("deployments")
+    );
+    assert_eq!(app.active_skin.as_deref(), Some("nord"));
+
+    palette(&mut app, "config");
+    let text = app
+        .detail
+        .lines
+        .iter()
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("\n");
+    let p_data = text.find(&data_file.display().to_string()).expect(&text);
+    let p_sys = text.find(&sys_file.display().to_string()).expect(&text);
+    let p_user = text.find(&user_base.display().to_string()).expect(&text);
+    assert!(p_data < p_sys && p_sys < p_user, "{text}");
+
+    std::fs::remove_dir_all(&root).unwrap();
+}

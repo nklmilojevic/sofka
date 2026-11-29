@@ -50,7 +50,9 @@ It reads the selected object without a cluster request.
    cp -R examples/plugins/resource-summary ~/.config/sofka/plugins/
    ```
 
-   If you set `XDG_CONFIG_HOME`, use `$XDG_CONFIG_HOME/sofka/plugins/` instead.
+   If you set `SOFKA_CONFIG_DIR`, use `$SOFKA_CONFIG_DIR/plugins/` instead; if
+   you set `XDG_CONFIG_HOME`, use `$XDG_CONFIG_HOME/sofka/plugins/`. Read-only
+   packages can also be placed under `$XDG_DATA_DIRS/sofka/plugins/`.
 
 2. Check the package.
 
