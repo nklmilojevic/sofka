@@ -385,8 +385,33 @@ impl App {
         let name = obj.metadata.name.clone().unwrap_or_default();
         let ns = obj.metadata.namespace.clone().unwrap_or_default();
         let container = default_container(obj);
+        let targets = [(name.clone(), ns.clone())];
+        let Some(level) = self.guard("shell", "pods", &targets, ConfirmLevel::None) else {
+            return;
+        };
+        let label = match &container {
+            Some(c) => format!("Attach to {name}:{c}?"),
+            None => format!("Attach to {name}?"),
+        };
+        self.begin_guarded(
+            ConfirmAction::Attach {
+                ns,
+                name: name.clone(),
+                container,
+            },
+            label,
+            level,
+            name,
+        );
+    }
+
+    pub(super) fn attach_into(&mut self, ns: String, pod: String, container: Option<String>) {
+        if self.deny_readonly() {
+            return;
+        }
+        self.note_action("attach", format!("{pod} in {ns}"));
         let mut argv = self.kubectl_base();
-        argv.extend(["attach".into(), "-it".into(), "-n".into(), ns, name]);
+        argv.extend(["attach".into(), "-it".into(), "-n".into(), ns, pod]);
         if let Some(c) = container {
             argv.extend(["-c".into(), c]);
         }
@@ -797,7 +822,7 @@ impl App {
             .unwrap_or_default()
             .to_string();
         self.prompt_label = format!("Chart version for {name}:");
-        self.prompt_kind = Some(PromptKind::ChartVersion { ns, name });
+        self.arm_prompt(PromptKind::ChartVersion { ns, name });
         self.mode = Mode::Prompt;
     }
 
@@ -840,13 +865,16 @@ impl App {
                 false,
             ),
             (Some(Action::Accept), _) => {
+                if self.deny_readonly() {
+                    return;
+                }
                 if let Some(i) = self.container_state.selected()
                     && let Some(container) = self.container_list.get(i).cloned()
                     && let Some((ns, name, plural)) = self.image_target.clone()
                 {
                     self.prompt_label = format!("New image for {container}:");
                     self.prompt_input = self.image_values.get(i).cloned().unwrap_or_default();
-                    self.prompt_kind = Some(PromptKind::SetImage {
+                    self.arm_prompt(PromptKind::SetImage {
                         ns,
                         name,
                         plural,
@@ -895,7 +923,8 @@ impl App {
         };
         let obj = obj.clone();
         let resource = self.kubectl_resource();
-        self.edit_object(resource, &obj);
+        let plural = self.kind_plural.clone();
+        self.edit_object(resource, &plural, &obj);
     }
 
     /// `e` in a YAML or describe view edits the object the document shows,
@@ -931,7 +960,7 @@ impl App {
 
     /// The identity check for [`Self::request_document_edit`] came back.
     pub(super) fn edit_document_object(&mut self, result: Result<Box<DynamicObject>, String>) {
-        if self.mode != Mode::Detail || !self.document_editable() {
+        if self.mode != Mode::Detail || !self.document_editable() || self.deny_readonly() {
             return;
         }
         let fresh = match result {
@@ -949,20 +978,24 @@ impl App {
             return;
         }
         let ar = &source.kind.ar;
+        let plural = ar.plural.to_lowercase();
         let resource = if ar.group.is_empty() {
             ar.plural.clone()
         } else {
             format!("{}.{}.{}", ar.plural, ar.version, ar.group)
         };
-        self.edit_object(resource, &fresh);
-        if self.mode == Mode::Confirm {
+        self.edit_object(resource, &plural, &fresh);
+        if matches!(self.mode, Mode::Confirm | Mode::Prompt) {
             self.confirm_return = Mode::Detail;
-        } else {
+        } else if self.pending.is_some() {
             self.reload_after_suspend = true;
         }
     }
 
-    fn edit_object(&mut self, resource: String, obj: &DynamicObject) {
+    fn edit_object(&mut self, resource: String, plural: &str, obj: &DynamicObject) {
+        if self.deny_readonly() {
+            return;
+        }
         let name = obj.metadata.name.clone().unwrap_or_default();
         let ns = obj.metadata.namespace.clone().unwrap_or_default();
         let edit_label = if ns.is_empty() {
@@ -970,31 +1003,52 @@ impl App {
         } else {
             format!("{name} in {ns}")
         };
-        // A Flux-managed object gets its spec reverted on the next reconcile —
-        // warn (and confirm) before opening the editor.
-        let flux = flux_managed_by(obj);
+        // A GitOps- or controller-managed object gets its spec reverted on the
+        // next reconcile — warn (and confirm) before opening the editor.
+        let managed = managed_by(obj);
+        let base = if managed.is_some() {
+            ConfirmLevel::Plain
+        } else {
+            ConfirmLevel::None
+        };
+        let targets = [(name.clone(), ns.clone())];
+        let Some(level) = self.guard("edit", plural, &targets, base) else {
+            return;
+        };
+        let Some(level) = (if plural == "secrets" {
+            self.guard("secret-edit", plural, &targets, level)
+        } else {
+            Some(level)
+        }) else {
+            return;
+        };
         let mut argv = self.kubectl_base();
         argv.push("edit".into());
         if !ns.is_empty() {
             argv.push("-n".into());
             argv.push(ns);
         }
-        argv.extend(["--".into(), resource, name]);
-        match flux {
-            Some(owner) => {
-                self.confirm_label = format!(
-                    "⚠ Managed by {owner} — your edit will be reverted on the next reconcile. Edit anyway?"
-                );
-                self.confirm_action = Some(ConfirmAction::Edit {
-                    argv,
-                    label: edit_label,
-                });
-                self.mode = Mode::Confirm;
-            }
-            None => {
-                self.note_action("edit", edit_label);
-                self.pending = Some(Suspend::Shell(argv));
-            }
+        argv.extend(["--".into(), resource, name.clone()]);
+        let warning = managed.map(|owner| {
+            format!("⚠ Managed by {owner} — your edit will be reverted on the next reconcile.")
+        });
+        let label = match &warning {
+            Some(warning) => format!("{warning} Edit anyway?"),
+            None => format!("Edit {} {edit_label}?", trim_s(plural)),
+        };
+        self.begin_guarded(
+            ConfirmAction::Edit {
+                argv,
+                label: edit_label,
+            },
+            label,
+            level,
+            name,
+        );
+        if self.mode == Mode::Prompt
+            && let Some(warning) = warning
+        {
+            self.prompt_label = format!("{warning}\n\n{}", self.prompt_label);
         }
     }
 
@@ -1011,18 +1065,35 @@ impl App {
         };
         let name = obj.metadata.name.clone().unwrap_or_default();
         let ns = obj.metadata.namespace.clone().unwrap_or_default();
+        self.request_exec_target(ns, name, None);
+    }
+
+    pub(super) fn request_exec_target(
+        &mut self,
+        ns: String,
+        name: String,
+        container: Option<String>,
+    ) {
+        if self.deny_readonly() {
+            return;
+        }
         // Shell is gated by guardrails (deny / confirm) but has no default
         // confirmation, so an unguarded shell opens straight away.
         let targets = [(name.clone(), ns.clone())];
         let Some(level) = self.guard("shell", "pods", &targets, ConfirmLevel::None) else {
             return;
         };
+        let label = match &container {
+            Some(c) => format!("Shell into {name}:{c}?"),
+            None => format!("Shell into {name}?"),
+        };
         self.begin_guarded(
             ConfirmAction::Exec {
                 ns,
                 name: name.clone(),
+                container,
             },
-            format!("Shell into {name}?"),
+            label,
             level,
             name,
         );
@@ -1100,7 +1171,7 @@ impl App {
             None => format!("Debug image for {name} (⏎ to accept):"),
         };
         self.prompt_input = self.debug.image.clone();
-        self.prompt_kind = Some(PromptKind::Debug {
+        self.arm_prompt(PromptKind::Debug {
             ns,
             pod: name,
             target,
@@ -1278,7 +1349,8 @@ impl App {
             "Delete node debugger pod(s) on {} launched this session?",
             nodes.join(", ")
         );
-        self.confirm_action = Some(ConfirmAction::CleanupDebuggers);
+        self.confirm_return = Mode::Table;
+        self.arm_confirm(ConfirmAction::CleanupDebuggers);
         self.mode = Mode::Confirm;
     }
 
@@ -1376,7 +1448,7 @@ impl App {
             })
             .collect();
         self.prompt_input.clear();
-        self.prompt_kind = Some(PromptKind::Scale { targets });
+        self.arm_prompt(PromptKind::Scale { targets });
         self.mode = Mode::Prompt;
     }
 
@@ -2083,7 +2155,7 @@ impl App {
             format!("Download from {target} — remote path:")
         };
         self.prompt_input.clear();
-        self.prompt_kind = Some(PromptKind::Transfer {
+        self.arm_prompt(PromptKind::Transfer {
             ns,
             pod,
             container,
@@ -2310,6 +2382,9 @@ impl App {
                 let back = std::mem::replace(&mut self.action_menu_return, Mode::Table);
                 let from_argocd = back == Mode::Argocd;
                 self.mode = back;
+                if choice.is_some_and(|c| c != "Cancel") && self.deny_readonly() {
+                    return;
+                }
                 let is_argocd = kind.as_ref().is_some_and(Self::is_argocd_kind);
                 match choice {
                     Some("Suspend") => {
@@ -3210,13 +3285,21 @@ impl App {
             return;
         };
         let ns = obj.metadata.namespace.clone().unwrap_or_default();
-        self.confirm_label = format!("Roll back {name} in {ns} to revision {revision}?");
-        self.confirm_action = Some(ConfirmAction::HelmRollback {
-            ns,
+        let targets = [(name.clone(), ns.clone())];
+        let Some(level) = self.guard("rollback", "helm", &targets, ConfirmLevel::Plain) else {
+            return;
+        };
+        let label = format!("Roll back {name} in {ns} to revision {revision}?");
+        self.begin_guarded(
+            ConfirmAction::HelmRollback {
+                ns,
+                name: name.clone(),
+                revision: revision.to_string(),
+            },
+            label,
+            level,
             name,
-            revision: revision.to_string(),
-        });
-        self.mode = Mode::Confirm;
+        );
     }
 
     pub(super) fn do_helm_rollback(&mut self, ns: String, name: String, revision: String) {
@@ -3274,7 +3357,10 @@ impl App {
         if targets.is_empty() {
             return;
         }
-        self.confirm_label = if targets.len() == 1 {
+        let Some(level) = self.guard("delete", "helm", &targets, ConfirmLevel::Plain) else {
+            return;
+        };
+        let label = if targets.len() == 1 {
             format!(
                 "Uninstall Helm release {} in {}? This deletes all its resources.",
                 targets[0].0, targets[0].1
@@ -3285,8 +3371,17 @@ impl App {
                 targets.len()
             )
         };
-        self.confirm_action = Some(ConfirmAction::HelmUninstall { targets });
-        self.mode = Mode::Confirm;
+        let name_hint = if targets.len() == 1 {
+            targets[0].0.clone()
+        } else {
+            targets.len().to_string()
+        };
+        self.begin_guarded(
+            ConfirmAction::HelmUninstall { targets },
+            label,
+            level,
+            name_hint,
+        );
     }
 
     pub(super) fn do_helm_uninstall(&mut self, targets: Vec<(String, String)>) {

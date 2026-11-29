@@ -246,6 +246,19 @@ impl App {
         plugin: crate::config::Plugin,
         inputs: std::collections::BTreeMap<String, String>,
     ) {
+        let mutating = plugin.mutating.unwrap_or(true) || plugin.network_load;
+        if mutating && self.readonly {
+            let reason = if plugin.network_load {
+                "generates network load"
+            } else {
+                "may mutate (set mutating = false to allow)"
+            };
+            self.flash_warn(&format!(
+                "read-only mode — plugin '{}' {reason}",
+                plugin.name
+            ));
+            return;
+        }
         let mode = match plugin.output.as_deref() {
             Some("popup") => PluginMode::Popup,
             Some("report") => PluginMode::Report,
@@ -469,6 +482,7 @@ impl App {
                 name: plugin.name,
                 mode,
                 timeout,
+                mutating,
             },
             label,
             level,

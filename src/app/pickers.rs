@@ -860,7 +860,7 @@ impl App {
         };
         self.prompt_label = format!("Rename context {old} to:");
         self.prompt_input = old.clone();
-        self.prompt_kind = Some(PromptKind::RenameContext { old });
+        self.arm_prompt(PromptKind::RenameContext { old });
         self.mode = Mode::Prompt;
     }
 
@@ -943,6 +943,7 @@ impl App {
         // The browser (and any helper pod it created) belongs to the context
         // being left: nothing in the new one can serve it.
         self.leave_pvc_explore();
+        self.cancel_pending_modals();
         self.bump_generation();
         self.context_switch_target = Some((self.generation, name.clone()));
         self.set_flash(format!("switching to {name}…"));
@@ -979,6 +980,8 @@ impl App {
         let previous_kind = self.kind.clone().filter(|_| self.cluster.connected);
         self.stop_notifications();
         self.context_epoch += 1;
+        self.leave_pvc_explore();
+        self.cancel_pending_modals();
         self.pending_rediscovery = None;
         self.last_rediscovery = None;
         let resolved = self.config.resolve(&name, &cluster.cluster_name);

@@ -181,7 +181,7 @@ impl App {
         self.confirm_label = format!(
             "'{context}' needs terminal input to authenticate, such as an MFA code. Run its auth plugin now?"
         );
-        self.confirm_action = Some(ConfirmAction::Authenticate { context, switch });
+        self.arm_confirm(ConfirmAction::Authenticate { context, switch });
         self.confirm_return = Mode::Table;
         self.mode = Mode::Confirm;
         true

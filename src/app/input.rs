@@ -1716,7 +1716,7 @@ impl App {
                     format!("lookback: s/m/h/d/w or tail (current: {current})")
                 };
                 self.prompt_input.clear();
-                self.prompt_kind = Some(PromptKind::LogLookback);
+                self.arm_prompt(PromptKind::LogLookback);
                 self.mode = Mode::Prompt;
                 return;
             }

@@ -856,7 +856,7 @@ impl App {
         if std::fs::symlink_metadata(&dest).is_ok() {
             self.confirm_return = Mode::PvcExplore;
             self.confirm_label = format!("{dest} already exists. Overwrite it?");
-            self.confirm_action = Some(ConfirmAction::Transfer {
+            self.arm_confirm(ConfirmAction::Transfer {
                 ns,
                 pod: mount.pod,
                 container: Some(mount.container),

@@ -24,11 +24,14 @@ Each rule matches on `contexts`, `namespaces`, `resources`, and `actions` globs
 with `namespaces` still applies to `approve` and `deny`. Rules can set `deny`
 (block the action), `confirmation` (require confirmation), and `max_bulk`
 (a row limit for one action). The gated `actions` are the destructive verbs sofka
-performs directly: `delete`, `force-delete`, `drain`, `approve` and `deny` (CSR
+performs directly: `delete` (including Helm release uninstall, matched against
+`helm`), `force-delete`, `drain`, `approve` and `deny` (CSR
 decisions, matched against `certificatesigningrequests`), `restart`, `rollback` (a
-rollout undo, matched against the workload kind), `shell` (exec),
-`debug`, `node-debug`, `transfer` (a file upload into a pod), `secret-edit`
-(saving values edited in the decoded Secret view), `prune` (an
+rollout undo matched against the workload kind, or a Helm rollback matched
+against `helm`), `shell` (`kubectl exec` and `kubectl attach`),
+`debug`, `node-debug`, `transfer` (a file upload into a pod), `edit` (`kubectl edit`
+on any resource, and decoded Secret editing), `secret-edit`
+(editing a Secret via the decoded Secret view or `kubectl edit`), `prune` (an
 Argo CD Application sync with prune, matched against `applications`), `pvc-explore`
 (creating a helper pod to mount an unmounted PVC, and the `:pvc-clean` sweep
 that deletes them - both matched against `persistentvolumeclaims`), and
@@ -88,7 +91,7 @@ reason = "Confirm the exact pod before shelling into prod."
 [[guardrails]]
 namespaces = ["kube-system"]
 actions = ["delete"]
-max_bulk = 1                     # no bulk deletes in kube-system
+max_bulk = 1 # no bulk deletes in kube-system
 ```
 
 ## Managed-resource mutation warnings

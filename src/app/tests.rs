@@ -16,6 +16,7 @@ mod dir;
 mod discovery;
 mod exec_auth;
 mod flux;
+mod guardrails_hardening;
 mod karpenter;
 mod kubeconfig;
 mod label_filter;
