@@ -155,6 +155,22 @@ pub struct Config {
     pub journal: JournalConfig,
 }
 
+impl Config {
+    /// Non-fatal validation warnings for the declarative sections of this config.
+    pub fn validation_warnings(&self) -> Vec<String> {
+        plugin_warnings(&self.plugins)
+            .into_iter()
+            .chain(bookmark_warnings(&self.bookmarks))
+            .chain(workspace_warnings(&self.workspaces))
+            .chain(guardrail_warnings(&self.guardrails))
+            .chain(forward_warnings(&self.forwards))
+            .chain(notify_warnings(&self.notify))
+            .chain(pvc_explore_warnings(&self.pvc_explore))
+            .chain(logs_warnings(&self.logs))
+            .collect()
+    }
+}
+
 /// Additional label sources for the node ROLES column.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
@@ -322,13 +338,15 @@ pub fn forward_warnings(forwards: &[Forward]) -> Vec<String> {
         if f.target.trim().is_empty() {
             warnings.push(format!("forwards.{label}: empty target"));
         }
-        if f.ports.trim().is_empty()
-            || !f
-                .ports
-                .split(':')
-                .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
-            || f.ports.split(':').count() > 2
-        {
+        let parts: Vec<&str> = f.ports.split(':').collect();
+        let valid_ports = !f.ports.is_empty()
+            && parts.len() <= 2
+            && parts.iter().all(|p| {
+                !p.is_empty()
+                    && p.bytes().all(|b| b.is_ascii_digit())
+                    && p.parse::<u16>().is_ok_and(|port| port >= 1)
+            });
+        if !valid_ports {
             warnings.push(format!(
                 "forwards.{label}: ports '{}' is not LOCAL:REMOTE (e.g. 8080:80)",
                 f.ports
@@ -1270,7 +1288,7 @@ pub struct Plugin {
 ///
 /// ```toml
 /// [[bookmarks]]
-/// key = "shift-1"
+/// key = "!"
 /// name = "Prod API failures"
 /// resource = "pods"
 /// context = "prod-eu"          # optional: switch context first
@@ -1479,24 +1497,30 @@ pub fn mouse_scroll_lines(value: Option<u16>, warnings: &mut Vec<String>) -> u16
 }
 
 /// Resolves `save_dir`: unset or blank means the temp directory, and a
-/// leading `~` expands to `$HOME`.
+/// leading `~` expands to `$HOME` (or `%USERPROFILE%` on Windows).
 pub fn save_dir(value: Option<&str>) -> Result<PathBuf, String> {
-    expand_save_dir(value, std::env::var("HOME").ok().as_deref())
+    expand_save_dir(value, home_dir().as_deref())
 }
 
-fn expand_save_dir(value: Option<&str>, home: Option<&str>) -> Result<PathBuf, String> {
+fn expand_save_dir(value: Option<&str>, home: Option<&std::ffi::OsStr>) -> Result<PathBuf, String> {
     let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) else {
         return Ok(std::env::temp_dir());
     };
     let rest = match value.strip_prefix('~') {
         Some("") => "",
-        Some(rest) if rest.starts_with('/') => &rest[1..],
+        Some(rest) if rest.starts_with('/') || rest.starts_with('\\') => {
+            rest.trim_start_matches(['/', '\\'])
+        }
         _ => return Ok(PathBuf::from(value)),
     };
     let home = home
         .filter(|h| !h.is_empty())
         .ok_or_else(|| format!("save_dir {value}: HOME is not set"))?;
-    Ok(PathBuf::from(home).join(rest))
+    let mut path = PathBuf::from(home);
+    if !rest.is_empty() {
+        path.push(rest);
+    }
+    Ok(path)
 }
 
 /// Validation warnings for guardrails: an unknown `confirmation` mode.
@@ -1834,31 +1858,53 @@ impl ConfigLoader {
         migrate: bool,
         warnings: &mut Vec<String>,
     ) -> (Config, toml::Value) {
-        let mut merged = self
+        let mut raw_base = self
             .base
             .clone()
             .unwrap_or_else(|| toml::Value::Table(toml::map::Map::new()));
         let mut overlay = toml::Value::Table(toml::map::Map::new());
         let mut migrations = Vec::new();
-        if let Some(path) = self.base_path()
-            && let Some(migration) = key_migration::prepare(&mut merged, &path, warnings)
+        let mut base_warnings = Vec::new();
+        let base_migration = self
+            .base_path()
+            .and_then(|path| key_migration::prepare(&mut raw_base, &path, &mut base_warnings));
+        let mut merged = toml::Value::Table(toml::Table::new());
+        let mut config = Config::default();
+        match merge_config(&mut merged, raw_base).and_then(|()| merged.clone().try_into::<Config>())
         {
-            migrations.push(migration);
+            Ok(cfg) => {
+                config = cfg;
+                warnings.extend(base_warnings);
+                if let Some(migration) = base_migration {
+                    migrations.push(migration);
+                }
+            }
+            Err(e) => {
+                warnings.push(format!("ignoring invalid base config: {e}"));
+                merged = toml::Value::Table(toml::Table::new());
+            }
         }
-        let mut base = toml::Value::Table(toml::Table::new());
-        if let Err(e) = merge_config(&mut base, merged) {
-            warnings.push(format!("ignoring invalid base config: {e}"));
-        }
-        let mut merged = base.clone();
 
         for path in self.dropin_paths() {
             match read_dropin(&path) {
                 Ok(Some(mut v)) => {
-                    if let Some(migration) = key_migration::prepare(&mut v, &path, warnings) {
-                        migrations.push(migration);
-                    }
-                    if let Err(e) = merge_config(&mut merged, v) {
-                        warnings.push(format!("ignoring invalid {}: {e}", path.display()));
+                    let mut layer_warnings = Vec::new();
+                    let migration = key_migration::prepare(&mut v, &path, &mut layer_warnings);
+                    let mut candidate = merged.clone();
+                    match merge_config(&mut candidate, v)
+                        .and_then(|()| candidate.clone().try_into::<Config>())
+                    {
+                        Ok(next_config) => {
+                            merged = candidate;
+                            config = next_config;
+                            warnings.extend(layer_warnings);
+                            if let Some(migration) = migration {
+                                migrations.push(migration);
+                            }
+                        }
+                        Err(e) => {
+                            warnings.push(format!("ignoring invalid {}: {e}", path.display()));
+                        }
                     }
                 }
                 Ok(None) => {}
@@ -1869,13 +1915,23 @@ impl ConfigLoader {
         for path in self.override_paths(context, cluster) {
             match read_value(&path) {
                 Ok(Some(mut v)) => {
-                    if let Some(migration) = key_migration::prepare(&mut v, &path, warnings) {
-                        migrations.push(migration);
-                    }
-                    match merge_config(&mut merged, v.clone()) {
-                        Ok(()) => merge(&mut overlay, v),
+                    let mut layer_warnings = Vec::new();
+                    let migration = key_migration::prepare(&mut v, &path, &mut layer_warnings);
+                    let mut candidate = merged.clone();
+                    match merge_config(&mut candidate, v.clone())
+                        .and_then(|()| candidate.clone().try_into::<Config>())
+                    {
+                        Ok(next_config) => {
+                            merged = candidate;
+                            config = next_config;
+                            merge(&mut overlay, v);
+                            warnings.extend(layer_warnings);
+                            if let Some(migration) = migration {
+                                migrations.push(migration);
+                            }
+                        }
                         Err(e) => {
-                            warnings.push(format!("ignoring invalid {}: {e}", path.display()))
+                            warnings.push(format!("ignoring invalid {}: {e}", path.display()));
                         }
                     }
                 }
@@ -1884,18 +1940,10 @@ impl ConfigLoader {
             }
         }
 
-        // A type mismatch introduced by an override drops back to the base
-        // config (validated at load time) rather than losing everything.
-        let mut valid_config = true;
-        let config: Config = merged.try_into().unwrap_or_else(|e| {
-            valid_config = false;
-            warnings.push(format!("ignoring drop-in and cluster overrides: {e}"));
-            base.try_into().unwrap_or_default()
-        });
         if migrate && !migrations.is_empty() {
             key_migration::finish(
                 migrations,
-                valid_config && crate::keymap::Keymap::compile(&config.keys).is_ok(),
+                crate::keymap::Keymap::compile(&config.keys).is_ok(),
                 warnings,
             );
         }
@@ -2092,7 +2140,7 @@ pub fn merge_layers(layers: impl IntoIterator<Item = toml::Value>) -> toml::Valu
     let mut merged = toml::Value::Table(toml::Table::new());
     for layer in layers {
         let mut next = merged.clone();
-        if merge_config(&mut next, layer).is_ok() {
+        if merge_config(&mut next, layer).is_ok() && next.clone().try_into::<Config>().is_ok() {
             merged = next;
         }
     }
@@ -2137,15 +2185,24 @@ fn config_dir() -> Option<PathBuf> {
 }
 
 pub(crate) fn home_dir() -> Option<std::ffi::OsString> {
-    std::env::var_os("HOME")
-        .filter(|path| !path.is_empty())
-        .or_else(|| {
-            if cfg!(windows) {
-                std::env::var_os("USERPROFILE").filter(|path| !path.is_empty())
-            } else {
-                None
-            }
-        })
+    home_dir_from(
+        std::env::var_os("HOME"),
+        std::env::var_os("USERPROFILE"),
+        cfg!(windows),
+    )
+}
+
+fn home_dir_from(
+    home: Option<std::ffi::OsString>,
+    userprofile: Option<std::ffi::OsString>,
+    windows: bool,
+) -> Option<std::ffi::OsString> {
+    home.filter(|path| !path.is_empty()).or_else(|| {
+        windows
+            .then_some(userprofile)
+            .flatten()
+            .filter(|path| !path.is_empty())
+    })
 }
 
 /// Empty is not a setting. An exported `XDG_CONFIG_HOME=""` otherwise resolves
@@ -2171,7 +2228,7 @@ mod tests {
 
     #[test]
     fn save_dir_defaults_to_temp_and_expands_home() {
-        let home = Some("/home/me");
+        let home = Some(std::ffi::OsStr::new("/home/me"));
         assert_eq!(expand_save_dir(None, home), Ok(std::env::temp_dir()));
         assert_eq!(expand_save_dir(Some("  "), home), Ok(std::env::temp_dir()));
         assert_eq!(
@@ -2179,8 +2236,30 @@ mod tests {
             Ok(PathBuf::from("/home/me"))
         );
         assert_eq!(
+            expand_save_dir(Some("~/"), home),
+            Ok(PathBuf::from("/home/me"))
+        );
+        assert_eq!(
+            expand_save_dir(Some(r"~\"), home),
+            Ok(PathBuf::from("/home/me"))
+        );
+        assert_eq!(
             expand_save_dir(Some("~/k8s/dumps"), home),
             Ok(PathBuf::from("/home/me/k8s/dumps"))
+        );
+        assert_eq!(
+            expand_save_dir(
+                Some(r"~\k8s\dumps"),
+                Some(std::ffi::OsStr::new(r"C:\Users\me"))
+            ),
+            Ok(PathBuf::from(r"C:\Users\me").join(r"k8s\dumps"))
+        );
+        assert_eq!(
+            expand_save_dir(
+                Some("~/k8s/dumps"),
+                Some(std::ffi::OsStr::new(r"C:\Users\me"))
+            ),
+            Ok(PathBuf::from(r"C:\Users\me").join("k8s/dumps"))
         );
         assert_eq!(
             expand_save_dir(Some("/srv/dumps"), home),
@@ -2190,15 +2269,71 @@ mod tests {
             expand_save_dir(Some("~other/dumps"), home),
             Ok(PathBuf::from("~other/dumps"))
         );
+        assert_eq!(
+            expand_save_dir(Some(r"~other\dumps"), home),
+            Ok(PathBuf::from(r"~other\dumps"))
+        );
         assert!(
             expand_save_dir(Some("~/dumps"), None)
                 .unwrap_err()
                 .contains("HOME is not set")
         );
+        assert_eq!(
+            home_dir_from(None, Some(std::ffi::OsString::from(r"C:\Users\me")), true),
+            Some(std::ffi::OsString::from(r"C:\Users\me"))
+        );
+        assert_eq!(
+            home_dir_from(None, Some(std::ffi::OsString::from(r"C:\Users\me")), false),
+            None
+        );
         let toml: Config = toml::from_str("save_dir = \"~/dumps\"").unwrap();
         let yaml: Config = serde_yaml::from_str("save_dir: ~/dumps\n").unwrap();
         assert_eq!(toml.save_dir.as_deref(), Some("~/dumps"));
         assert_eq!(yaml.save_dir.as_deref(), Some("~/dumps"));
+    }
+
+    #[test]
+    fn forward_warnings_validates_port_bounds() {
+        let mk = |name: &str, ports: &str| Forward {
+            name: name.into(),
+            target: "svc/api".into(),
+            namespace: "default".into(),
+            ports: ports.into(),
+            autostart: false,
+            contexts: Vec::new(),
+        };
+        for valid in ["80", "8080:80", "1:65535"] {
+            assert!(
+                forward_warnings(&[mk("ok", valid)]).is_empty(),
+                "expected valid ports: {valid:?}"
+            );
+        }
+        for invalid in [
+            "",
+            "   ",
+            " 8080:443 ",
+            " 8080 : 80 ",
+            "0",
+            "0:80",
+            "80:0",
+            "65536:80",
+            "80:65536",
+            "999999999:0",
+            "+80:80",
+            "abc:80",
+            "80:abc",
+            ":80",
+            "80:",
+            "80:80:80",
+        ] {
+            let warns = forward_warnings(&[mk("bad", invalid)]);
+            assert_eq!(
+                warns.len(),
+                1,
+                "expected warning for {invalid:?}: {warns:?}"
+            );
+            assert!(warns[0].contains("not LOCAL:REMOTE"), "{warns:?}");
+        }
     }
 
     #[test]
@@ -2418,7 +2553,7 @@ mod tests {
         let cfg: Config = toml::from_str(
             r#"
             [[bookmarks]]
-            key = "shift-1"
+            key = "!"
             name = "Prod API failures"
             resource = "pods"
             context = "prod-eu"
@@ -3312,9 +3447,10 @@ bookmarks = []
         };
         assert_eq!(shown("admin"), ("prod admin", Some("red")));
         assert_eq!(shown("view"), ("prod", Some("red")));
-        assert!(
-            !badges.contains_key("broken"),
-            "an invalid override drops every override, as in resolve"
+        assert_eq!(
+            shown("broken"),
+            ("prod", Some("red")),
+            "an invalid context override is skipped without dropping earlier layers"
         );
         assert_eq!(shown("dev"), ("everywhere", Some("blue")));
         for (context, cluster) in &contexts {
@@ -3326,5 +3462,84 @@ bookmarks = []
             assert_eq!(badge.as_ref(), badges.get(context), "{context}");
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn invalid_context_override_keeps_dropins_and_cluster_safety_without_leaking_skin() {
+        let dir =
+            std::env::temp_dir().join(format!("sofka-cfg-incremental-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dropin_dir = dir.join("conf.d");
+        let cluster_dir = dir.join("clusters").join("prod");
+        let context_dir = cluster_dir.join("admin");
+        std::fs::create_dir_all(&dropin_dir).unwrap();
+        std::fs::create_dir_all(&context_dir).unwrap();
+
+        std::fs::write(
+            dir.join("config.toml"),
+            "default_namespace = \"base\"\nreadonly = false\n[skin]\nname = \"catppuccin-mocha\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dropin_dir.join("10-safety.toml"),
+            "[aliases]\nks = \"kustomizations\"\n[[guardrails]]\nactions = [\"delete\"]\ndeny = true\n",
+        )
+        .unwrap();
+        std::fs::write(
+            cluster_dir.join("config.toml"),
+            "readonly = true\n[skin]\nname = \"gruvbox-dark\"\n",
+        )
+        .unwrap();
+        let bad_context = context_dir.join("config.toml");
+        let bad_text =
+            "readonly = \"yes\"\n[skin]\nname = \"nord\"\n[keys]\npalette_next = \"ctrl-n\"\n";
+        std::fs::write(&bad_context, bad_text).unwrap();
+
+        let loader = ConfigLoader {
+            dir: Some(dir.clone()),
+            ..Default::default()
+        }
+        .reload()
+        .unwrap();
+        let resolved = loader.resolve("admin", "prod");
+
+        assert!(
+            resolved.config.readonly,
+            "cluster readonly=true must survive a bad context override"
+        );
+        assert_eq!(
+            resolved.config.guardrails.len(),
+            1,
+            "drop-in guardrails must survive a bad context override"
+        );
+        assert!(resolved.config.guardrails[0].deny);
+        assert_eq!(
+            resolved.config.aliases.get("ks").map(String::as_str),
+            Some("kustomizations")
+        );
+        assert_eq!(
+            resolved.skin_override.as_deref(),
+            Some("gruvbox-dark"),
+            "rejected override must not leak its [skin].name into overlay"
+        );
+        assert_eq!(
+            resolved.warnings.len(),
+            1,
+            "expected a single warning naming the bad override: {:?}",
+            resolved.warnings
+        );
+        assert!(
+            resolved.warnings[0].contains(&bad_context.display().to_string()),
+            "{:?}",
+            resolved.warnings
+        );
+        assert_eq!(
+            std::fs::read_to_string(&bad_context).unwrap(),
+            bad_text,
+            "rejected override must not be migrated on disk"
+        );
+        assert!(!context_dir.join("config.toml.bak").exists());
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

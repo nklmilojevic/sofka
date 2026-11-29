@@ -1810,6 +1810,159 @@ impl App {
         crate::theme::set(palette);
         self.active_skin = Some(name);
     }
+}
+
+/// Which lifecycle event is applying a resolved configuration to [`App`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigApplyMode {
+    Startup,
+    Reload,
+    ContextSwitch,
+}
+
+/// Warnings collected while applying a [`crate::config::Resolved`] config.
+#[derive(Debug, Default)]
+pub struct AppliedConfig {
+    pub warnings: Vec<String>,
+    pub view_warnings: Vec<String>,
+}
+
+impl App {
+    /// Apply a resolved configuration to [`App`]. Shared across startup,
+    /// `:reload`, and `:ctx` switches so all three paths stay in sync; `mode`
+    /// gates only intentional lifecycle differences (startup-only session
+    /// toggles and journal setup, skin precedence, and layout pruning).
+    pub fn apply_config(
+        &mut self,
+        resolved: crate::config::Resolved,
+        mode: ConfigApplyMode,
+    ) -> AppliedConfig {
+        let cfg = resolved.config;
+        let mut warnings = resolved.warnings;
+
+        if matches!(mode, ConfigApplyMode::Startup) {
+            if let Err(error) = self.journal.configure(&cfg.journal) {
+                warnings.push(error);
+            }
+            self.compact = cfg.compact_mode;
+            self.detail.wrap = cfg.detail_wrap;
+            self.rbac.rule_list = cfg.rbac_rule_list;
+            self.mouse_enabled = cfg.mouse.unwrap_or(false);
+        }
+
+        self.mouse_scroll_lines =
+            crate::config::mouse_scroll_lines(cfg.mouse_scroll_lines, &mut warnings);
+        warnings.extend(cfg.validation_warnings());
+
+        self.user_aliases = cfg.aliases;
+        self.namespace_favorites = cfg.favorite_namespaces;
+        self.remember_sort = cfg.remember_sort.unwrap_or(true);
+        self.hide_header = cfg.hide_header;
+        self.terminal_title = cfg.terminal_title.unwrap_or(true);
+        self.update_check = cfg.update_check.unwrap_or(true);
+        self.save_dir = cfg.save_dir;
+        self.plugins = cfg.plugins;
+        self.bookmarks = cfg.bookmarks;
+        self.workspaces = cfg.workspaces;
+        self.guardrails = cfg.guardrails;
+        self.debug = cfg.debug;
+        self.bundle_cfg = cfg.bundle;
+        self.pvc_cfg = cfg.pvc_explore;
+        let logs_fullscreen = cfg.logs.fullscreen;
+        self.apply_logs_config(cfg.logs);
+        if matches!(mode, ConfigApplyMode::Startup) {
+            // Seed the session toggle once; later `F` presses (and per-context
+            // config reloads) don't fight the user's in-session choice.
+            self.logs.fullscreen = logs_fullscreen;
+        }
+        self.fleet_cfg = cfg.fleet;
+        // Running forwards keep running; config updates only refresh saved definitions.
+        self.forwards_cfg = cfg.forwards;
+        self.notify_cfg = cfg.notify;
+
+        warnings.extend(self.configure_keys(&cfg.keys));
+
+        let (views, view_warnings) = crate::views::compile(&cfg.views);
+        self.user_views = views;
+        warnings.extend(view_warnings.iter().cloned());
+        if !matches!(mode, ConfigApplyMode::Startup) {
+            warnings.extend(self.prune_layouts());
+        }
+
+        let (thresholds, threshold_warnings) = crate::thresholds::compile(&cfg.thresholds);
+        self.thresholds = thresholds;
+        warnings.extend(threshold_warnings);
+
+        let (node_roles, role_warnings) = cfg.node_roles.compile();
+        self.node_roles = Arc::new(node_roles);
+        warnings.extend(role_warnings);
+
+        let (log_provider, provider_warnings) =
+            crate::providers::compile(cfg.providers.logs.as_ref());
+        self.log_provider = log_provider;
+        warnings.extend(provider_warnings);
+
+        let (log_link, link_warnings) = crate::providers::compile_link(cfg.providers.logs.as_ref());
+        self.log_link = log_link;
+        self.log_provider_configured = cfg.providers.logs.is_some();
+        warnings.extend(link_warnings);
+
+        let (metrics_provider, metrics_warnings) =
+            crate::providers::compile_metrics(cfg.providers.metrics.as_ref());
+        self.metrics_provider = metrics_provider;
+        warnings.extend(metrics_warnings);
+
+        self.skin_colors = cfg.skin.colors;
+        self.readonly = self.readonly_override.unwrap_or(cfg.readonly);
+        let (badge, badge_warnings) = cfg.context_badge.compile();
+        self.context_badge = badge;
+        warnings.extend(badge_warnings);
+        self.configure_native_describe(cfg.experimental.native_describe);
+
+        self.cluster.set_user_aliases(&self.user_aliases);
+        if matches!(mode, ConfigApplyMode::Reload) && self.api_resources_active() {
+            self.populate_api_resources_store();
+        }
+
+        crate::theme::set_background(cfg.skin.background);
+        crate::theme::set_cursor_style(crate::theme::resolve_cursor_style(
+            cfg.skin.cursor.as_deref(),
+        ));
+        if matches!(mode, ConfigApplyMode::Reload)
+            // The skin named by the base config (if any) becomes the session skin
+            // again — a reload is an explicit "use what the files say now". With
+            // none configured, the current session skin (auto-detected or the last
+            // `:skin` choice) stays put.
+            && let Some(name) = self.config.resolve_read_only("", "").config.skin.name
+        {
+            self.session_skin = Some(name);
+        }
+        let skin_name = match mode {
+            ConfigApplyMode::Startup => resolved
+                .skin_override
+                .as_deref()
+                .or(self.active_skin.as_deref())
+                .or(self.session_skin.as_deref())
+                .or(cfg.skin.name.as_deref()),
+            ConfigApplyMode::Reload | ConfigApplyMode::ContextSwitch => resolved
+                .skin_override
+                .as_deref()
+                .or(self.session_skin.as_deref()),
+        };
+        warnings.extend(crate::theme::validate_skin(skin_name, &self.skin_colors));
+        warnings.extend(crate::theme::validate_cursor_style(
+            cfg.skin.cursor.as_deref(),
+        ));
+        if !matches!(mode, ConfigApplyMode::Startup) {
+            self.apply_context_skin(resolved.skin_override);
+        }
+
+        self.config_warnings = warnings.clone();
+        AppliedConfig {
+            warnings,
+            view_warnings,
+        }
+    }
 
     /// `:reload` — re-read the configuration from disk and apply it live:
     /// aliases, plugins, custom views, the log provider, skin (+ per-swatch overrides),
@@ -1832,94 +1985,7 @@ impl App {
         let resolved = self
             .config
             .resolve(&self.cluster.context, &self.cluster.cluster_name);
-        let mut warnings = resolved.warnings;
-        self.user_aliases = resolved.config.aliases;
-        self.namespace_favorites = resolved.config.favorite_namespaces;
-        self.remember_sort = resolved.config.remember_sort.unwrap_or(true);
-        self.mouse_scroll_lines =
-            crate::config::mouse_scroll_lines(resolved.config.mouse_scroll_lines, &mut warnings);
-        self.hide_header = resolved.config.hide_header;
-        self.terminal_title = resolved.config.terminal_title.unwrap_or(true);
-        self.update_check = resolved.config.update_check.unwrap_or(true);
-        self.save_dir = resolved.config.save_dir;
-        self.plugins = resolved.config.plugins;
-        self.bookmarks = resolved.config.bookmarks;
-        self.workspaces = resolved.config.workspaces;
-        self.guardrails = resolved.config.guardrails;
-        self.debug = resolved.config.debug;
-        self.bundle_cfg = resolved.config.bundle;
-        self.pvc_cfg = resolved.config.pvc_explore;
-        self.apply_logs_config(resolved.config.logs);
-        self.fleet_cfg = resolved.config.fleet;
-        // Running forwards keep running; :reload only refreshes what's saved.
-        self.forwards_cfg = resolved.config.forwards;
-        self.notify_cfg = resolved.config.notify;
-        warnings.extend(crate::config::plugin_warnings(&self.plugins));
-        warnings.extend(crate::config::bookmark_warnings(&self.bookmarks));
-        warnings.extend(crate::config::workspace_warnings(&self.workspaces));
-        warnings.extend(crate::config::guardrail_warnings(&self.guardrails));
-        warnings.extend(crate::config::forward_warnings(&self.forwards_cfg));
-        warnings.extend(crate::config::notify_warnings(&self.notify_cfg));
-        warnings.extend(crate::config::pvc_explore_warnings(&self.pvc_cfg));
-        warnings.extend(crate::config::logs_warnings(&self.logs_cfg));
-        warnings.extend(self.configure_keys(&resolved.config.keys));
-        let (views, view_warnings) = crate::views::compile(&resolved.config.views);
-        self.user_views = views;
-        warnings.extend(view_warnings);
-        warnings.extend(self.prune_layouts());
-        let (thresholds, threshold_warnings) =
-            crate::thresholds::compile(&resolved.config.thresholds);
-        self.thresholds = thresholds;
-        let (node_roles, role_warnings) = resolved.config.node_roles.compile();
-        self.node_roles = Arc::new(node_roles);
-        warnings.extend(role_warnings);
-        warnings.extend(threshold_warnings);
-        let (log_provider, provider_warnings) =
-            crate::providers::compile(resolved.config.providers.logs.as_ref());
-        self.log_provider = log_provider;
-        warnings.extend(provider_warnings);
-        let (log_link, link_warnings) =
-            crate::providers::compile_link(resolved.config.providers.logs.as_ref());
-        self.log_link = log_link;
-        self.log_provider_configured = resolved.config.providers.logs.is_some();
-        warnings.extend(link_warnings);
-        let (metrics_provider, metrics_warnings) =
-            crate::providers::compile_metrics(resolved.config.providers.metrics.as_ref());
-        self.metrics_provider = metrics_provider;
-        warnings.extend(metrics_warnings);
-        self.skin_colors = resolved.config.skin.colors;
-        self.readonly = self.readonly_override.unwrap_or(resolved.config.readonly);
-        let (badge, badge_warnings) = resolved.config.context_badge.compile();
-        self.context_badge = badge;
-        warnings.extend(badge_warnings);
-        self.configure_native_describe(resolved.config.experimental.native_describe);
-        self.cluster.add_aliases(&self.user_aliases);
-        if self.api_resources_active() {
-            self.populate_api_resources_store();
-        }
-        crate::theme::set_background(resolved.config.skin.background);
-        crate::theme::set_cursor_style(crate::theme::resolve_cursor_style(
-            resolved.config.skin.cursor.as_deref(),
-        ));
-        // The skin named by the base config (if any) becomes the session skin
-        // again — a reload is an explicit "use what the files say now". With
-        // none configured, the current session skin (auto-detected or the last
-        // `:skin` choice) stays put.
-        if let Some(name) = self.config.resolve("", "").config.skin.name {
-            self.session_skin = Some(name);
-        }
-        warnings.extend(crate::theme::validate_skin(
-            resolved
-                .skin_override
-                .as_deref()
-                .or(self.session_skin.as_deref()),
-            &self.skin_colors,
-        ));
-        warnings.extend(crate::theme::validate_cursor_style(
-            resolved.config.skin.cursor.as_deref(),
-        ));
-        self.apply_context_skin(resolved.skin_override);
-        self.config_warnings = warnings;
+        self.apply_config(resolved, ConfigApplyMode::Reload);
         self.refresh_view_spec();
         self.apply_view_sort();
         if self.config_warnings.is_empty() {

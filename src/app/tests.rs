@@ -9,6 +9,7 @@ use tokio::sync::mpsc::{self, Receiver};
 mod api_resources;
 #[cfg(unix)]
 mod clipboard;
+mod config_apply;
 mod context_badge;
 mod credentials;
 mod delete;

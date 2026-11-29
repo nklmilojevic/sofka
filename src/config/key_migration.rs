@@ -168,6 +168,10 @@ fn failure(path: &Path, error: &str) -> String {
 
 impl Migration {
     fn save(&self) -> io::Result<PathBuf> {
+        self.save_with(|| Ok(()))
+    }
+
+    fn save_with(&self, before_rename: impl FnOnce() -> io::Result<()>) -> io::Result<PathBuf> {
         let metadata = fs::symlink_metadata(&self.path)?;
         if !metadata.is_file() || metadata.permissions().readonly() {
             return Err(io::Error::other("config is read-only or a symlink"));
@@ -192,27 +196,39 @@ impl Migration {
                 format!("cannot create backup {}: {e}", backup.display()),
             )
         })?;
-        if let Err(e) = backup_file
+        let backup_written = backup_file
             .write_all(self.original.as_bytes())
             .and_then(|_| backup_file.sync_all())
-            .and_then(|_| backup_file.set_permissions(metadata.permissions()))
-        {
+            .and_then(|_| backup_file.set_permissions(metadata.permissions()));
+        drop(backup_file);
+        if let Err(e) = backup_written {
             let _ = fs::remove_file(&backup);
             return Err(e);
         }
         let temporary = self
             .path
             .with_extension(format!("{extension}.migration.tmp"));
-        let mut file = options.open(&temporary)?;
-        let saved = (|| {
+        let mut file = match options.open(&temporary) {
+            Ok(file) => file,
+            Err(e) => {
+                let _ = fs::remove_file(&backup);
+                return Err(e);
+            }
+        };
+        let written = (|| {
             file.write_all(self.updated.as_bytes())?;
             file.set_permissions(metadata.permissions())?;
-            file.sync_all()?;
+            file.sync_all()
+        })();
+        drop(file);
+        let saved = written.and_then(|()| {
+            before_rename()?;
             self.check_source()?;
             fs::rename(&temporary, &self.path)
-        })();
+        });
         if saved.is_err() {
             let _ = fs::remove_file(&temporary);
+            let _ = fs::remove_file(&backup);
         }
         saved.map(|_| backup)
     }
@@ -289,6 +305,27 @@ mod tests {
             assert!(migration.save().is_err());
             assert_eq!(fs::read_to_string(&temporary).unwrap(), "another migration");
             assert_eq!(fs::read_to_string(&path).unwrap(), migration.original);
+            assert!(
+                !backup.exists(),
+                "failed temporary creation must roll back the new backup"
+            );
+            fs::remove_file(&temporary).unwrap();
+
+            assert!(
+                migration
+                    .save_with(|| Err(io::Error::other("injected failure before rename")))
+                    .is_err()
+            );
+            assert!(!temporary.exists());
+            assert!(
+                !backup.exists(),
+                "failed write/rename must roll back the backup so a retry can succeed"
+            );
+            assert_eq!(fs::read_to_string(&path).unwrap(), migration.original);
+
+            let saved_backup = migration.save().unwrap();
+            assert_eq!(saved_backup, backup);
+            assert_eq!(fs::read_to_string(&path).unwrap(), migration.updated);
             assert_eq!(fs::read_to_string(&backup).unwrap(), migration.original);
             fs::remove_dir_all(dir).unwrap();
         }

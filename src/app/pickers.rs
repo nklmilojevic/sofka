@@ -972,7 +972,7 @@ impl App {
     /// Install a freshly-connected cluster from a context switch. Config is
     /// re-resolved so per-cluster/per-context overrides (aliases, plugins,
     /// skin, defaults) follow the new context.
-    pub(super) fn apply_context_switch(&mut self, name: String, mut cluster: Box<Cluster>) {
+    pub(super) fn apply_context_switch(&mut self, name: String, cluster: Box<Cluster>) {
         self.ctx_reload = false;
         // The new client's watches start on fresh connections.
         self.resume_pending = None;
@@ -984,79 +984,33 @@ impl App {
         self.cancel_pending_modals();
         self.pending_rediscovery = None;
         self.last_rediscovery = None;
-        let resolved = self.config.resolve(&name, &cluster.cluster_name);
-        self.user_aliases = resolved.config.aliases;
-        self.namespace_favorites = resolved.config.favorite_namespaces;
-        self.remember_sort = resolved.config.remember_sort.unwrap_or(true);
-        self.hide_header = resolved.config.hide_header;
-        self.terminal_title = resolved.config.terminal_title.unwrap_or(true);
-        self.update_check = resolved.config.update_check.unwrap_or(true);
-        self.save_dir = resolved.config.save_dir;
-        self.plugins = resolved.config.plugins;
-        self.bookmarks = resolved.config.bookmarks;
-        self.workspaces = resolved.config.workspaces;
-        self.guardrails = resolved.config.guardrails;
-        self.debug = resolved.config.debug;
-        self.bundle_cfg = resolved.config.bundle;
-        self.pvc_cfg = resolved.config.pvc_explore;
-        self.apply_logs_config(resolved.config.logs);
-        self.fleet_cfg = resolved.config.fleet;
         // Tracked debuggers belong to the previous cluster/context.
         self.launched_node_debuggers.clear();
-        let mut plugin_warnings = crate::config::plugin_warnings(&self.plugins);
-        self.mouse_scroll_lines = crate::config::mouse_scroll_lines(
-            resolved.config.mouse_scroll_lines,
-            &mut plugin_warnings,
-        );
-        plugin_warnings.extend(crate::config::bookmark_warnings(&self.bookmarks));
-        plugin_warnings.extend(crate::config::workspace_warnings(&self.workspaces));
-        plugin_warnings.extend(crate::config::guardrail_warnings(&self.guardrails));
-        plugin_warnings.extend(crate::config::pvc_explore_warnings(&self.pvc_cfg));
-        plugin_warnings.extend(crate::config::logs_warnings(&self.logs_cfg));
-        let (views, view_warnings) = crate::views::compile(&resolved.config.views);
-        self.user_views = views;
-        let (thresholds, threshold_warnings) =
-            crate::thresholds::compile(&resolved.config.thresholds);
-        self.thresholds = thresholds;
-        let (node_roles, role_warnings) = resolved.config.node_roles.compile();
-        self.node_roles = Arc::new(node_roles);
-        plugin_warnings.extend(role_warnings);
-        let (log_provider, mut provider_warnings) =
-            crate::providers::compile(resolved.config.providers.logs.as_ref());
-        self.log_provider = log_provider;
-        let (log_link, link_warnings) =
-            crate::providers::compile_link(resolved.config.providers.logs.as_ref());
-        self.log_link = log_link;
-        self.log_provider_configured = resolved.config.providers.logs.is_some();
-        provider_warnings.extend(link_warnings);
-        let (metrics_provider, _mw) =
-            crate::providers::compile_metrics(resolved.config.providers.metrics.as_ref());
-        self.metrics_provider = metrics_provider;
         // Printer-column fallbacks came from the old cluster's CRDs.
         self.crd_views.clear();
         // Cached view snapshots hold the old cluster's resources.
         self.clear_view_cache();
         // The timeline recorded the old cluster's objects.
         self.timeline.clear();
-        self.skin_colors = resolved.config.skin.colors;
-        self.readonly = self.readonly_override.unwrap_or(resolved.config.readonly);
-        let (badge, badge_warnings) = resolved.config.context_badge.compile();
-        self.context_badge = badge;
-        plugin_warnings.extend(badge_warnings);
-        self.configure_native_describe(resolved.config.experimental.native_describe);
-        cluster.add_aliases(&self.user_aliases);
         self.bump_generation();
+
+        let resolved = self.config.resolve(&name, &cluster.cluster_name);
+        let prefer_context_namespace = resolved.config.prefer_context_namespace;
+        let default_namespace = resolved.config.default_namespace.clone();
+        let default_resource = resolved.config.default_resource.clone();
+
         self.namespace = crate::nsmem::resolve_namespace(
             self.launch_namespace.take(),
-            resolved.config.prefer_context_namespace,
+            prefer_context_namespace,
             cluster.context_namespace.as_deref(),
             self.namespace_memory.get(&cluster.context),
-            resolved.config.default_namespace.as_deref(),
+            default_namespace.as_deref(),
             &cluster.default_namespace,
         );
         self.cluster = *cluster;
-        self.prune_layouts();
-        plugin_warnings.extend(self.configure_keys(&resolved.config.keys));
+
+        let applied = self.apply_config(resolved, ConfigApplyMode::ContextSwitch);
+
         self.stack.clear();
         // View history references the old cluster's kinds and namespaces.
         self.history.clear();
@@ -1075,29 +1029,9 @@ impl App {
         // Permissions differ per cluster — drop the old allow-list.
         self.rbac_allowed = None;
         self.last_rbac_ns = None;
-        crate::theme::set_background(resolved.config.skin.background);
-        crate::theme::set_cursor_style(crate::theme::resolve_cursor_style(
-            resolved.config.skin.cursor.as_deref(),
-        ));
-        plugin_warnings.extend(crate::theme::validate_cursor_style(
-            resolved.config.skin.cursor.as_deref(),
-        ));
-        self.apply_context_skin(resolved.skin_override);
         self.flash = format!("context: {name}");
         self.flash_err = false;
-        let first_warning = resolved
-            .warnings
-            .first()
-            .or(view_warnings.first())
-            .or(plugin_warnings.first())
-            .or(threshold_warnings.first())
-            .or(provider_warnings.first())
-            .cloned();
-        // Keep `:config` in sync with the layers just resolved for this context.
-        self.config_warnings = resolved.warnings;
-        self.config_warnings.extend(view_warnings);
-        self.config_warnings.extend(plugin_warnings);
-        self.config_warnings.extend(threshold_warnings);
+        let first_warning = applied.warnings.first().cloned();
         // Explicit destinations take priority over the previous resource type.
         if let Some(jump) = self.pending_argocd_target.take() {
             self.open_remote_managed_resource(jump, &name);
@@ -1117,11 +1051,7 @@ impl App {
                 })
             });
             let fallback = retained.is_none();
-            let default = resolved
-                .config
-                .default_resource
-                .as_deref()
-                .unwrap_or("pods");
+            let default = default_resource.as_deref().unwrap_or("pods");
             let kind = retained
                 .or_else(|| self.cluster.resolve(default))
                 .or_else(|| self.cluster.resolve("pods"));
@@ -1151,11 +1081,9 @@ impl App {
             }
         }
         self.flash_discovery_warnings();
-        // Saved forwards for the new context. Running ones from the previous
-        // context are deliberately left alone (kubectl pinned their context
-        // at spawn); autostart only adds what's missing here.
-        self.forwards_cfg = resolved.config.forwards;
-        self.notify_cfg = resolved.config.notify;
+        // Running forwards from the previous context are deliberately left
+        // alone (kubectl pinned their context at spawn); autostart only adds
+        // what's missing here.
         self.start_autostart_forwards();
     }
 }

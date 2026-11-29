@@ -12,8 +12,7 @@ Keep only one config file at each level: base, cluster, and context. If more
 than one supported file exists at a level, sofka reports a conflict. At
 startup, an invalid or conflicting base config uses defaults. A failed base
 reload keeps the previous config. Conflicting or invalid override files are
-skipped with warnings. A type error in the merged overrides uses the base
-config, as with TOML.
+skipped with warnings, keeping earlier layers intact.
 
 Legacy palette keys are automatically moved to `keys.command`, with the
 original file saved with a `.bak` suffix, such as `config.yaml.bak`. If the

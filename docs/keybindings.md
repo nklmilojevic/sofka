@@ -202,8 +202,9 @@ Use the same syntax as [plugin bindings](plugins.md):
 
 Letters without Ctrl are case-sensitive. `shift-g` and `G` are equivalent.
 Ctrl-letter matching ignores letter case because terminals commonly send a
-lowercase letter. `shift-tab` and `backtab` are equivalent. For shifted
-punctuation, bind the resulting character, such as `_`, rather than `shift--`.
+lowercase letter; `ctrl-shift-a` requires the Shift modifier. `shift-tab` and
+`backtab` are equivalent. For shifted digits or punctuation, bind the resulting
+character, such as `!` or `_`, rather than `shift-1` or `shift--`.
 
 Some terminals send the same event for different physical key combinations.
 For example, Ctrl+I may arrive as Tab and Ctrl+M as Enter. Bind the event that
