@@ -76,35 +76,66 @@ fn matches_states(pod: &DynamicObject, wanted: &[&str]) -> bool {
     if pod.metadata.deletion_timestamp.is_some() || running(pod) {
         return false;
     }
-    let mut waiting = None;
-    let mut terminated = None;
+    let mut has_waiting = false;
+    let mut waiting = Vec::new();
+    let mut terminated = Vec::new();
     if let Some(statuses) = pod
         .data
         .pointer("/status/containerStatuses")
         .and_then(Value::as_array)
     {
         for status in statuses {
-            if let Some(reason) = status
-                .pointer("/state/waiting/reason")
-                .and_then(Value::as_str)
-                && (reason != "ContainerCreating" || waiting.is_none())
-            {
-                waiting = Some(reason);
+            if let Some(state) = status.pointer("/state/waiting") {
+                has_waiting = true;
+                if let Some(reason) = state
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .filter(|r| !r.is_empty())
+                {
+                    waiting.push(reason);
+                }
             }
             if let Some(reason) = status
                 .pointer("/state/terminated/reason")
                 .and_then(Value::as_str)
-                && reason != "Completed"
+                .filter(|r| !r.is_empty() && *r != "Completed")
             {
-                terminated = Some(reason);
+                terminated.push(reason);
             }
         }
     }
-    let category = waiting
-        .or(terminated)
-        .or_else(|| pod.data.pointer("/status/phase").and_then(Value::as_str))
+    if has_waiting {
+        return waiting.iter().any(|r| wanted.contains(r));
+    }
+    if !terminated.is_empty() {
+        return terminated.iter().any(|r| wanted.contains(r));
+    }
+    let phase = pod
+        .data
+        .pointer("/status/phase")
+        .and_then(Value::as_str)
         .unwrap_or("Unknown");
-    wanted.contains(&category)
+    wanted.contains(&phase)
+}
+
+fn parse_dry_run(value: Option<&Value>) -> Result<bool> {
+    match value {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(Value::String(s)) => match s.as_str() {
+            "true" => Ok(true),
+            "false" | "" => Ok(false),
+            other => anyhow::bail!("unknown dry_run value '{other}' (expected true or false)"),
+        },
+        Some(other) => {
+            anyhow::bail!("invalid dry_run value {other} (expected boolean or string)")
+        }
+    }
+}
+
+enum GuardBlock {
+    Deny(String),
+    MaxBulk { count: usize, max: usize },
 }
 
 struct Target {
@@ -164,7 +195,7 @@ async fn sanitize(
         .and_then(Value::as_str)
         .unwrap_or("terminal");
     let wanted = wanted(states).with_context(|| format!("unknown states value '{states}'"))?;
-    let dry_run = inputs.get("dry_run").and_then(Value::as_str) == Some("true");
+    let dry_run = parse_dry_run(inputs.get("dry_run"))?;
 
     let namespace = request
         .get("namespace")
@@ -218,22 +249,35 @@ async fn sanitize(
 
     // The runner guards a context plugin before it knows what will match, so it
     // can only weigh one placeholder target against `max_bulk`. Re-check here,
-    // where the real count is known, before anything is deleted.
+    // where the real targets and namespaces are known, before anything is
+    // deleted.
+    let context = guardrail_context(request);
     let scoped: Vec<(String, String)> = targets
         .iter()
         .map(|t| (t.name.clone(), t.namespace.clone()))
         .collect();
     let limits = crate::app::guardrails::restrictions(
         guardrails,
-        guardrail_context(request),
+        context,
         "plugin:sanitize",
         "pods",
         &scoped,
-        namespace.is_empty(),
+        false,
     );
-    let blocked = match limits.max_bulk {
-        Some(max) if matched > max => Some(max),
-        _ => None,
+    let bulk_targets: Vec<(String, String, String)> = targets
+        .iter()
+        .map(|t| ("pods".to_string(), t.name.clone(), t.namespace.clone()))
+        .collect();
+    let blocked = if let Some(reason) = limits.deny {
+        Some(GuardBlock::Deny(reason))
+    } else {
+        crate::app::guardrails::exceeded_bulk_limit(
+            guardrails,
+            context,
+            "plugin:sanitize",
+            &bulk_targets,
+        )
+        .map(|(count, max)| GuardBlock::MaxBulk { count, max })
     };
 
     if !dry_run && blocked.is_none() {
@@ -309,24 +353,38 @@ async fn sanitize(
         format!("Scanned {scope}."),
         format!("Matching statuses: {}.", wanted.join(", ")),
     ];
-    if let Some(max) = blocked {
-        summary.push(format!(
-            "{matched} matched, which exceeds the guardrail limit of {max} for \
-             plugin:sanitize. Nothing deleted."
-        ));
-    } else if dry_run {
-        summary.push(format!("{matched} matched; nothing deleted (dry run)."));
-    } else {
-        summary.push(format!(
-            "{matched} matched, {} deleted, {} failed.",
-            deleted.len(),
-            failed.len()
-        ));
-        if changed > 0 {
-            summary.push(format!("{changed} changed since the scan and left alone."));
+    match &blocked {
+        Some(GuardBlock::Deny(reason)) => {
+            let tail = if reason.is_empty() {
+                String::new()
+            } else {
+                format!(" ({reason})")
+            };
+            summary.push(format!(
+                "Blocked by guardrail for plugin:sanitize{tail}. Nothing deleted."
+            ));
         }
-        if gone > 0 {
-            summary.push(format!("{gone} already gone."));
+        Some(GuardBlock::MaxBulk { count, max }) => {
+            summary.push(format!(
+                "{count} matched, which exceeds the guardrail limit of {max} for \
+                 plugin:sanitize. Nothing deleted."
+            ));
+        }
+        None if dry_run => {
+            summary.push(format!("{matched} matched; nothing deleted (dry run)."));
+        }
+        None => {
+            summary.push(format!(
+                "{matched} matched, {} deleted, {} failed.",
+                deleted.len(),
+                failed.len()
+            ));
+            if changed > 0 {
+                summary.push(format!("{changed} changed since the scan and left alone."));
+            }
+            if gone > 0 {
+                summary.push(format!("{gone} already gone."));
+            }
         }
     }
 
@@ -1172,5 +1230,280 @@ mod tests {
             "2026-09-07T00:00:00Z".parse().unwrap(),
         ));
         assert!(!matches_states(&p, &wanted("all").unwrap()));
+    }
+
+    fn failed_in(namespace: &str, name: &str, uid: &str, version: &str) -> Value {
+        let mut p = failed(name, uid, version);
+        p["metadata"]["namespace"] = json!(namespace);
+        p
+    }
+
+    #[tokio::test]
+    async fn dry_run_accepts_json_boolean_and_rejects_invalid_values() {
+        let (client, seen) = mock_api(vec![(
+            "200 OK",
+            list_of(vec![failed("job-1", "uid-1", "rv-10")]),
+        )])
+        .await;
+        let mut req = request("terminal", false);
+        req["inputs"]["dry_run"] = json!(true);
+        let report = sanitize(client, &req, &[]).await.expect("report");
+        let calls = seen.lock().unwrap().clone();
+        assert_eq!(
+            calls.len(),
+            1,
+            "boolean dry_run=true must not delete: {calls:?}"
+        );
+        assert!(summary_of(&report).contains("nothing deleted (dry run)"));
+        assert_eq!(report["sections"][1]["title"], "Would delete");
+
+        let (client, seen) = mock_api(vec![
+            ("200 OK", list_of(vec![failed("job-1", "uid-1", "rv-10")])),
+            ("200 OK", failed("job-1", "uid-1", "rv-10").to_string()),
+            (
+                "200 OK",
+                json!({"kind": "Status", "status": "Success"}).to_string(),
+            ),
+        ])
+        .await;
+        let mut req = request("terminal", true);
+        req["inputs"]["dry_run"] = json!(false);
+        let report = sanitize(client, &req, &[]).await.expect("report");
+        assert_eq!(seen.lock().unwrap().len(), 3);
+        assert!(summary_of(&report).contains("1 deleted"));
+
+        for bad in [json!("yes"), json!(1), json!(["true"])] {
+            let (client, seen) = mock_api(vec![]).await;
+            let mut req = request("terminal", false);
+            req["inputs"]["dry_run"] = bad.clone();
+            let err = sanitize(client, &req, &[])
+                .await
+                .expect_err("invalid dry_run must fail closed");
+            assert!(format!("{err:#}").contains("dry_run"), "{bad}: {err:#}");
+            assert!(seen.lock().unwrap().is_empty(), "{bad} must not hit API");
+        }
+    }
+
+    #[tokio::test]
+    async fn deny_guardrail_blocks_sanitize_and_respects_target_namespaces() {
+        let deny_all = crate::config::Guardrail {
+            actions: vec!["plugin:sanitize".into()],
+            deny: true,
+            reason: Some("sanitize locked".into()),
+            ..Default::default()
+        };
+        let (client, seen) = mock_api(vec![(
+            "200 OK",
+            list_of(vec![failed("job-1", "uid-1", "rv-10")]),
+        )])
+        .await;
+        let report = sanitize(client, &request("terminal", false), &[deny_all])
+            .await
+            .expect("report");
+        assert_eq!(seen.lock().unwrap().len(), 1, "deny must stop all deletes");
+        let summary = summary_of(&report);
+        assert!(
+            summary.contains("Blocked by guardrail") && summary.contains("sanitize locked"),
+            "{summary}"
+        );
+        assert_eq!(report["sections"][1]["title"], "Blocked");
+
+        // All-namespaces scan with a namespace-scoped deny rule must only block
+        // when at least one matched pod is actually in the denied namespace.
+        let deny_system = crate::config::Guardrail {
+            namespaces: vec!["kube-system".into()],
+            actions: vec!["plugin:sanitize".into()],
+            deny: true,
+            reason: Some("keep kube-system".into()),
+            ..Default::default()
+        };
+        let mut all_ns_req = request("terminal", false);
+        all_ns_req["namespace"] = json!("");
+
+        let (client, seen) = mock_api(vec![
+            (
+                "200 OK",
+                list_of(vec![failed_in("default", "job-1", "uid-1", "rv-10")]),
+            ),
+            (
+                "200 OK",
+                failed_in("default", "job-1", "uid-1", "rv-10").to_string(),
+            ),
+            (
+                "200 OK",
+                json!({"kind": "Status", "status": "Success"}).to_string(),
+            ),
+        ])
+        .await;
+        let report = sanitize(client, &all_ns_req, std::slice::from_ref(&deny_system))
+            .await
+            .expect("report");
+        assert_eq!(seen.lock().unwrap().len(), 3);
+        assert!(summary_of(&report).contains("1 deleted"));
+
+        let (client, seen) = mock_api(vec![(
+            "200 OK",
+            list_of(vec![
+                failed_in("default", "job-1", "uid-1", "rv-10"),
+                failed_in("kube-system", "sys-1", "uid-2", "rv-11"),
+            ]),
+        )])
+        .await;
+        let report = sanitize(client, &all_ns_req, &[deny_system])
+            .await
+            .expect("report");
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            1,
+            "matched kube-system target must block deletes"
+        );
+        assert!(summary_of(&report).contains("keep kube-system"));
+        assert_eq!(report["sections"][1]["title"], "Blocked");
+    }
+
+    #[tokio::test]
+    async fn namespace_scoped_bulk_guardrail_counts_only_matching_namespace_targets() {
+        let limit_system = crate::config::Guardrail {
+            namespaces: vec!["kube-system".into()],
+            actions: vec!["plugin:sanitize".into()],
+            max_bulk: Some(1),
+            ..Default::default()
+        };
+        let mut all_ns_req = request("terminal", false);
+        all_ns_req["namespace"] = json!("");
+
+        // 1 pod in kube-system + 2 pods in default = within kube-system max_bulk=1.
+        let (client, seen) = mock_api(vec![
+            (
+                "200 OK",
+                list_of(vec![
+                    failed_in("default", "d-1", "uid-1", "rv-1"),
+                    failed_in("default", "d-2", "uid-2", "rv-2"),
+                    failed_in("kube-system", "s-1", "uid-3", "rv-3"),
+                ]),
+            ),
+            (
+                "200 OK",
+                failed_in("default", "d-1", "uid-1", "rv-1").to_string(),
+            ),
+            (
+                "200 OK",
+                json!({"kind": "Status", "status": "Success"}).to_string(),
+            ),
+            (
+                "200 OK",
+                failed_in("default", "d-2", "uid-2", "rv-2").to_string(),
+            ),
+            (
+                "200 OK",
+                json!({"kind": "Status", "status": "Success"}).to_string(),
+            ),
+            (
+                "200 OK",
+                failed_in("kube-system", "s-1", "uid-3", "rv-3").to_string(),
+            ),
+            (
+                "200 OK",
+                json!({"kind": "Status", "status": "Success"}).to_string(),
+            ),
+        ])
+        .await;
+        let report = sanitize(client, &all_ns_req, std::slice::from_ref(&limit_system))
+            .await
+            .expect("report");
+        assert_eq!(seen.lock().unwrap().len(), 7);
+        assert!(
+            summary_of(&report).contains("3 deleted"),
+            "{}",
+            summary_of(&report)
+        );
+
+        // 2 pods in kube-system + 1 pod in default = exceeds kube-system max_bulk=1.
+        let (client, seen) = mock_api(vec![(
+            "200 OK",
+            list_of(vec![
+                failed_in("default", "d-1", "uid-1", "rv-1"),
+                failed_in("kube-system", "s-1", "uid-2", "rv-2"),
+                failed_in("kube-system", "s-2", "uid-3", "rv-3"),
+            ]),
+        )])
+        .await;
+        let report = sanitize(client, &all_ns_req, &[limit_system])
+            .await
+            .expect("report");
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            1,
+            "must not delete when over limit"
+        );
+        let summary = summary_of(&report);
+        assert!(
+            summary.contains("2 matched, which exceeds the guardrail limit of 1"),
+            "{summary}"
+        );
+        assert_eq!(report["sections"][1]["title"], "Blocked");
+    }
+
+    #[test]
+    fn matches_states_checks_all_containers_without_overwriting_earlier_errors() {
+        let terminal = wanted("terminal").unwrap();
+        let stuck = wanted("stuck").unwrap();
+
+        // Earlier CrashLoopBackOff followed by a later non-matching waiting reason.
+        let crash_then_init = pod(json!({
+            "metadata": {"name": "p", "namespace": "default"},
+            "status": {"phase": "Running", "containerStatuses": [
+                {"name": "app", "state": {"waiting": {"reason": "CrashLoopBackOff"}}},
+                {"name": "sidecar", "state": {"waiting": {"reason": "PodInitializing"}}}
+            ]}
+        }));
+        assert!(matches_states(&crash_then_init, &stuck));
+        assert!(!matches_states(&crash_then_init, &terminal));
+
+        // Earlier OOMKilled followed by a later non-matching terminated reason.
+        let oom_then_other = pod(json!({
+            "metadata": {"name": "p", "namespace": "default"},
+            "status": {"phase": "Running", "containerStatuses": [
+                {"name": "app", "state": {"terminated": {"reason": "OOMKilled"}}},
+                {"name": "sidecar", "state": {"terminated": {"reason": "StartError"}}}
+            ]}
+        }));
+        assert!(matches_states(&oom_then_other, &terminal));
+        assert!(matches_states(&oom_then_other, &stuck));
+
+        // A sibling container still waiting to start protects a pod from terminal cleanup.
+        let starting_with_oom = pod(json!({
+            "metadata": {"name": "p", "namespace": "default"},
+            "status": {"phase": "Running", "containerStatuses": [
+                {"name": "app", "state": {"terminated": {"reason": "OOMKilled"}}},
+                {"name": "sidecar", "state": {"waiting": {"reason": "ContainerCreating"}}}
+            ]}
+        }));
+        assert!(!matches_states(&starting_with_oom, &terminal));
+
+        // A waiting container with an empty or missing reason must still keep
+        // the pod out of terminated-only cleanup rather than falling through.
+        for waiting_state in [json!({}), json!({"reason": ""})] {
+            let unreasoned_waiting = pod(json!({
+                "metadata": {"name": "p", "namespace": "default"},
+                "status": {"phase": "Running", "containerStatuses": [
+                    {"name": "app", "state": {"terminated": {"reason": "OOMKilled"}}},
+                    {"name": "sidecar", "state": {"waiting": waiting_state}}
+                ]}
+            }));
+            assert!(!matches_states(&unreasoned_waiting, &terminal));
+            assert!(!matches_states(&unreasoned_waiting, &stuck));
+        }
+
+        // CrashLoopBackOff + Error: not finished (terminal), but stuck.
+        let crash_and_error = pod(json!({
+            "metadata": {"name": "p", "namespace": "default"},
+            "status": {"phase": "Running", "containerStatuses": [
+                {"name": "app", "state": {"waiting": {"reason": "CrashLoopBackOff"}}},
+                {"name": "sidecar", "state": {"terminated": {"reason": "Error"}}}
+            ]}
+        }));
+        assert!(!matches_states(&crash_and_error, &terminal));
+        assert!(matches_states(&crash_and_error, &stuck));
     }
 }

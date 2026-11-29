@@ -382,13 +382,12 @@ impl App {
         }
         let name = fresh.metadata.name.clone().unwrap_or_default();
         let ns = fresh.metadata.namespace.clone().unwrap_or_default();
+        let targets = [(name.clone(), ns.clone())];
+        let Some(level) = self.guard("edit", "secrets", &targets, ConfirmLevel::Plain) else {
+            return;
+        };
         if self
-            .guard(
-                "secret-edit",
-                "secrets",
-                &[(name.clone(), ns.clone())],
-                ConfirmLevel::Plain,
-            )
+            .guard("secret-edit", "secrets", &targets, level)
             .is_none()
         {
             return;
@@ -489,12 +488,11 @@ impl App {
             .unwrap_or_default();
         let patch = secret_patch(&changes, &edited, &rv);
         let summary = changes.summary();
-        let Some(level) = self.guard(
-            "secret-edit",
-            "secrets",
-            &[(name.clone(), ns.clone())],
-            ConfirmLevel::Plain,
-        ) else {
+        let targets = [(name.clone(), ns.clone())];
+        let Some(level) = self.guard("edit", "secrets", &targets, ConfirmLevel::Plain) else {
+            return;
+        };
+        let Some(level) = self.guard("secret-edit", "secrets", &targets, level) else {
             return;
         };
         let where_ns = if ns.is_empty() {

@@ -435,12 +435,33 @@ pub(super) fn node_targets_label(targets: &[String]) -> String {
     }
 }
 
-/// What manages `obj`, if anything: its Flux owner (from the toolkit labels)
+/// Who reverts a manual change to `obj`: its Flux owner or Argo CD Application.
+/// Argo's `app.kubernetes.io/instance` label is skipped: every Helm chart sets
+/// it, so it alone does not mean Argo CD manages the workload.
+pub(super) fn gitops_managed_by(obj: &DynamicObject) -> Option<String> {
+    if let Some(flux) = flux_managed_by(obj) {
+        return Some(flux);
+    }
+    let app = crate::argocd::owner_ref(obj)
+        .filter(|r| r.exact)
+        .map(|r| r.name)
+        .or_else(|| {
+            obj.metadata
+                .labels
+                .as_ref()?
+                .get("argocd.argoproj.io/instance")
+                .filter(|v| !v.is_empty())
+                .cloned()
+        })?;
+    Some(format!("Argo CD Application {app}"))
+}
+
+/// What manages `obj`, if anything: its GitOps owner (Flux or Argo CD)
 /// preferred, else its controller/owner reference. Used to warn that a delete
-/// will be recreated.
+/// or edit will be recreated or reverted.
 pub(super) fn managed_by(obj: &DynamicObject) -> Option<String> {
-    if let Some(f) = flux_managed_by(obj) {
-        return Some(f);
+    if let Some(gitops) = gitops_managed_by(obj) {
+        return Some(gitops);
     }
     let owners = obj.metadata.owner_references.as_ref()?;
     let owner = owners

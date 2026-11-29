@@ -1406,9 +1406,10 @@ pub fn workspace_warnings(workspaces: &[Workspace]) -> Vec<String> {
 
 /// A declarative safety policy: match dangerous actions by context, namespace,
 /// resource, and action, then require extra confirmation, deny them, or cap a
-/// bulk selection. Gates `delete`, `force-delete`, `drain`, `restart`,
-/// `shell`, `debug`, `node-debug`, `transfer`, `prune`, `pvc-explore`, and
-/// `pvc-upload` today. Empty match lists mean "any"; glob `*` supported.
+/// bulk selection. Gates `delete`, `force-delete`, `drain`, `approve`, `deny`,
+/// `restart`, `rollback`, `shell`, `debug`, `node-debug`, `transfer`, `edit`,
+/// `secret-edit`, `prune`, `pvc-explore`, `pvc-upload`, `apply`, and
+/// `plugin:<name>`. Empty match lists mean "any"; glob `*` supported.
 ///
 /// ```toml
 /// [[guardrails]]
@@ -1436,10 +1437,11 @@ pub struct Guardrail {
     pub namespaces: Vec<String>,
     /// Resource plurals/kinds this applies to (globs). Empty = any.
     pub resources: Vec<String>,
-    /// Actions this applies to: `delete`, `force-delete`, `drain`, `restart`,
-    /// `shell`, `debug`, `node-debug`, `transfer`, `prune` (an Argo CD
-    /// Application sync with prune), `pvc-explore` (creating or sweeping a
-    /// PVC-explore helper pod), `pvc-upload`. Empty = any.
+    /// Actions this applies to: `delete`, `force-delete`, `drain`, `approve`,
+    /// `deny`, `restart`, `rollback`, `shell`, `debug`, `node-debug`,
+    /// `transfer`, `edit`, `secret-edit`, `prune` (an Argo CD Application sync
+    /// with prune), `pvc-explore` (creating or sweeping a PVC-explore helper
+    /// pod), `pvc-upload`, `apply`, or `plugin:<name>`. Empty = any.
     pub actions: Vec<String>,
     /// Block the action outright.
     pub deny: bool,

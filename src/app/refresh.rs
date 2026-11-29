@@ -163,7 +163,9 @@ impl App {
     fn refresh_source(&self) -> Option<&RefreshSource> {
         let mode = if self.mode == Mode::DocFilter {
             self.doc_filter_return
-        } else if self.mode == Mode::Confirm && self.confirm_over_document() {
+        } else if (self.mode == Mode::Confirm && self.confirm_over_document())
+            || (self.mode == Mode::Prompt && self.prompt_over_document())
+        {
             Mode::Detail
         } else {
             self.mode

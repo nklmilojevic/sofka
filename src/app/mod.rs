@@ -410,7 +410,18 @@ enum ConfirmAction {
         patch: Value,
     },
     /// Shell into a pod, once a guardrail confirmation is satisfied.
-    Exec { ns: String, name: String },
+    Exec {
+        ns: String,
+        name: String,
+        container: Option<String>,
+    },
+    /// Attach to a pod container (`kubectl attach`), once a guardrail
+    /// confirmation is satisfied.
+    Attach {
+        ns: String,
+        name: String,
+        container: Option<String>,
+    },
     /// Copy a file between a pod and the local filesystem (`kubectl cp`),
     /// once its confirmation is satisfied. An upload is confirmed because a
     /// guardrail asked; a download because it would overwrite a local file.
@@ -516,7 +527,19 @@ enum ConfirmAction {
         name: String,
         mode: PluginMode,
         timeout: u64,
+        mutating: bool,
     },
+}
+
+impl ConfirmAction {
+    fn is_mutating(&self) -> bool {
+        match self {
+            ConfirmAction::Authenticate { .. } => false,
+            ConfirmAction::Transfer { upload, .. } => *upload,
+            ConfirmAction::Plugin { mutating, .. } => *mutating,
+            _ => true,
+        }
+    }
 }
 
 /// The workspace being cycled: its views and where in them we are.
@@ -636,6 +659,23 @@ enum PromptKind {
     RenameContext {
         old: String,
     },
+}
+
+impl PromptKind {
+    fn is_context_scoped(&self) -> bool {
+        !matches!(self, PromptKind::RenameContext { .. })
+    }
+
+    fn is_mutating(&self) -> bool {
+        matches!(
+            self,
+            PromptKind::Scale { .. }
+                | PromptKind::SetImage { .. }
+                | PromptKind::ChartVersion { .. }
+                | PromptKind::Debug { .. }
+                | PromptKind::Transfer { upload: true, .. }
+        )
+    }
 }
 
 /// What the last draw of a findings view (explain, GitOps, Argo CD) measured,
@@ -2718,9 +2758,11 @@ pub struct App {
     pub popup_viewport: usize,
     pub confirm_label: String,
     confirm_action: Option<ConfirmAction>,
+    confirm_epoch: u64,
     pub prompt_label: String,
     pub prompt_input: String,
     prompt_kind: Option<PromptKind>,
+    prompt_epoch: u64,
     pub(crate) plugin_form: Option<plugins::PluginForm>,
 
     /// Independent lifecycle for log streams so opening logs doesn't tear down
@@ -3118,9 +3160,11 @@ impl App {
             confirm_label: String::new(),
             drain: drain::DrainState::default(),
             confirm_action: None,
+            confirm_epoch: 0,
             prompt_label: String::new(),
             prompt_input: String::new(),
             prompt_kind: None,
+            prompt_epoch: 0,
             plugin_form: None,
             log_gen: 0,
             log_flag: Arc::new(AtomicU64::new(0)),
@@ -3175,6 +3219,89 @@ impl App {
             helm_runner: std::sync::Arc::new(|argv| Box::pin(actions::run_helm(argv))),
             spec: crate::columns::build_spec("", "", None, None, false),
             pinned_columns: None,
+        }
+    }
+
+    fn arm_confirm(&mut self, action: ConfirmAction) {
+        self.confirm_action = Some(action);
+        self.confirm_epoch = self.context_epoch;
+    }
+
+    fn arm_prompt(&mut self, kind: PromptKind) {
+        self.prompt_kind = Some(kind);
+        self.prompt_epoch = self.context_epoch;
+    }
+
+    /// Discard modal mutation state that belongs to the previous context so an
+    /// open dialog, prompt, or menu cannot execute against a different cluster
+    /// or bypass the new context's read-only / guardrail settings.
+    fn cancel_pending_modals(&mut self) {
+        if let Some(cancelled) = self.confirm_action.take()
+            && matches!(cancelled, ConfirmAction::PvcShell { .. })
+        {
+            self.pvc_shell_cancelled();
+        }
+        self.confirm_label.clear();
+        self.confirm_note.clear();
+        self.confirm_return = Mode::Table;
+        self.confirm_epoch = self.context_epoch;
+
+        if let Some(PromptKind::GuardConfirm { action, .. }) = self.prompt_kind.take()
+            && matches!(*action, ConfirmAction::PvcShell { .. })
+        {
+            self.pvc_shell_cancelled();
+        }
+        self.prompt_label.clear();
+        self.prompt_input.clear();
+        self.prompt_epoch = self.context_epoch;
+
+        let had_dir_preview = self.dir.preview.take().is_some();
+
+        self.action_menu_targets.clear();
+        self.action_menu_objects.clear();
+        self.action_menu_kind = None;
+        self.action_menu_selective.clear();
+        self.action_menu_return = Mode::Table;
+
+        self.transfer_target = None;
+        self.image_target = None;
+        self.image_values.clear();
+        self.container_pod = None;
+        self.container_list.clear();
+        self.pf_picker_target = None;
+        self.pf_picker_items.clear();
+        self.plugin_form = None;
+
+        if let Some(cancel) = self.drain.cancel.take() {
+            let _ = cancel.send(());
+        }
+        if !self.drain.targets.is_empty() || self.drain.started() || self.mode == Mode::Drain {
+            self.drain = drain::DrainState::default();
+        }
+
+        let is_modal = |mode: Mode| {
+            matches!(
+                mode,
+                Mode::Confirm
+                    | Mode::Prompt
+                    | Mode::FluxMenu
+                    | Mode::TransferMenu
+                    | Mode::Drain
+                    | Mode::SetImage
+                    | Mode::Containers
+                    | Mode::Dir
+                    | Mode::PortForwardPicker
+                    | Mode::PluginForm
+            )
+        };
+        if is_modal(self.mode) || (had_dir_preview && self.mode == Mode::Diff) {
+            self.mode = Mode::Table;
+        }
+        if is_modal(self.palette_return) {
+            self.palette_return = Mode::Table;
+        }
+        if is_modal(self.help_return) {
+            self.help_return = Mode::Table;
         }
     }
 

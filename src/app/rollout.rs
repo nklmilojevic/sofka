@@ -32,7 +32,7 @@ impl App {
             name: name.clone(),
             uid: obj.metadata.uid.clone(),
         });
-        self.rollout_managed = gitops_manager(&obj);
+        self.rollout_managed = gitops_managed_by(&obj);
         self.scope_label = Some(format!("{}/{name}", workload.short()));
         // A workload filter (`-f metadata.name=web`, a workload-only label)
         // would hide revisions, or make an older one look current.
@@ -291,25 +291,4 @@ impl App {
                 .await;
         });
     }
-}
-
-/// Who reverts a manual change to `obj`: its Flux owner or Argo CD Application.
-/// Argo's `app.kubernetes.io/instance` label is skipped: every Helm chart sets
-/// it, so it alone does not mean Argo CD manages the workload.
-fn gitops_manager(obj: &DynamicObject) -> Option<String> {
-    if let Some(flux) = flux_managed_by(obj) {
-        return Some(flux);
-    }
-    let app = crate::argocd::owner_ref(obj)
-        .filter(|r| r.exact)
-        .map(|r| r.name)
-        .or_else(|| {
-            obj.metadata
-                .labels
-                .as_ref()?
-                .get("argocd.argoproj.io/instance")
-                .filter(|v| !v.is_empty())
-                .cloned()
-        })?;
-    Some(format!("Argo CD Application {app}"))
 }
