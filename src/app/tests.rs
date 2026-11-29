@@ -125,18 +125,237 @@ fn palette_doc_check_rejects_missing_gitops_and_argocd_rows() {
     }
 }
 
+#[test]
+fn every_keymap_scope_and_action_is_in_keybindings_doc() {
+    use crate::keymap::{Action, Keymap};
+    use crate::keys::KeyChord;
+    use std::collections::BTreeMap;
+
+    let doc = include_str!("../../docs/keybindings.md");
+    let mut documented: BTreeMap<String, BTreeMap<String, Vec<KeyChord>>> = BTreeMap::new();
+    let mut current_scope: Option<String> = None;
+    for line in doc.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("### `[keys.")
+            && let Some(scope) = rest.strip_suffix("]`")
+        {
+            current_scope = Some(scope.to_string());
+            documented.entry(scope.to_string()).or_default();
+            continue;
+        }
+        if trimmed.starts_with("## ") || trimmed.starts_with("### ") {
+            current_scope = None;
+            continue;
+        }
+        let Some(scope) = current_scope.as_ref() else {
+            continue;
+        };
+        let Some(row) = trimmed.strip_prefix('|') else {
+            continue;
+        };
+        let cols: Vec<&str> = row.split('|').map(str::trim).collect();
+        if cols.len() < 2 {
+            continue;
+        }
+        let Some(action) = cols[0].strip_prefix('`').and_then(|s| s.strip_suffix('`')) else {
+            continue;
+        };
+        let chords = if cols[1] == "unbound" {
+            Vec::new()
+        } else {
+            cols[1]
+                .split('`')
+                .skip(1)
+                .step_by(2)
+                .map(|raw| {
+                    KeyChord::parse(raw).unwrap_or_else(|e| {
+                        panic!("invalid chord {raw:?} in [{scope}].{action}: {e}")
+                    })
+                })
+                .collect()
+        };
+        assert!(
+            documented
+                .get_mut(scope)
+                .unwrap()
+                .insert(action.to_string(), chords)
+                .is_none(),
+            "duplicate row [{scope}].{action} in docs/keybindings.md"
+        );
+    }
+
+    let mut expected: BTreeMap<String, BTreeMap<String, Vec<KeyChord>>> = BTreeMap::new();
+    let default_map = Keymap::default();
+    for (scope, action, chords) in default_map.entries() {
+        // Intro-documented shared actions live in the prose header rather than
+        // repeating across every per-scope table.
+        if matches!(
+            action,
+            Action::Quit
+                | Action::Compact
+                | Action::PluginActivity
+                | Action::Suspend
+                | Action::ClearLine
+                | Action::DeleteWord
+                | Action::Command
+                | Action::Help
+        ) {
+            continue;
+        }
+        // Omit auto-generated shifted navigation aliases when the unshifted
+        // key is already in the same action's bindings (preserving explicit
+        // local defaults like table's `range_up = shift-up`).
+        let local: Vec<KeyChord> = chords
+            .iter()
+            .copied()
+            .filter(|c| {
+                !(c.shift
+                    && !c.ctrl
+                    && !c.alt
+                    && chords
+                        .iter()
+                        .any(|base| !base.shift && !base.ctrl && !base.alt && base.code == c.code))
+            })
+            .collect();
+        expected
+            .entry(scope.to_string())
+            .or_default()
+            .insert(action.name().to_string(), local);
+    }
+
+    let doc_scopes: Vec<&String> = documented.keys().collect();
+    let expected_scopes: Vec<&String> = expected.keys().collect();
+    assert_eq!(
+        doc_scopes, expected_scopes,
+        "scopes in docs/keybindings.md drifted from Keymap::default()"
+    );
+    for (scope, expected_actions) in &expected {
+        let doc_actions = &documented[scope];
+        let doc_names: Vec<&String> = doc_actions.keys().collect();
+        let expected_names: Vec<&String> = expected_actions.keys().collect();
+        assert_eq!(
+            doc_names, expected_names,
+            "actions in docs/keybindings.md [keys.{scope}] drifted from Keymap::default()"
+        );
+        for (action, expected_chords) in expected_actions {
+            assert_eq!(
+                &doc_actions[action], expected_chords,
+                "default bindings in docs/keybindings.md [keys.{scope}].{action} drifted"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn every_palette_command_is_in_help_screen() {
+    let (mut app, _rx) = test_app();
+    app.handle_key(press(KeyCode::Char('?'))).unwrap();
+    assert_eq!(app.mode, Mode::Help);
+
+    let (lines, _, sections) = crate::ui::build_help(&app, 120);
+    let commands_idx = sections
+        .iter()
+        .position(|(title, _)| title.starts_with("Commands"))
+        .expect("Commands section in help");
+    let start = usize::from(sections[commands_idx].1);
+    let end = sections
+        .get(commands_idx + 1)
+        .map_or(lines.len(), |(_, row)| usize::from(*row));
+
+    let mut documented = Vec::new();
+    for line in &lines[start..end] {
+        let text = line.to_string();
+        for token in
+            text.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ',' | '·' | '/'))
+        {
+            if let Some(cmd) = token.strip_prefix(':') {
+                let cmd = cmd.trim_end_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-');
+                if !cmd.is_empty() {
+                    documented.push(cmd.to_string());
+                }
+            }
+        }
+    }
+
+    let missing: Vec<&str> = PALETTE_COMMANDS
+        .iter()
+        .filter_map(|command| command.names.first().copied())
+        .chain(std::iter::once("plugin-cancel"))
+        .filter(|name| !documented.iter().any(|found| found == name))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "palette commands missing from `?` help: {missing:?}"
+    );
+}
+
+#[test]
+fn every_palette_command_is_in_features_doc() {
+    let doc = include_str!("../../docs/features.md");
+    let bullet_start = doc
+        .find("- **Command palette**")
+        .expect("Command palette bullet in docs/features.md");
+    let rest = &doc[bullet_start..];
+    let bullet_end = rest[1..].find("\n- **").map_or(rest.len(), |idx| idx + 1);
+    let bullet = &rest[..bullet_end];
+    let palette_list: Vec<&str> = bullet.split('`').skip(1).step_by(2).collect();
+
+    let missing_from_list: Vec<&str> = PALETTE_COMMANDS
+        .iter()
+        .filter_map(|command| command.names.first().copied())
+        .filter(|name| !palette_list.contains(name))
+        .collect();
+    assert!(
+        missing_from_list.is_empty(),
+        "palette commands missing from Command palette list in docs/features.md: {missing_from_list:?}"
+    );
+
+    let colon_refs: std::collections::BTreeSet<&str> = doc
+        .split(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '`' | '(' | ')' | '[' | ']' | ',' | '/' | '·' | '"' | '\''
+                )
+        })
+        .filter_map(|token| token.strip_prefix(':'))
+        .map(|cmd| cmd.trim_end_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-'))
+        .filter(|cmd| !cmd.is_empty())
+        .collect();
+    let missing_colon_ref: Vec<&str> = PALETTE_COMMANDS
+        .iter()
+        .filter_map(|command| command.names.first().copied())
+        .filter(|name| !colon_refs.contains(name))
+        .collect();
+    assert!(
+        missing_colon_ref.is_empty(),
+        "palette commands missing `:<name>` reference in docs/features.md: {missing_colon_ref:?}"
+    );
+}
+
 fn obj(v: serde_json::Value) -> DynamicObject {
     serde_json::from_value(v).unwrap()
 }
 
 fn test_app() -> (App, Receiver<Msg>) {
+    crate::theme::reset_for_test();
     let (tx, rx) = mpsc::channel(1024);
     let mut app = App::new(Cluster::fake(), tx);
     // Stub the port-forward spawner so tests don't require kubectl on PATH.
     app.pf_spawner = |_argv| {
-        tokio::process::Command::new("sleep")
-            .arg("30")
-            .stdin(std::process::Stdio::null())
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut cmd = tokio::process::Command::new("ping");
+            cmd.args(["-n", "31", "127.0.0.1"]);
+            cmd
+        };
+        #[cfg(not(windows))]
+        let mut cmd = {
+            let mut cmd = tokio::process::Command::new("sleep");
+            cmd.arg("30");
+            cmd
+        };
+        cmd.stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
@@ -1928,6 +2147,7 @@ async fn skin_palette_command_opens_picker() {
 
 #[tokio::test]
 async fn skin_picker_previews_selection_and_restores_on_escape() {
+    let _theme = crate::theme::test_guard();
     let mocha = crate::theme::builtin("catppuccin-mocha").unwrap();
     let latte = crate::theme::builtin("catppuccin-latte").unwrap();
     crate::theme::set(mocha);
@@ -1973,6 +2193,7 @@ async fn skin_picker_previews_selection_and_restores_on_escape() {
 
 #[tokio::test]
 async fn skin_preview_survives_palette_visits_and_restores_when_a_command_leaves() {
+    let _theme = crate::theme::test_guard();
     let mocha = crate::theme::builtin("catppuccin-mocha").unwrap();
     let latte = crate::theme::builtin("catppuccin-latte").unwrap();
     crate::theme::set(mocha);
@@ -2021,6 +2242,7 @@ async fn skin_preview_survives_palette_visits_and_restores_when_a_command_leaves
 
 #[tokio::test]
 async fn reload_with_an_unknown_skin_restores_the_skin_preview() {
+    let _theme = crate::theme::test_guard();
     let mocha = crate::theme::builtin("catppuccin-mocha").unwrap();
     let latte = crate::theme::builtin("catppuccin-latte").unwrap();
     crate::theme::set(mocha);
@@ -2261,7 +2483,7 @@ async fn saved_forwards_show_as_stopped_until_running() {
         ns: "argocd".into(),
         target: "svc/argocd-server".into(),
         ports: "8080:443".into(),
-        child: spawn_test_child("sleep", "5"),
+        child: spawn_sleep_child(),
     });
     assert!(app.forward_running("argocd"));
     let stopped: Vec<&str> = app
@@ -3047,7 +3269,7 @@ async fn has_port_forward_matches_context_cluster_url_and_kind() {
         ns: "default".into(),
         target: "svc/web".into(),
         ports: "8080:80".into(),
-        child: spawn_test_child("sleep", "30"),
+        child: spawn_sleep_child(),
     });
 
     // Matching kind + ns + name → match.
@@ -3083,7 +3305,7 @@ async fn has_port_forward_pod_target_no_prefix() {
         ns: "default".into(),
         target: "pod/db".into(),
         ports: "5432:5432".into(),
-        child: spawn_test_child("sleep", "30"),
+        child: spawn_sleep_child(),
     });
     // Pod target matches via pod/db spelling.
     assert!(app.has_port_forward("default", "db", "pods"));
@@ -3102,7 +3324,7 @@ async fn has_port_forward_matches_saved_pod_target_spelling() {
         ns: "default".into(),
         target: "pod/db".into(),
         ports: "5432:5432".into(),
-        child: spawn_test_child("sleep", "30"),
+        child: spawn_sleep_child(),
     });
     assert!(app.has_port_forward("default", "db", "pods"));
     assert!(!app.has_port_forward("default", "db", "services"));
@@ -7019,6 +7241,7 @@ async fn cursor_row_is_a_lavender_bar_with_base_text() {
     use ratatui::backend::TestBackend;
     use ratatui::style::Modifier;
 
+    let _theme = theme::test_guard();
     let (mut app, _rx) = test_app();
     app.switch_kind("pods");
     for (name, ready, state) in [
@@ -7081,6 +7304,7 @@ async fn cursor_row_tint_keeps_status_colors_and_filter_highlights() {
     use ratatui::backend::TestBackend;
     use ratatui::style::Modifier;
 
+    let _theme = theme::test_guard();
     let dir = std::env::temp_dir().join(format!(
         "sofka-app-cursor-tint-{}-{:?}",
         std::process::id(),
@@ -10563,14 +10787,40 @@ fn event_lines_show_core_event_fields() {
     assert!(lines[1].contains("4"));
 }
 
-fn spawn_test_child(argv0: &str, arg: &str) -> tokio::process::Child {
-    tokio::process::Command::new(argv0)
-        .arg(arg)
-        .stdin(std::process::Stdio::null())
+fn spawn_sleep_child() -> tokio::process::Child {
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut cmd = tokio::process::Command::new("ping");
+        cmd.args(["-n", "31", "127.0.0.1"]);
+        cmd
+    };
+    #[cfg(not(windows))]
+    let mut cmd = {
+        let mut cmd = tokio::process::Command::new("sleep");
+        cmd.arg("30");
+        cmd
+    };
+    cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
-        .unwrap_or_else(|e| panic!("spawn `{argv0} {arg}` for test: {e}"))
+        .expect("spawn sleep child for test")
+}
+
+fn spawn_exit_zero_child() -> tokio::process::Child {
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut cmd = tokio::process::Command::new("cmd");
+        cmd.args(["/C", "exit", "0"]);
+        cmd
+    };
+    #[cfg(not(windows))]
+    let mut cmd = tokio::process::Command::new("true");
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn exit-zero child for test")
 }
 
 #[tokio::test]
@@ -10583,7 +10833,7 @@ async fn stopping_a_forward_kills_only_that_one() {
         ns: "default".into(),
         target: "pod/a".into(),
         ports: "8080:80".into(),
-        child: spawn_test_child("sleep", "30"),
+        child: spawn_sleep_child(),
     });
     app.port_forwards.push(PortForward {
         context: app.cluster.context.clone(),
@@ -10592,7 +10842,7 @@ async fn stopping_a_forward_kills_only_that_one() {
         ns: "default".into(),
         target: "pod/b".into(),
         ports: "8081:81".into(),
-        child: spawn_test_child("sleep", "30"),
+        child: spawn_sleep_child(),
     });
     app.pf_state.select(Some(0));
     app.mode = Mode::PortForwards;
@@ -10611,7 +10861,7 @@ async fn stopping_a_forward_kills_only_that_one() {
 #[tokio::test]
 async fn reap_drops_exited_forwards_and_flashes() {
     let (mut app, _rx) = test_app();
-    let mut child = spawn_test_child("true", "");
+    let mut child = spawn_exit_zero_child();
     child.wait().await.unwrap(); // let it exit before reaping
     app.port_forwards.push(PortForward {
         context: app.cluster.context.clone(),
@@ -17687,6 +17937,7 @@ async fn imported_shell_plugin_keeps_unquoted_values_in_one_argument() {
 
 #[tokio::test]
 async fn plugin_skin_placeholder_follows_skin_switch() {
+    let _theme = crate::theme::test_guard();
     let (mut app, _rx) = test_app();
     app.switch_kind("pods");
     apply(
@@ -23121,6 +23372,7 @@ async fn reload_merges_and_removes_inline_plugins_through_the_palette() {
 
 #[tokio::test]
 async fn reload_applies_config_changes_live() {
+    let _theme = crate::theme::test_guard();
     let dir = std::env::temp_dir().join(format!("sofka-app-reload-ok-{}", std::process::id()));
     write_config(&dir, "[aliases]\ndep = \"deployments\"\n");
     let (mut app, _rx) = test_app();
@@ -25038,6 +25290,30 @@ fn named_plugin(command: &str, args: &[&str]) -> crate::config::Plugin {
     }
 }
 
+fn sleep_plugin() -> crate::config::Plugin {
+    #[cfg(windows)]
+    {
+        named_plugin("ping", &["-n", "31", "127.0.0.1"])
+    }
+    #[cfg(not(windows))]
+    {
+        named_plugin("sleep", &["20"])
+    }
+}
+
+fn echo_plugin(text: &str) -> crate::config::Plugin {
+    #[cfg(windows)]
+    {
+        let mut args = vec!["/C", "echo"];
+        args.extend(text.split(' '));
+        named_plugin("cmd", &args)
+    }
+    #[cfg(not(windows))]
+    {
+        named_plugin("echo", &[text])
+    }
+}
+
 async fn plugin_result(rx: &mut Receiver<Msg>) -> Msg {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -25218,6 +25494,7 @@ async fn network_load_plugins_confirm_and_obey_readonly_and_guardrails() {
     assert!(app.pending.is_some());
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn context_plugin_runs_without_selection_and_receives_request() {
     let (mut app, mut rx) = test_app();
@@ -25236,6 +25513,7 @@ async fn context_plugin_runs_without_selection_and_receives_request() {
     assert_eq!(request["namespace"], app.namespace);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn package_report_renders_tables_and_remains_searchable() {
     let (mut app, mut rx) = app_with_pod();
@@ -25282,6 +25560,7 @@ async fn package_report_renders_tables_and_remains_searchable() {
     assert_eq!(app.detail.match_lines().len(), 1);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn invalid_report_is_a_visible_failure() {
     let (mut app, mut rx) = app_with_pod();
@@ -25302,7 +25581,7 @@ async fn invalid_report_is_a_visible_failure() {
 #[tokio::test]
 async fn cancelling_and_replacing_plugins_rejects_stale_results() {
     let (mut app, _rx) = app_with_pod();
-    let mut plugin = named_plugin("sleep", &["20"]);
+    let mut plugin = sleep_plugin();
     plugin.output = Some("popup".into());
     app.plugins = vec![plugin];
     plugin_command(&mut app, "example-plugin");
@@ -25334,7 +25613,7 @@ async fn cancelling_and_replacing_plugins_rejects_stale_results() {
 #[tokio::test]
 async fn context_switch_and_quit_cancel_plugin_tasks() {
     let (mut app, _rx) = app_with_pod();
-    let mut plugin = named_plugin("sleep", &["20"]);
+    let mut plugin = sleep_plugin();
     plugin.output = Some("popup".into());
     app.plugins = vec![plugin];
     plugin_command(&mut app, "example-plugin");
@@ -25348,6 +25627,7 @@ async fn context_switch_and_quit_cancel_plugin_tasks() {
     assert!(app.plugin_task.is_none());
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn package_commands_keep_scope_inputs_readonly_and_guardrails_separate() {
     let dir = std::env::temp_dir().join(format!("sofka-command-package-ui-{}", std::process::id()));
@@ -25469,6 +25749,7 @@ mutating = false
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn plugin_package_reload_loads_valid_packages_and_isolates_invalid_ones() {
     let dir = std::env::temp_dir().join(format!("sofka-plugin-reload-{}", std::process::id()));
@@ -25511,6 +25792,7 @@ async fn plugin_package_reload_loads_valid_packages_and_isolates_invalid_ones() 
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn reload_loads_a_managed_install_and_keeps_the_first_of_two_palette_commands() {
     let dir = std::env::temp_dir().join(format!("sofka-managed-reload-{}", std::process::id()));
@@ -25590,6 +25872,7 @@ async fn reload_loads_a_managed_install_and_keeps_the_first_of_two_palette_comma
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn reload_keeps_a_package_published_for_a_target_this_build_does_not_know() {
     let dir = std::env::temp_dir().join(format!("sofka-future-target-{}", std::process::id()));
@@ -25704,6 +25987,7 @@ async fn context_plugin_cannot_bypass_namespace_guardrails_in_all_namespaces_mod
     assert!(app.flash.contains("blocked by guardrail"));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn package_request_uses_the_selected_snapshot_and_limits_large_objects() {
     let (mut app, mut rx) = app_with_pod();
@@ -25743,7 +26027,7 @@ async fn package_request_uses_the_selected_snapshot_and_limits_large_objects() {
 #[tokio::test]
 async fn plugin_timeout_is_visible_through_the_command_path() {
     let (mut app, mut rx) = app_with_pod();
-    let mut plugin = named_plugin("sleep", &["30"]);
+    let mut plugin = sleep_plugin();
     plugin.output = Some("popup".into());
     plugin.timeout = Some("1s".into());
     app.plugins = vec![plugin];
@@ -26925,6 +27209,9 @@ async fn pvc_helper_rechecks_access_after_confirmation_and_cleans_up() {
 /// standing registry, so the fixture declares the kind itself.
 fn app_with_pvc(phase: &str) -> (App, Receiver<Msg>) {
     let (mut app, rx) = test_app();
+    // Keep a colon-free default local_path so Windows drive letters (`C:\...`)
+    // never trip `kubectl cp`'s `:` validation in unit tests.
+    app.pvc.local_path = std::path::PathBuf::from("/local");
     app.cluster
         .register_kind("", "PersistentVolumeClaim", "persistentvolumeclaims", true);
     app.switch_kind("persistentvolumeclaims");
@@ -27204,7 +27491,8 @@ async fn a_copy_of_a_folder_measures_the_whole_tree() {
 #[tokio::test]
 async fn an_upload_puts_its_bar_on_the_local_row_it_came_from() {
     use crate::pvcexplore::EntryKind;
-    let dir = std::env::temp_dir().join(format!("sofka-pvc-up-{}", std::process::id()));
+    let dir =
+        std::path::PathBuf::from("target").join(format!("sofka-pvc-up-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
 
     let (mut app, _rx) = app_with_pvc("Bound");
@@ -28176,7 +28464,8 @@ async fn a_superseded_resolve_never_opens_the_browser() {
 #[tokio::test]
 async fn downloading_over_an_existing_local_file_asks_first() {
     use crate::pvcexplore::EntryKind;
-    let dir = std::env::temp_dir().join(format!("sofka-pvc-test-{}", std::process::id()));
+    let dir =
+        std::path::PathBuf::from("target").join(format!("sofka-pvc-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("a.txt"), b"old").unwrap();
 
@@ -28327,7 +28616,8 @@ async fn browsing_still_offers_a_helper_pod_when_only_shells_are_denied() {
 #[tokio::test]
 async fn confirming_an_overwrite_downloads_rather_than_uploading() {
     use crate::pvcexplore::EntryKind;
-    let dir = std::env::temp_dir().join(format!("sofka-pvc-dl-{}", std::process::id()));
+    let dir =
+        std::path::PathBuf::from("target").join(format!("sofka-pvc-dl-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("a.txt"), b"old").unwrap();
 
@@ -37528,14 +37818,19 @@ fn describe_refresh_app() -> (App, Receiver<Msg>) {
     app.handle_key(press(KeyCode::Char('d'))).unwrap();
     app.describe_task.take().unwrap().abort();
     let claim = app.describe_source.as_ref().unwrap().0;
-    app.describe_source = Some((
-        claim,
-        vec![
-            "/bin/sh".into(),
-            "-c".into(),
-            "printf 'Events:\nnew event\n'".into(),
-        ],
-    ));
+    #[cfg(windows)]
+    let describe_argv = vec![
+        "cmd".into(),
+        "/C".into(),
+        "echo Events:&echo new event".into(),
+    ];
+    #[cfg(not(windows))]
+    let describe_argv = vec![
+        "/bin/sh".into(),
+        "-c".into(),
+        "printf 'Events:\nnew event\n'".into(),
+    ];
+    app.describe_source = Some((claim, describe_argv));
     if let Some(source) = app.document_source.as_mut() {
         source.view =
             refresh::RefreshView::Describe(app.describe_source.as_ref().unwrap().1.clone());
@@ -37626,13 +37921,20 @@ async fn describe_refresh_repeats_for_the_original_resource() {
     else {
         panic!("expected describe source")
     };
-    *argv = vec![
-        "/bin/sh".into(),
-        "-c".into(),
-        "printf '%s' \"$1\"".into(),
-        "describe".into(),
-        "web".into(),
-    ];
+    #[cfg(windows)]
+    {
+        *argv = vec!["cmd".into(), "/C".into(), "echo".into(), "web".into()];
+    }
+    #[cfg(not(windows))]
+    {
+        *argv = vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "printf '%s' \"$1\"".into(),
+            "describe".into(),
+            "web".into(),
+        ];
+    }
     apply(
         &mut app,
         json!({"apiVersion":"v1", "kind":"Pod",
@@ -40577,6 +40879,7 @@ async fn shared_navigation_back_keeps_confirmation_cancel_keys() {
 
 #[tokio::test]
 async fn malformed_key_settings_do_not_discard_other_configuration() {
+    let _theme = crate::theme::test_guard();
     let dir = std::env::temp_dir().join(format!("sofka-key-shapes-{}", std::process::id()));
     let other_settings = r#"
 hide_header = true
@@ -40655,7 +40958,7 @@ async fn context_key_errors_name_the_destination_config() {
     assert_eq!(app.keymap.label("table", Action::PageDown), "f8");
     palette(&mut app, "ctx new");
     land_context(&mut app, "new");
-    let warnings = app.config_warnings.join("\n");
+    let warnings = app.config_warnings.join("\n").replace('\\', "/");
     assert!(warnings.contains("new/config.toml"), "{warnings}");
     assert!(!warnings.contains("old/config.toml"), "{warnings}");
     assert!(warnings.contains("keys.table.delete"), "{warnings}");
@@ -42570,7 +42873,7 @@ async fn document_fullscreen_survives_plugin_and_yaml_replacement() {
     app.handle_key(press(KeyCode::Char('F'))).unwrap();
     app.handle_key(press(KeyCode::Char('q'))).unwrap();
     assert_eq!(app.mode, Mode::Table);
-    let mut plugin = named_plugin("echo", &["plugin output"]);
+    let mut plugin = echo_plugin("plugin output");
     plugin.output = Some("popup".into());
     app.plugins = vec![plugin];
     plugin_command(&mut app, "example-plugin");
@@ -42903,7 +43206,7 @@ async fn yaml_config_reload_keys_sources_and_errors() {
 #[tokio::test]
 async fn yaml_migration_and_mixed_context_overrides() {
     let dir = std::env::temp_dir().join(format!("sofka-yaml-layers-{}", std::process::id()));
-    let cluster = dir.join("clusters/test-cluster");
+    let cluster = dir.join("clusters").join("test-cluster");
     let context = cluster.join("new");
     std::fs::create_dir_all(&context).unwrap();
     let original =
@@ -43652,6 +43955,7 @@ async fn drain_review_retries_http_408_for_eviction_and_deletion() {
     }
 }
 
+#[cfg(unix)]
 async fn wait_plugin_diagnostic(app: &App, needle: &str) {
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
@@ -43672,6 +43976,7 @@ async fn wait_plugin_diagnostic(app: &App, needle: &str) {
     .expect("plugin did not stream diagnostics before exit");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn plugin_activity_opens_immediately_and_hides_reopens_and_scrolls_without_cancelling() {
     let (mut app, _rx) = app_with_pod();
@@ -43731,6 +44036,7 @@ async fn plugin_activity_opens_immediately_and_hides_reopens_and_scrolls_without
     assert!(app.plugin_activity.as_ref().unwrap().finished.is_some());
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn plugin_activity_hidden_completion_preserves_palette_and_reopens_report() {
     let (mut app, mut rx) = app_with_pod();
@@ -43761,6 +44067,7 @@ async fn plugin_activity_hidden_completion_preserves_palette_and_reopens_report(
     assert_eq!(app.detail.lines.front().unwrap(), "Finished");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn plugin_activity_keeps_sanitized_failure_timeout_and_invalid_report_diagnostics() {
     for (script, timeout, expected) in [
@@ -43876,6 +44183,7 @@ async fn plugin_activity_ctrl_c_kills_descendants_and_rejects_stale_completion_a
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn plugin_activity_background_remains_unobtrusive_and_empty_reopen_is_a_notice() {
     let (mut app, mut rx) = app_with_pod();
@@ -43892,6 +44200,7 @@ async fn plugin_activity_background_remains_unobtrusive_and_empty_reopen_is_a_no
     assert!(app.flash.contains("1 ok"));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn plugin_activity_bulk_streams_later_targets_before_ordered_completion() {
     let (mut app, mut rx) = app_with_two_marked_pods();
@@ -43933,6 +44242,7 @@ async fn plugin_activity_bulk_streams_later_targets_before_ordered_completion() 
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn plugin_activity_hidden_failure_records_error_and_silent_cancel_stays_readable() {
     let (mut app, mut rx) = app_with_pod();
@@ -43994,7 +44304,7 @@ async fn plugin_activity_toggle_preserves_running_job_and_typed_input_and_can_be
             KeyCode::Char(if binding.ends_with('t') { 't' } else { 'y' }),
             KeyModifiers::CONTROL | KeyModifiers::ALT,
         );
-        let mut plugin = named_plugin("sleep", &["20"]);
+        let mut plugin = sleep_plugin();
         plugin.output = Some("popup".into());
         app.plugins = vec![plugin];
         plugin_command(&mut app, "example-plugin");
@@ -44032,7 +44342,7 @@ async fn plugin_activity_toggle_restores_completed_diagnostics_and_enter_opens_r
     );
     app.handle_key(toggle).unwrap();
     assert!(app.flash.contains("no plugin activity"));
-    let mut plugin = named_plugin("echo", &["done"]);
+    let mut plugin = echo_plugin("done");
     plugin.output = Some("popup".into());
     app.plugins = vec![plugin];
     plugin_command(&mut app, "example-plugin");
@@ -44058,7 +44368,7 @@ async fn plugin_activity_colon_preserves_an_existing_palette_and_its_return_view
         KeyCode::Char('t'),
         KeyModifiers::CONTROL | KeyModifiers::ALT,
     );
-    let mut plugin = named_plugin("sleep", &["20"]);
+    let mut plugin = sleep_plugin();
     plugin.output = Some("popup".into());
     app.plugins = vec![plugin];
     plugin_command(&mut app, "example-plugin");
@@ -44087,7 +44397,7 @@ async fn plugin_activity_ctrl_c_preserves_completed_outcome_and_duration() {
         KeyCode::Char('t'),
         KeyModifiers::CONTROL | KeyModifiers::ALT,
     );
-    let mut plugin = named_plugin("echo", &["done"]);
+    let mut plugin = echo_plugin("done");
     plugin.output = Some("popup".into());
     app.plugins = vec![plugin];
     plugin_command(&mut app, "example-plugin");
@@ -44112,6 +44422,7 @@ async fn plugin_activity_ctrl_c_preserves_completed_outcome_and_duration() {
     assert_eq!(app.detail.lines.front().unwrap(), "done");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn plugin_activity_distinguishes_same_name_jobs_in_different_namespaces() {
     let (mut app, _rx) = test_app();
@@ -44160,6 +44471,7 @@ async fn plugin_activity_distinguishes_same_name_jobs_in_different_namespaces() 
     app.handle_key(ctrl(KeyCode::Char('c'))).unwrap();
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn plugin_activity_trivy_redraws_stay_on_one_line_in_a_compact_centered_panel() {
     let (mut app, _rx) = app_with_pod();
@@ -46064,6 +46376,7 @@ async fn context_namespace_policy_preserves_bookmarks_workspaces_and_launch_scop
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[cfg(unix)]
 fn kubeconfig_reload_plugin() -> crate::config::Plugin {
     let mut plugin = named_plugin(
         "echo",
@@ -46074,6 +46387,7 @@ fn kubeconfig_reload_plugin() -> crate::config::Plugin {
     plugin
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn plugin_reload_opens_contexts_and_reconnects_only_after_enter() {
     let (mut app, mut rx) = test_app();
@@ -46117,6 +46431,7 @@ async fn plugin_reload_opens_contexts_and_reconnects_only_after_enter() {
     assert!(!app.ctx_reload);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn plugin_reload_cancel_keeps_connection_and_later_selection_reconnects() {
     let (mut app, mut rx) = test_app();
@@ -46139,6 +46454,7 @@ async fn plugin_reload_cancel_keeps_connection_and_later_selection_reconnects() 
     assert!(app.generation > generation);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn plugin_reload_ignores_failed_invalid_and_plain_output() {
     for case in ["exit", "invalid", "unknown", "popup", "timeout"] {
@@ -46178,6 +46494,7 @@ async fn plugin_reload_ignores_failed_invalid_and_plain_output() {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn plugin_reload_ignores_cancelled_and_stale_completions() {
     for case in ["cancel", "run", "generation"] {
@@ -46205,6 +46522,7 @@ async fn plugin_reload_ignores_cancelled_and_stale_completions() {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn plugin_reload_updates_context_command_completion() {
     for contexts in [vec!["added".to_string(), "renamed".to_string()], vec![]] {
@@ -47619,6 +47937,7 @@ fn find_text(buf: &ratatui::buffer::Buffer, text: &str) -> Option<(u16, u16)> {
 
 #[tokio::test]
 async fn reload_rejects_skin_hex_with_more_than_one_prefix() {
+    let _theme = crate::theme::test_guard();
     let dir = std::env::temp_dir().join(format!("sofka-reload-skin-hex-{}", std::process::id()));
     write_config(
         &dir,
@@ -47764,15 +48083,15 @@ async fn config_view_and_reload_layer_xdg_search_dirs_before_user_config() {
     let root = std::env::temp_dir().join(format!("sofka-app-xdg-config-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
 
-    let data_dir = root.join("share/sofka");
-    let cfg_dir = root.join("etc-xdg/sofka");
-    let user_dir = root.join("user/sofka");
+    let data_dir = root.join("share").join("sofka");
+    let cfg_dir = root.join("etc-xdg").join("sofka");
+    let user_dir = root.join("user").join("sofka");
     std::fs::create_dir_all(data_dir.join("conf.d")).unwrap();
     std::fs::create_dir_all(cfg_dir.join("conf.d")).unwrap();
     std::fs::create_dir_all(&user_dir).unwrap();
 
-    let data_file = data_dir.join("conf.d/10-cluster.yaml");
-    let sys_file = cfg_dir.join("conf.d/10-sys.toml");
+    let data_file = data_dir.join("conf.d").join("10-cluster.yaml");
+    let sys_file = cfg_dir.join("conf.d").join("10-sys.toml");
     let user_base = user_dir.join("config.toml");
     std::fs::write(
         &data_file,

@@ -313,7 +313,7 @@ fn plugin_prompt_accepts_missing_or_always() {
 async fn cancelling_plugin_confirmation_keeps_running_plugin_and_redacts_credential_inputs() {
     let (mut app, _rx) = app_with_pod();
 
-    let mut background = named_plugin("sleep", &["10"]);
+    let mut background = sleep_plugin();
     background.name = "Background".into();
     background.palette = Some("bg-plugin".into());
     background.output = Some("background".into());

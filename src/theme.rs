@@ -456,6 +456,42 @@ thread_local! {
     static TEST_CURSOR_STYLE: Cell<CursorStyle> = const { Cell::new(CursorStyle::Bar) };
 }
 
+/// Reset thread-local test theme state back to clean defaults so reused test
+/// worker threads never inherit a palette, background fill, or cursor style
+/// left behind by an earlier test.
+#[cfg(test)]
+pub(crate) fn reset_for_test() {
+    TEST_PALETTE.with(|c| c.set(None));
+    TEST_BACKGROUND.with(|c| c.set(false));
+    TEST_CURSOR_STYLE.with(|c| c.set(CursorStyle::Bar));
+}
+
+/// RAII guard that serializes tests mutating shared/thread-local theme state
+/// and restores clean defaults on drop (even if a test panics).
+#[cfg(test)]
+pub(crate) struct TestGuard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+#[cfg(test)]
+impl Drop for TestGuard {
+    fn drop(&mut self) {
+        reset_for_test();
+        if ACTIVE.get().is_some() {
+            set_shared(catppuccin_mocha());
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_guard() -> TestGuard {
+    static LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
+    let guard = LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    reset_for_test();
+    TestGuard(guard)
+}
+
 /// Install the active palette. If called after startup, replaces the active
 /// palette so `:skin` can update colors without restarting the TUI.
 pub fn init(p: Palette) {
@@ -853,6 +889,7 @@ mod tests {
 
     #[test]
     fn marked_cursor_row_text_is_readable_in_every_builtin_skin() {
+        let _guard = test_guard();
         for name in BUILTIN_NAMES {
             set(builtin(name).unwrap());
             let style = selected_marked_row();
@@ -866,6 +903,7 @@ mod tests {
 
     #[test]
     fn cursor_tint_keeps_status_colors_readable_in_every_builtin_skin() {
+        let _guard = test_guard();
         set_cursor_style(CursorStyle::Tint);
         for name in BUILTIN_NAMES {
             set(builtin(name).unwrap());
@@ -937,6 +975,7 @@ mod tests {
     /// (populating the cache), swap the palette, and read again.
     #[test]
     fn live_skin_change_invalidates_the_cached_palette() {
+        let _guard = test_guard();
         let mocha = builtin("catppuccin-mocha").unwrap();
         let dawn = builtin("rose-pine-dawn").unwrap();
         assert_ne!(mocha.base, dawn.base, "test needs two distinct palettes");

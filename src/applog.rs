@@ -309,7 +309,6 @@ fn push_value(out: &mut String, raw: &str) {
 pub(crate) struct Writer {
     path: PathBuf,
     max_bytes: u64,
-    file: File,
     lock: File,
     size: u64,
 }
@@ -325,6 +324,20 @@ fn open_append_private(path: &Path) -> std::io::Result<File> {
     options.open(path)
 }
 
+/// Open the advisory lock file with read+write access. On Windows,
+/// `File::lock()` (`LockFileEx`) requires write access (`FILE_WRITE_DATA`),
+/// which `append(true)` alone does not grant.
+fn open_lock_private(path: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.create(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
 impl Writer {
     pub(crate) fn open(path: &Path, max_bytes: u64) -> std::io::Result<Self> {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -332,13 +345,15 @@ impl Writer {
         }
         let mut lock_path = path.as_os_str().to_owned();
         lock_path.push(".lock");
-        let lock = open_append_private(&PathBuf::from(lock_path))?;
+        let lock = open_lock_private(&PathBuf::from(lock_path))?;
+        // Verify the target log file can be created/opened up front, then drop
+        // the handle so Windows never holds a sharing lock across rotations.
         let file = open_append_private(path)?;
         let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+        drop(file);
         Ok(Self {
             path: path.to_path_buf(),
             max_bytes: max_bytes.max(1),
-            file,
             lock,
             size,
         })
@@ -354,14 +369,13 @@ impl Writer {
 
     fn write_locked(&mut self, line: &str) -> std::io::Result<()> {
         // Another session can have replaced the file since the previous line.
-        let file = open_append_private(&self.path)?;
-        self.size = file.metadata()?.len();
-        self.file = file;
+        self.size = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
         if self.size + line.len() as u64 > self.max_bytes && self.size > 0 {
             self.rotate()?;
         }
-        self.file.write_all(line.as_bytes())?;
-        self.file.flush()?;
+        let mut file = open_append_private(&self.path)?;
+        file.write_all(line.as_bytes())?;
+        file.flush()?;
         self.size += line.len() as u64;
         Ok(())
     }
@@ -370,12 +384,9 @@ impl Writer {
     /// read by a human right after the session that produced it; an archive
     /// policy would only make the state directory grow without bound.
     fn rotate(&mut self) -> std::io::Result<()> {
-        self.file.flush()?;
         let mut rotated = self.path.clone().into_os_string();
         rotated.push(".1");
         std::fs::rename(&self.path, PathBuf::from(rotated))?;
-        let file = open_append_private(&self.path)?;
-        self.file = file;
         self.size = 0;
         Ok(())
     }
@@ -393,7 +404,6 @@ fn run_writer(
         while let Ok(entry) = rx.try_recv() {
             handle(writer, entry);
         }
-        let _ = writer.file.flush();
         let waiters: Vec<_> = {
             let mut pending = pending_flushes
                 .lock()
@@ -404,7 +414,6 @@ fn run_writer(
             let _ = ack.try_send(());
         }
     }
-    let _ = writer.file.flush();
     let mut pending = pending_flushes
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -646,7 +655,6 @@ mod tests {
                 .write(&format!("line {i} padded out to force a rotation\n"))
                 .expect("write");
         }
-        writer.file.flush().expect("flush");
 
         let current = std::fs::read_to_string(&path).expect("current");
         let rotated =

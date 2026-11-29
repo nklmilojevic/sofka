@@ -160,13 +160,14 @@ mod tests {
             include_str!("../../docs/plugins.md"),
             include_str!("../../nix/tests/config.toml"),
         ] {
-            let examples: Vec<_> = if doc.contains("```toml\n") {
+            let doc = doc.replace("\r\n", "\n");
+            let examples: Vec<&str> = if doc.contains("```toml\n") {
                 doc.split("```toml\n")
                     .skip(1)
                     .map(|s| s.split("```").next().unwrap())
                     .collect()
             } else {
-                vec![doc]
+                vec![doc.as_str()]
             };
             for text in examples {
                 let Ok(toml) = super::super::parse_doc(text) else {

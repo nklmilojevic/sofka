@@ -1312,6 +1312,7 @@ mod tests {
 
     #[test]
     fn missing_external_tools_are_reported_once_each_and_never_block_a_request() {
+        let present = if cfg!(windows) { "cmd" } else { "sh" };
         let mut versions = serde_json::json!([release("1.0.0", "active", None)]);
         versions[0]["requirements"] = serde_json::json!([
             {
@@ -1321,10 +1322,10 @@ mod tests {
             },
             {
                 "name": "sofka-absent-primary-40414",
-                "alternatives": ["sh"],
+                "alternatives": [present],
                 "install": "already present under an alternative name"
             },
-            {"name": "sh", "install": "already present"},
+            {"name": present, "install": "already present"},
         ]);
         let snapshot = snapshot(versions);
         let requests = [

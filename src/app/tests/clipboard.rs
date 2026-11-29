@@ -1,10 +1,23 @@
 use super::*;
 use std::os::unix::fs::PermissionsExt;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const CHILD: &str = "SOFKA_CLIPBOARD_TEST_CHILD";
 const TEXT: &str = "a\né Ж 中 😀\n'\" $() `command` \\";
 
 const CAT: &str = "SOFKA_CLIPBOARD_TEST_CAT";
+
+static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+
+fn unique_temp_dir(prefix: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "{prefix}-{}-{}",
+        std::process::id(),
+        NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    dir
+}
 
 /// The fake tools run with a `PATH` that holds only themselves, and `cat` is
 /// not under `/bin` everywhere (NixOS, Nix build sandboxes), so they get the
@@ -40,15 +53,7 @@ async fn copy_key_selects_clipboard_tools_and_preserves_text() {
         return;
     }
 
-    let directory = std::env::temp_dir().join(format!(
-        "sofka-clipboard-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir(&directory).unwrap();
+    let directory = unique_temp_dir("sofka-clipboard");
     let tools = ["clip.exe", "pbcopy", "wl-copy", "xclip", "xsel"];
     for (case, variable, clip_exists, succeeds, expected) in [
         (
@@ -177,15 +182,7 @@ const SELECTION_CHILD: &str = "SOFKA_SELECTION_COPY_TEST_CHILD";
 /// Run the test `name` again in a child process whose `PATH` holds only a
 /// `pbcopy` that records its input, so the copy reaches no real clipboard.
 async fn run_with_recording_pbcopy(name: &str) {
-    let directory = std::env::temp_dir().join(format!(
-        "sofka-selection-copy-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir(&directory).unwrap();
+    let directory = unique_temp_dir("sofka-selection-copy");
     let pbcopy = directory.join("pbcopy");
     std::fs::write(
         &pbcopy,

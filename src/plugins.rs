@@ -1243,6 +1243,7 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(unix)]
     fn job(command: &str, args: &[&str]) -> Job {
         Job {
             label: "test".into(),
@@ -1734,6 +1735,7 @@ default = "false"
         assert!(output.last().unwrap().contains("truncated"));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn capture_stops_chatty_processes_before_unbounded_allocation() {
         let error =
@@ -1743,6 +1745,7 @@ default = "false"
         assert!(error.to_string().contains("exceeds 1 MiB"));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn activity_drains_both_pipes_without_ui_consumption_and_preserves_exact_caps() {
         let (activity, receiver) = activity::Activity::new();
@@ -1776,6 +1779,7 @@ default = "false"
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn activity_streams_before_adapter_exit_without_altering_stdout() {
         let (activity, mut receiver) = activity::Activity::new();
@@ -1804,6 +1808,7 @@ default = "false"
         assert_eq!(output.stderr, b"phase one\n");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn adapters_receive_stdin_and_run_in_their_package_directory() {
         let mut command = job("/bin/sh", &["-c", "pwd; cat"]);
@@ -1822,6 +1827,7 @@ default = "false"
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn managed_forward_waits_for_readiness_and_supplies_local_port() {
         let mut command = job("cat", &[]);
@@ -1849,6 +1855,7 @@ default = "false"
         assert_eq!(request["forward"]["remote_port"], 80);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn existing_forward_does_not_spawn_another_process() {
         let mut command = job("cat", &[]);

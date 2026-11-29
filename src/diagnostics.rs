@@ -996,17 +996,17 @@ mod tests {
         let root = std::env::temp_dir().join(format!("sofka-diag-xdg-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
 
-        let data_dir = root.join("share/sofka");
-        let cfg_dir = root.join("etc-xdg/sofka");
-        let user_dir = root.join("user/sofka");
+        let data_dir = root.join("share").join("sofka");
+        let cfg_dir = root.join("etc-xdg").join("sofka");
+        let user_dir = root.join("user").join("sofka");
         std::fs::create_dir_all(data_dir.join("conf.d")).unwrap();
         std::fs::create_dir_all(cfg_dir.join("conf.d")).unwrap();
         std::fs::create_dir_all(user_dir.join("conf.d")).unwrap();
 
-        let data_file = data_dir.join("conf.d/10-cluster.yaml");
-        let sys_file = cfg_dir.join("conf.d/10-sys.toml");
+        let data_file = data_dir.join("conf.d").join("10-cluster.yaml");
+        let sys_file = cfg_dir.join("conf.d").join("10-sys.toml");
         let user_base = user_dir.join("config.toml");
-        let user_dropin = user_dir.join("conf.d/20-user.toml");
+        let user_dropin = user_dir.join("conf.d").join("20-user.toml");
         std::fs::write(&data_file, "default_namespace: cluster\n").unwrap();
         std::fs::write(&sys_file, "readonly = false\n").unwrap();
         std::fs::write(&user_base, "[skin]\nname = \"nord\"\n").unwrap();
