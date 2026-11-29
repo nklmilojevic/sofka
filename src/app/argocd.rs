@@ -89,6 +89,7 @@ impl App {
         self.argocd_reselect = None;
         self.cancel_explain_request();
         self.argocd_source = Some(obj);
+        self.argocd_source_kind = self.kind.clone();
         self.mode = Mode::Argocd;
         self.spawn_argocd(false);
     }
@@ -146,14 +147,18 @@ impl App {
         let Some(obj) = self.argocd_source.clone() else {
             return;
         };
-        let Some(kind) = self.kind.clone() else {
+        let Some(kind) = self
+            .argocd_source_kind
+            .clone()
+            .or_else(|| self.kind.clone())
+        else {
             return;
         };
         let name = obj.metadata.name.clone().unwrap_or_default();
         let subject = format!("{}/{name}", kind.ar.kind);
         let title = self.argocd_title.clone();
-        let self_is_app = self.argocd_app_kind();
-        let self_is_appset = self.argocd_kind() && !self_is_app;
+        let self_is_app = Self::is_argocd_app_kind(&kind);
+        let self_is_appset = Self::is_argocd_kind(&kind) && !self_is_app;
         // Resolved here: the spawned task has no cluster registry. An
         // ApplicationSet report never fetches an Application, so it does not
         // need the CRD.
@@ -778,7 +783,10 @@ impl App {
                 context: self.cluster.context.clone(),
                 server: self.cluster.cluster_url.clone(),
                 source: self.argocd_source.clone()?,
-                kind: self.kind.clone()?,
+                kind: self
+                    .argocd_source_kind
+                    .clone()
+                    .or_else(|| self.kind.clone())?,
                 namespace: self.namespace.clone(),
                 filter: self.filter.clone(),
                 row,
@@ -978,6 +986,28 @@ async fn claimed_by_prefix(
     ))
 }
 
+/// Normalize a cluster URL for comparison, stripping a scheme's default port
+/// (`:443` on `https://`, `:80` on `http://`) in addition to trailing slashes
+/// and letter case.
+pub(super) fn canonical_server_url(server: &str) -> String {
+    let normalized = crate::k8s::normalize_server(server);
+    for (scheme, default_port) in [("https://", ":443"), ("http://", ":80")] {
+        if let Some(rest) = normalized.strip_prefix(scheme) {
+            let (authority, path) = match rest.find('/') {
+                Some(i) => (&rest[..i], &rest[i..]),
+                None => (rest, ""),
+            };
+            if let Some(host) = authority.strip_suffix(default_port)
+                && !host.is_empty()
+            {
+                return format!("{scheme}{host}{path}");
+            }
+            break;
+        }
+    }
+    normalized
+}
+
 /// Match `spec.destination` against the connected cluster, then the kubeconfig.
 fn resolve_destination(
     app: &DynamicObject,
@@ -991,10 +1021,19 @@ fn resolve_destination(
         current_server,
         |c| contexts.server_by_context.get(c).cloned(),
         |s| {
-            contexts
-                .by_server
-                .get(&crate::k8s::normalize_server(s))
-                .cloned()
+            let want = canonical_server_url(s);
+            contexts.by_server.get(&want).cloned().or_else(|| {
+                contexts
+                    .clusters
+                    .iter()
+                    .find(|(ctx, _)| {
+                        contexts
+                            .server_by_context
+                            .get(ctx)
+                            .is_some_and(|srv| canonical_server_url(srv) == want)
+                    })
+                    .map(|(ctx, _)| ctx.clone())
+            })
         },
         |n| argocd::context_for_name(n, &contexts.clusters),
     )
@@ -1011,23 +1050,23 @@ pub(super) fn classify_destination(
     context_for_name: impl Fn(&str) -> Option<String>,
 ) -> Destination {
     // Local means the same server, not the same context name.
-    let here = crate::k8s::normalize_server(current_server);
+    let here = canonical_server_url(current_server);
     let resolved = |ctx: String| {
-        if server_for_context(&ctx).is_some_and(|s| crate::k8s::normalize_server(&s) == here) {
+        if server_for_context(&ctx).is_some_and(|s| canonical_server_url(&s) == here) {
             Destination::Current
         } else {
             Destination::Context(ctx)
         }
     };
     if !server.is_empty() {
-        let normalized = crate::k8s::normalize_server(server);
+        let normalized = canonical_server_url(server);
         // Argo writes the in-cluster destination as the Kubernetes service
-        // URL, with or without the implicit port.
+        // URL (short or FQDN), with or without the implicit `:443` port.
         let in_cluster = matches!(
             normalized.as_str(),
-            "https://kubernetes.default.svc" | "https://kubernetes.default.svc:443"
+            "https://kubernetes.default.svc" | "https://kubernetes.default.svc.cluster.local"
         );
-        if in_cluster || normalized == crate::k8s::normalize_server(current_server) {
+        if in_cluster || normalized == here {
             return Destination::Current;
         }
         return match context_for_server(server) {
@@ -1127,14 +1166,15 @@ impl App {
     /// Position rather than name: two managed resources can share a kind,
     /// namespace and name when their API groups differ, so no string built from
     /// the row identifies it.
-    fn managed_row_ordinal(&self, index: usize) -> Option<usize> {
+    pub(super) fn managed_row_ordinal(&self, index: usize) -> Option<usize> {
+        let item = self.argocd_items.get(index)?;
+        if item.indent != 1 {
+            return None;
+        }
         let heading = self.argocd_items[..index]
             .iter()
             .rposition(|f| f.level == Level::Heading)?;
         if !is_argocd_resource_heading(&self.argocd_items[heading].text) {
-            return None;
-        }
-        if self.argocd_items[index].indent != 1 {
             return None;
         }
         let ordinal = self.argocd_items[heading + 1..index]

@@ -78,14 +78,15 @@ impl App {
                 }
             }
             // Debug an ephemeral container targeting this container's namespace
-            // (`kubectl debug --target`). The picker's pod is the selected row,
-            // so request_debug reads it back from the table selection.
+            // (`kubectl debug --target`), using the pod captured when the
+            // picker opened so watch updates cannot redirect it.
             (Some(Action::Debug), _) => {
                 if let Some(i) = self.container_state.selected()
                     && let Some(c) = self.container_list.get(i).cloned()
+                    && let Some((ns, name)) = self.container_pod.clone()
                 {
                     self.mode = Mode::Table;
-                    self.request_debug(Some(c));
+                    self.request_debug_target(ns, name, Some(c), None);
                 }
             }
             _ => {}
@@ -409,6 +410,8 @@ impl App {
                     Mode::Dir
                 } else if self.over_argocd_view() {
                     Mode::Argocd
+                } else if self.drain_confirmation() {
+                    Mode::Drain
                 } else if self.prompt_over_document() {
                     Mode::Detail
                 } else {
@@ -453,6 +456,8 @@ impl App {
                     Mode::Dir
                 } else if self.over_argocd_view() {
                     Mode::Argocd
+                } else if self.drain_confirmation() {
+                    Mode::Drain
                 } else if self.prompt_over_document() {
                     Mode::Detail
                 } else {

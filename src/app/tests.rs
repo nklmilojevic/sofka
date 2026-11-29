@@ -9,6 +9,7 @@ use tokio::sync::mpsc::{self, Receiver};
 mod api_resources;
 #[cfg(unix)]
 mod clipboard;
+mod cluster_ops;
 mod config_apply;
 mod context_badge;
 mod credentials;
@@ -4194,10 +4195,14 @@ async fn notify_note_prefixes_messages_and_replaces_without_toggling_off() {
     let long = deliver(&mut app).unwrap();
     assert!(long.ends_with("pod/web: Ready True → False"), "{long}");
 
-    // Bare :notify still toggles it off and forgets the note.
+    // Bare :notify still toggles it off, drops late messages from the stopped
+    // watch, and forgets the note when re-enabled.
     run(&mut app, ":notify");
     assert!(app.notify_tasks.is_empty());
     assert!(app.notify_notes.is_empty());
+    assert_eq!(deliver(&mut app), None);
+    run(&mut app, ":notify");
+    assert_eq!(app.notify_tasks.len(), 1);
     assert_eq!(
         deliver(&mut app).as_deref(),
         Some("pod/web: Ready True → False")
@@ -4295,6 +4300,8 @@ async fn context_switch_stops_notifications_and_drops_stale_messages() {
 #[tokio::test]
 async fn notify_msg_flashes_and_queues_bell() {
     let (mut app, _rx) = test_app();
+    app.notify_tasks
+        .insert("pods/default/web".into(), tokio::spawn(async {}));
     app.handle_msg(Msg::Notify {
         epoch: app.notify_epoch,
         id: "pods/default/web".into(),
@@ -4316,6 +4323,8 @@ async fn notification_bursts_coalesce_into_one_delivery() {
     // leave as a single bounded delivery.
     let (mut app, _rx) = test_app();
     let epoch = app.notify_epoch;
+    app.notify_tasks
+        .insert("pods/default/web".into(), tokio::spawn(async {}));
     app.handle_msg(Msg::Notify {
         epoch,
         id: "pods/default/web".into(),
@@ -7987,6 +7996,7 @@ async fn every_async_result_is_scoped_to_its_own_operation() {
         claim: find,
         deleted: 2,
         failed: Vec::new(),
+        cleaned: Vec::new(),
     });
     assert_eq!(app.flash, "deleting 3 pods…");
 
@@ -8093,6 +8103,8 @@ async fn background_status_borrows_the_bar_without_orphaning_an_action() {
     assert_eq!(app.flash, "scaled web → 3");
 
     let claim = app.claim_status("draining node-1…");
+    app.notify_tasks
+        .insert("pods/default/web".into(), tokio::spawn(async {}));
     app.handle_msg(Msg::Notify {
         epoch: app.notify_epoch,
         id: "pods/default/web".into(),
@@ -9715,7 +9727,7 @@ fn argocd_appset_suspend_stashes_and_sets_create_only() {
 }
 
 #[test]
-fn argocd_appset_suspend_defaults_stash_to_sync_when_absent() {
+fn argocd_appset_suspend_stashes_null_when_absent_so_resume_does_not_escalate() {
     let mut o = obj(argocd_appset("guestbook-set"));
     if let Some(v) = o.data.pointer_mut("/spec/syncPolicy") {
         v.as_object_mut().unwrap().remove("applicationsSync");
@@ -9733,7 +9745,7 @@ fn argocd_appset_suspend_defaults_stash_to_sync_when_absent() {
         .decode(stash)
         .unwrap();
     let restored: Value = serde_json::from_slice(&decoded).unwrap();
-    assert_eq!(restored, json!("sync"));
+    assert_eq!(restored, json!(null));
 }
 
 #[test]
@@ -9758,10 +9770,10 @@ fn argocd_appset_resume_restores_from_annotation() {
 }
 
 #[test]
-fn argocd_appset_resume_without_annotation_defaults_to_sync() {
+fn argocd_appset_resume_without_annotation_clears_override_without_escalating() {
     let o = obj(argocd_appset("guestbook-set"));
     let p = argocd_appset_suspend_patch(&o, false);
-    assert_eq!(p["spec"]["syncPolicy"]["applicationsSync"], json!("sync"));
+    assert_eq!(p["spec"]["syncPolicy"]["applicationsSync"], json!(null));
     assert!(p["metadata"].is_null() || p["metadata"]["annotations"].is_null());
 }
 
@@ -14602,26 +14614,32 @@ async fn transfer_menu_chains_download_prompts() {
 #[tokio::test]
 async fn transfer_argv_pins_context_and_direction() {
     let (app, _rx) = test_app();
-    let argv = app.cp_argv(
-        "default",
-        "p",
-        Some("sidecar"),
-        false,
-        "/var/log/app.log",
-        "app.log",
-    );
+    let argv = app
+        .cp_argv(
+            "default",
+            "p",
+            Some("sidecar"),
+            false,
+            "/var/log/app.log",
+            "app.log",
+        )
+        .unwrap();
     assert_eq!(&argv[..3], ["kubectl", "--context", "test"]);
     assert_eq!(argv[3], "cp");
     let n = argv.iter().position(|a| a == "-n").unwrap();
     assert_eq!(argv[n + 1], "default");
     let c = argv.iter().position(|a| a == "-c").unwrap();
     assert_eq!(argv[c + 1], "sidecar");
+    assert_eq!(argv[argv.len() - 3], "--");
     // Download: remote source, local destination.
     assert_eq!(argv[argv.len() - 2], "p:/var/log/app.log");
     assert_eq!(argv[argv.len() - 1], "app.log");
 
     // Upload flips the direction (and no -c without a container pin).
-    let argv = app.cp_argv("default", "p", None, true, "notes.txt", "/tmp/notes.txt");
+    let argv = app
+        .cp_argv("default", "p", None, true, "notes.txt", "/tmp/notes.txt")
+        .unwrap();
+    assert_eq!(argv[argv.len() - 3], "--");
     assert_eq!(argv[argv.len() - 2], "notes.txt");
     assert_eq!(argv[argv.len() - 1], "p:/tmp/notes.txt");
     assert!(!argv.contains(&"-c".to_string()));
@@ -15148,7 +15166,13 @@ fn drainable_pod_skips_daemonset_mirror_and_completed_pods() {
     assert!(!drainable_pod(&pod(json!({
         "metadata": {
             "name": "ds",
-            "ownerReferences": [{"kind": "DaemonSet", "name": "agent", "uid": "ds"}]
+            "ownerReferences": [{
+                "apiVersion": "apps/v1",
+                "kind": "DaemonSet",
+                "name": "agent",
+                "uid": "ds",
+                "controller": true
+            }]
         },
         "status": {"phase": "Running"}
     }))));
@@ -17296,9 +17320,19 @@ async fn node_debug_previews_host_access_then_launches_debug_pod() {
     assert!(argv.iter().any(|a| a == "--image=busybox:latest"));
     assert!(argv.iter().any(|a| a == "--profile=sysadmin"));
     assert!(argv.iter().any(|a| a == "kube-system"));
+    let c_idx = argv
+        .iter()
+        .position(|a| a == "-c")
+        .expect("unique -c container");
+    let container = argv[c_idx + 1].clone();
+    assert!(container.starts_with("sofka-dbg-"), "{container}");
     assert_eq!(
         app.launched_node_debuggers,
-        vec![("kube-system".into(), "node-a".into())]
+        vec![LaunchedNodeDebugger {
+            namespace: "kube-system".into(),
+            node: "node-a".into(),
+            container,
+        }]
     );
     assert!(
         app.journal.lines().iter().any(|l| l.contains("node-debug")),
@@ -17335,7 +17369,11 @@ async fn debug_clean_without_launches_warns() {
 #[tokio::test]
 async fn debug_clean_confirms_when_debuggers_were_launched() {
     let (mut app, _rx) = app_with_node();
-    app.launched_node_debuggers = vec![("default".into(), "node-a".into())];
+    app.launched_node_debuggers = vec![LaunchedNodeDebugger {
+        namespace: "default".into(),
+        node: "node-a".into(),
+        container: "sofka-dbg-test".into(),
+    }];
     app.request_debug_cleanup();
     assert_eq!(app.mode, Mode::Confirm);
     assert!(
@@ -27394,14 +27432,16 @@ async fn a_transfer_job_carries_the_direction_into_every_part_of_itself() {
         ],
     );
 
-    let down = app.begin_transfer(
-        "ns".into(),
-        "api-0".into(),
-        Some("app".into()),
-        false,
-        "/srv/big.tar".into(),
-        "/tmp/big.tar".into(),
-    );
+    let down = app
+        .begin_transfer(
+            "ns".into(),
+            "api-0".into(),
+            Some("app".into()),
+            false,
+            "/srv/big.tar".into(),
+            "/tmp/big.tar".into(),
+        )
+        .unwrap();
     // Downloads read the volume once; nothing waits on their stdin.
     assert!(!down.exec.contains(&"-i".to_string()), "{:?}", down.exec);
     assert_eq!(down.cp[down.cp.len() - 2], "api-0:/srv/big.tar");
@@ -27412,40 +27452,46 @@ async fn a_transfer_job_carries_the_direction_into_every_part_of_itself() {
 
     // A directory has no size in a listing, so its total can only come from
     // `du` — the job says so by carrying none.
-    let dir = app.begin_transfer(
-        "ns".into(),
-        "api-0".into(),
-        Some("app".into()),
-        false,
-        "/srv/cache".into(),
-        "/tmp/cache".into(),
-    );
+    let dir = app
+        .begin_transfer(
+            "ns".into(),
+            "api-0".into(),
+            Some("app".into()),
+            false,
+            "/srv/cache".into(),
+            "/tmp/cache".into(),
+        )
+        .unwrap();
     assert_eq!(dir.known, None);
 
     // An upload from somewhere other than the local pane gets no row, the
     // same way: `t` takes typed paths too.
-    let stray = app.begin_transfer(
-        "ns".into(),
-        "api-0".into(),
-        Some("app".into()),
-        true,
-        "/somewhere/else/notes.txt".into(),
-        "/srv/notes.txt".into(),
-    );
+    let stray = app
+        .begin_transfer(
+            "ns".into(),
+            "api-0".into(),
+            Some("app".into()),
+            true,
+            "/somewhere/else/notes.txt".into(),
+            "/srv/notes.txt".into(),
+        )
+        .unwrap();
     assert_eq!(stray.known, None);
     assert_eq!(app.transfers.last().and_then(|t| t.anchor.clone()), None);
 
     // A path the browser is not showing gets no row: `t` transfers any path
     // the user types, and a bar on the row that happens to share its name
     // would point at the wrong file.
-    let elsewhere = app.begin_transfer(
-        "ns".into(),
-        "api-0".into(),
-        Some("app".into()),
-        false,
-        "/elsewhere/big.tar".into(),
-        "/tmp/big.tar".into(),
-    );
+    let elsewhere = app
+        .begin_transfer(
+            "ns".into(),
+            "api-0".into(),
+            Some("app".into()),
+            false,
+            "/elsewhere/big.tar".into(),
+            "/tmp/big.tar".into(),
+        )
+        .unwrap();
     assert_eq!(elsewhere.known, None);
     assert_eq!(
         app.transfers
@@ -27456,14 +27502,16 @@ async fn a_transfer_job_carries_the_direction_into_every_part_of_itself() {
     );
     assert!(app.pane_transfers(Pane::Remote, "/srv").is_empty());
 
-    let up = app.begin_transfer(
-        "ns".into(),
-        "api-0".into(),
-        Some("app".into()),
-        true,
-        "/tmp/notes.txt".into(),
-        "/srv/notes.txt".into(),
-    );
+    let up = app
+        .begin_transfer(
+            "ns".into(),
+            "api-0".into(),
+            Some("app".into()),
+            true,
+            "/tmp/notes.txt".into(),
+            "/srv/notes.txt".into(),
+        )
+        .unwrap();
     // The upload's watcher lives until its stdin closes, so it must have one.
     assert!(up.exec.contains(&"-i".to_string()), "{:?}", up.exec);
     // And its size comes from a `stat` in the task, not from the local
@@ -29047,7 +29095,7 @@ async fn drain_api_case(
         ..Default::default()
     });
     drain_open(&mut app);
-    if eviction_code == 429 {
+    if matches!(eviction_code, 409 | 429) {
         drain_field(&mut app, 5, "1s");
     }
     drain_start(&mut app);
@@ -29083,7 +29131,13 @@ async fn drain_form_cancels_resets_and_validates_options() {
     assert_eq!(options.grace_period, Some(0));
     assert_eq!(options.timeout, Duration::from_secs(5405));
     assert!(options.force && options.delete_emptydir && options.disable_eviction);
+    // Esc on the drain confirmation returns to the drain form with options intact.
     app.handle_key(press(KeyCode::Esc)).unwrap();
+    assert_eq!(app.mode, Mode::Drain);
+    assert!(app.drain.options.force && app.drain.options.delete_emptydir);
+    // A second Esc closes the form back to the table, and reopening resets it.
+    app.handle_key(press(KeyCode::Esc)).unwrap();
+    assert_eq!(app.mode, Mode::Table);
     drain_open(&mut app);
     assert_eq!(app.drain.options, drain::DrainOptions::default());
     assert!(app.drain.grace.is_empty() && app.drain.timeout.is_empty());
@@ -29118,8 +29172,11 @@ async fn drain_respects_readonly_denial_bulk_limit_and_typed_confirmation() {
         app.handle_key(press(KeyCode::Char(c))).unwrap();
     }
     app.handle_key(press(KeyCode::Enter)).unwrap();
+    assert_eq!(app.mode, Mode::Drain);
     assert!(app.flash.contains("did not match"));
     assert!(api.lock().unwrap().requests.is_empty());
+    app.handle_key(press(KeyCode::Esc)).unwrap();
+    assert_eq!(app.mode, Mode::Table);
     app.guardrails[0].max_bulk = Some(1);
     apply(
         &mut app,
@@ -43528,12 +43585,14 @@ async fn drain_review_ctrl_c_cancels_each_confirmation_without_quitting() {
         }
         app.handle_key(ctrl(KeyCode::Char('c'))).unwrap();
         assert!(!app.should_quit, "{confirmation:?}");
-        assert_eq!(app.mode, Mode::Table);
+        assert_eq!(app.mode, Mode::Drain);
         assert!(app.confirm_action.is_none());
         assert!(app.prompt_kind.is_none());
         assert!(!app.drain.started());
         assert!(api.lock().unwrap().requests.is_empty());
 
+        app.handle_key(press(KeyCode::Esc)).unwrap();
+        assert_eq!(app.mode, Mode::Table);
         app.handle_key(ctrl(KeyCode::Char('d'))).unwrap();
         assert_eq!(app.mode, Mode::Confirm);
         assert!(!app.drain_confirmation());

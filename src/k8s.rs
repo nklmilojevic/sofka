@@ -1225,6 +1225,12 @@ impl Cluster {
         self.cli_context.as_deref()
     }
 
+    pub fn rename_cli_context(&mut self, old: &str, new: &str) {
+        if self.cli_context.as_deref() == Some(old) {
+            self.cli_context = Some(new.to_string());
+        }
+    }
+
     /// All context names from the kubeconfig.
     /// Context names from the kubeconfig. A read/parse failure is an error,
     /// not an empty list — "no contexts" and "your kubeconfig is invalid"

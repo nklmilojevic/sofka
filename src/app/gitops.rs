@@ -31,6 +31,7 @@ impl App {
         self.gitops_state.select(None);
         self.cancel_explain_request();
         self.gitops_source = Some(obj);
+        self.gitops_source_kind = self.kind.clone();
         self.mode = Mode::Gitops;
         self.spawn_gitops();
     }
@@ -46,10 +47,14 @@ impl App {
         let Some(obj) = self.gitops_source.clone() else {
             return;
         };
-        let Some(kind) = self.kind.clone() else {
+        let Some(kind) = self
+            .gitops_source_kind
+            .clone()
+            .or_else(|| self.kind.clone())
+        else {
             return;
         };
-        let plural = self.kind_plural.clone();
+        let plural = kind.ar.plural.to_lowercase();
         let is_resourceset = plural == "resourcesets" && kind.ar.group == FLUX_OPERATOR_GROUP;
         let is_terraform = gitops::is_terraform(&kind.ar.group, &kind.ar.plural);
         let group = kind.ar.group.clone();

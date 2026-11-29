@@ -459,9 +459,10 @@ impl DrainWorker {
                 else {
                     bail!("{label}: pod has no controller and will not be replaced");
                 };
+                let owner_group = api_group(&owner.api_version);
                 let identity = (
                     pod.metadata.namespace.clone(),
-                    owner.api_version.clone(),
+                    owner_group.to_string(),
                     owner.kind.clone(),
                     owner.name.clone(),
                     owner.uid.clone(),
@@ -473,6 +474,11 @@ impl DrainWorker {
                     .kinds
                     .iter()
                     .find(|k| k.ar.api_version == owner.api_version && k.ar.kind == owner.kind)
+                    .or_else(|| {
+                        self.kinds
+                            .iter()
+                            .find(|k| k.ar.group == owner_group && k.ar.kind == owner.kind)
+                    })
                 else {
                     bail!(
                         "{label}: cannot resolve controller {}/{}",
@@ -503,8 +509,35 @@ impl DrainWorker {
         let mut accepted = HashSet::new();
         let mut backoff = Duration::from_secs(1);
         loop {
-            let pods = self.pod_list(node).await?;
-            self.validate(&pods, &accepted).await?;
+            let pods = match self.pod_list(node).await {
+                Ok(pods) => pods,
+                Err(e) if retryable(&e) => {
+                    self.send(
+                        format!("Node: {node}\nRetry in {}s: {e:#}", backoff.as_secs()),
+                        false,
+                        false,
+                    )
+                    .await;
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(Duration::from_secs(10));
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            if let Err(e) = self.validate(&pods, &accepted).await {
+                if retryable(&e) {
+                    self.send(
+                        format!("Node: {node}\nRetry in {}s: {e:#}", backoff.as_secs()),
+                        false,
+                        false,
+                    )
+                    .await;
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(Duration::from_secs(10));
+                    continue;
+                }
+                return Err(e);
+            }
             let remaining: Vec<_> = pods.iter().filter(|p| eligible(p, true)).collect();
             if remaining.is_empty() {
                 return Ok(());
@@ -548,12 +581,13 @@ impl DrainWorker {
                 )
                 .await;
             }
-            tokio::time::sleep(backoff).await;
-            backoff = if blocked.is_empty() {
-                Duration::from_secs(1)
+            if blocked.is_empty() {
+                backoff = Duration::from_secs(1);
+                tokio::time::sleep(backoff).await;
             } else {
-                (backoff * 2).min(Duration::from_secs(10))
-            };
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(Duration::from_secs(10));
+            }
         }
     }
 
@@ -606,21 +640,36 @@ async fn api_call<T>(
 }
 
 fn retryable(error: &anyhow::Error) -> bool {
-    error.is::<tokio::time::error::Elapsed>()
-        || error
-            .downcast_ref::<kube::Error>()
-            .is_some_and(|e| match e {
-                kube::Error::Api(e) => matches!(e.code, 408 | 429 | 500 | 502 | 503 | 504),
-                kube::Error::Service(_) | kube::Error::HyperError(_) => true,
-                _ => false,
-            })
+    error.chain().any(|cause| {
+        cause.is::<tokio::time::error::Elapsed>()
+            || cause
+                .downcast_ref::<kube::Error>()
+                .is_some_and(|e| match e {
+                    kube::Error::Api(e) => {
+                        matches!(e.code, 408 | 409 | 429 | 500 | 502 | 503 | 504)
+                    }
+                    kube::Error::Service(_) | kube::Error::HyperError(_) => true,
+                    _ => false,
+                })
+    })
+}
+
+fn api_group(api_version: &str) -> &str {
+    api_version.rsplit_once('/').map_or("", |(g, _)| g)
+}
+
+pub(super) fn is_daemonset_pod(pod: &Pod) -> bool {
+    pod.metadata.owner_references.as_ref().is_some_and(|refs| {
+        refs.iter().any(|r| {
+            r.controller == Some(true)
+                && r.kind == "DaemonSet"
+                && matches!(api_group(&r.api_version), "apps" | "extensions")
+        })
+    })
 }
 
 fn daemonset(pod: &Pod) -> bool {
-    pod.metadata
-        .owner_references
-        .as_ref()
-        .is_some_and(|refs| refs.iter().any(|r| r.kind == "DaemonSet"))
+    is_daemonset_pod(pod)
 }
 
 fn eligible(pod: &Pod, skip_daemonsets: bool) -> bool {
@@ -635,7 +684,6 @@ fn eligible(pod: &Pod, skip_daemonsets: bool) -> bool {
             pod.status.as_ref().and_then(|s| s.phase.as_deref()),
             Some("Succeeded" | "Failed")
         )
-        && !(skip_daemonsets && daemonset(pod))
 }
 
 fn pod_label(pod: &Pod) -> String {

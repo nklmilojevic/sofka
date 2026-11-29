@@ -132,15 +132,21 @@ See [Plugin safety controls](plugin-authoring.md#safety-controls).
 
 ## Node drain
 
-A drain first cordons the node, then checks its pods. It stops for that node
-if an eligible pod has no controller, uses an `emptyDir` volume, or has no UID.
-The error identifies the pod and the reason. No pods on that node are evicted
-when this check fails. The node remains cordoned. Other selected nodes can
-still be processed.
+A drain first cordons the node, then checks its pods. By default it stops if an
+eligible pod has no live controller, uses an `emptyDir` volume, or has no UID;
+the drain options form offers explicit opt-in overrides for unmanaged pods
+(`Force`), `emptyDir` data (`Delete emptyDir data`), DaemonSet blocking
+(`Ignore DaemonSets`, on by default), and PodDisruptionBudget eviction
+(`Disable eviction`). The error identifies the pod and the reason. No pods on
+that node are evicted when this check fails. The node remains cordoned, and a
+multi-node drain stops on the first failing, cancelled, or timed-out node,
+leaving remaining nodes unstarted and reporting completed, incomplete,
+unstarted, and still-cordoned nodes.
 
-Drain uses the eviction API with the listed pod's UID. It does not use direct
-pod deletion if eviction fails. This preserves PodDisruptionBudget checks and
-prevents eviction of a replacement pod with the same name. A pod-specific
-not-found response means the original pod is already gone. Other API errors
-are reported, including an unavailable eviction endpoint. Drain has no override
-for unmanaged pods or `emptyDir` data loss.
+By default, drain uses the eviction API with the listed pod's UID and never
+falls back automatically to direct pod deletion if eviction fails. This
+preserves PodDisruptionBudget checks and prevents eviction of a replacement pod
+with the same name. A pod-specific not-found response means the original pod is
+already gone. Transient API errors (including `408`, `409`, `429`, `5xx`, and
+timeouts) are retried with backoff; permanent API errors are reported,
+including an unavailable eviction endpoint.

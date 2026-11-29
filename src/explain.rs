@@ -13,6 +13,7 @@
 //! evidence and renders the findings; [`Finding::target`] lets the view jump
 //! straight to the resource behind a line.
 
+use k8s_openapi::jiff::Timestamp;
 use kube::core::DynamicObject;
 use serde_json::Value;
 
@@ -122,12 +123,13 @@ fn explain_workload(ev: &Evidence, name: &str, out: &mut Vec<Finding>) {
     let updated = ptr_i64(d, "/status/updatedReplicas").unwrap_or(0);
 
     // DaemonSets count differently — desired is scheduled onto matching nodes.
+    // Omitted spec.replicas defaults to 1 in the Kubernetes API.
     let (desired, ds) = match ev.plural {
         "daemonsets" => (
             ptr_i64(d, "/status/desiredNumberScheduled").unwrap_or(0),
             true,
         ),
-        _ => (spec_replicas.unwrap_or(0), false),
+        _ => (spec_replicas.unwrap_or(1), false),
     };
     let ds_ready = ptr_i64(d, "/status/numberReady").unwrap_or(0);
     let ready = if ds { ds_ready } else { ready };
@@ -505,7 +507,7 @@ fn explain_cronjob(ev: &Evidence, name: &str, out: &mut Vec<Finding>) {
                 .metadata
                 .creation_timestamp
                 .as_ref()
-                .map(|t| short_datetime(&t.0.to_string()))
+                .map(|t| format_short_datetime(t.0))
                 .unwrap_or_default();
             out.push(
                 Finding::new(1, level, format!("Job/{jname}  {created}  {state}")).with_target(
@@ -913,20 +915,14 @@ fn explain_generic(ev: &Evidence, name: &str, out: &mut Vec<Finding>) {
         }
     }
 
-    // Node pressure conditions report a problem when True; Ready and generic
-    // conditions report a problem when False. Unknown remains a warning.
+    // Generic conditions report a problem when False or Unknown.
     for cond in conditions(ev.obj) {
         let ty = cstr(cond, "type");
         if ty == "Ready" {
             continue;
         }
         let status = cstr(cond, "status");
-        let pressure = ev.plural == "nodes"
-            && matches!(
-                ty,
-                "MemoryPressure" | "DiskPressure" | "PIDPressure" | "NetworkUnavailable"
-            );
-        if status == "Unknown" || status == if pressure { "True" } else { "False" } {
+        if status == "Unknown" || status == "False" {
             let detail = join_reason(cstr(cond, "reason"), cstr(cond, "message"));
             out.push(Finding::new(1, Level::Warn, format!("{ty}: {detail}")));
         }
@@ -948,12 +944,12 @@ fn append_events(ev: &Evidence, out: &mut Vec<Finding>) {
     // Newest first. Deliberately a *stable* sort: events routinely share a
     // timestamp, and preserving the API server's order for those reads better
     // than an arbitrary shuffle.
-    warnings.sort_by_key(|e| std::cmp::Reverse(event_time(e, ev.events_v1)));
+    warnings.sort_by_key(|e| std::cmp::Reverse(event_timestamp(e, ev.events_v1)));
     out.push(Finding::new(0, Level::Heading, "Recent evidence"));
     for e in warnings.into_iter().take(6) {
         let reason = ptr_str(&e.data, "/reason").unwrap_or_default();
         let msg = event_message(e, ev.events_v1);
-        let when = compact_time(&event_time(e, ev.events_v1));
+        let when = format_event_time(e, ev.events_v1);
         let text = format!("{when}  {reason}: {msg}");
         out.push(Finding::new(1, Level::Evidence, text));
     }
@@ -966,6 +962,24 @@ fn append_events(ev: &Evidence, out: &mut Vec<Finding>) {
 fn pod_status(pod: &DynamicObject) -> String {
     if pod.metadata.deletion_timestamp.is_some() {
         return "Terminating".into();
+    }
+    for cs in init_container_statuses(pod) {
+        if let Some(r) = ptr_str(cs, "/state/waiting/reason")
+            && r != "ContainerCreating"
+            && r != "PodInitializing"
+        {
+            return format!("Init:{r}");
+        }
+        if let Some(term) = cs.pointer("/state/terminated") {
+            let reason = term.get("reason").and_then(Value::as_str);
+            let exit_code = term.get("exitCode").and_then(Value::as_i64);
+            if let Some(r) = reason.filter(|r| !r.is_empty() && *r != "Completed") {
+                return format!("Init:{r}");
+            }
+            if let Some(code) = exit_code.filter(|c| *c != 0) {
+                return format!("Init:ExitCode:{code}");
+            }
+        }
     }
     for cs in container_statuses(pod) {
         if let Some(r) = ptr_str(cs, "/state/waiting/reason")
@@ -1022,7 +1036,11 @@ fn pod_is_ready(pod: &DynamicObject) -> bool {
 }
 
 fn pod_level(status: &str) -> Level {
-    match status {
+    let reason = status.strip_prefix("Init:").unwrap_or(status);
+    if reason.starts_with("ExitCode:") {
+        return Level::Critical;
+    }
+    match reason {
         "CrashLoopBackOff"
         | "ImagePullBackOff"
         | "ErrImagePull"
@@ -1031,7 +1049,8 @@ fn pod_level(status: &str) -> Level {
         | "Evicted"
         | "CreateContainerConfigError"
         | "CreateContainerError"
-        | "InvalidImageName" => Level::Critical,
+        | "InvalidImageName"
+        | "RunContainerError" => Level::Critical,
         "Completed" | "Succeeded" => Level::Info,
         _ => Level::Warn,
     }
@@ -1050,56 +1069,89 @@ fn pod_problems(pod: &DynamicObject) -> Vec<(Level, String)> {
         out.push((Level::Critical, format!("not scheduled: {detail}")));
     }
 
+    for cs in init_container_statuses(pod) {
+        let cname = cs.get("name").and_then(Value::as_str).unwrap_or("?");
+        let label = format!("init {cname}");
+        let sidecar = is_sidecar_init(pod, cname);
+        push_container_problem(cs, &label, true, sidecar, &mut out);
+    }
+
     for cs in container_statuses(pod) {
         let cname = cs.get("name").and_then(Value::as_str).unwrap_or("?");
-        let restarts = cs.get("restartCount").and_then(Value::as_i64).unwrap_or(0);
-        let ready = cs.get("ready").and_then(Value::as_bool) == Some(true);
+        push_container_problem(cs, cname, false, false, &mut out);
+    }
+    out
+}
 
-        if let Some(reason) = ptr_str(cs, "/state/waiting/reason") {
-            if reason == "ContainerCreating" || reason == "PodInitializing" {
-                out.push((Level::Info, format!("{cname}: {reason}")));
-                continue;
+fn push_container_problem(
+    cs: &Value,
+    label: &str,
+    init: bool,
+    sidecar: bool,
+    out: &mut Vec<(Level, String)>,
+) {
+    let restarts = cs.get("restartCount").and_then(Value::as_i64).unwrap_or(0);
+    let ready = cs.get("ready").and_then(Value::as_bool) == Some(true);
+
+    if let Some(reason) = ptr_str(cs, "/state/waiting/reason") {
+        if reason == "ContainerCreating" || reason == "PodInitializing" {
+            out.push((Level::Info, format!("{label}: {reason}")));
+            return;
+        }
+        let msg = ptr_str(cs, "/state/waiting/message").unwrap_or_default();
+        // For a crash loop the *last* termination explains the cause.
+        let last = last_termination(cs);
+        let mut text = format!("{label}: {reason}");
+        if let Some((lreason, code)) = &last
+            && reason == "CrashLoopBackOff"
+        {
+            text.push_str(&format!(
+                " (last: {lreason}, exit {code}, {restarts} restarts)"
+            ));
+        }
+        if !msg.is_empty() && reason != "CrashLoopBackOff" {
+            text.push_str(&format!(" — {}", one_line(msg)));
+        }
+        out.push((pod_level(reason), text));
+    } else if let Some(term) = cs.pointer("/state/terminated") {
+        let reason = term.get("reason").and_then(Value::as_str);
+        let code = term.get("exitCode").and_then(Value::as_i64).unwrap_or(0);
+        let completed = reason == Some("Completed") || (reason.is_none() && code == 0);
+        if !completed {
+            let reason = reason.filter(|r| !r.is_empty()).unwrap_or("Error");
+            out.push((
+                pod_level(reason),
+                format!("{label}: terminated {reason} (exit {code})"),
+            ));
+        } else if restarts > 0
+            && let Some((lreason, last_code)) = last_termination(cs)
+        {
+            out.push((
+                Level::Warn,
+                format!("{label}: {restarts} restarts (last: {lreason}, exit {last_code})"),
+            ));
+        }
+    } else if !ready {
+        if init && !sidecar {
+            if cs.pointer("/state/running").is_some() {
+                out.push((Level::Info, format!("{label}: running")));
             }
-            let msg = ptr_str(cs, "/state/waiting/message").unwrap_or_default();
-            // For a crash loop the *last* termination explains the cause.
-            let last = last_termination(cs);
-            let mut text = format!("{cname}: {reason}");
-            if let Some((lreason, code)) = &last
-                && reason == "CrashLoopBackOff"
-            {
-                text.push_str(&format!(
-                    " (last: {lreason}, exit {code}, {restarts} restarts)"
-                ));
-            }
-            if !msg.is_empty() && reason != "CrashLoopBackOff" {
-                text.push_str(&format!(" — {}", one_line(msg)));
-            }
-            out.push((pod_level(reason), text));
-        } else if let Some(reason) = ptr_str(cs, "/state/terminated/reason") {
-            if reason != "Completed" {
-                let code = ptr_i64(cs, "/state/terminated/exitCode").unwrap_or(0);
-                out.push((
-                    pod_level(reason),
-                    format!("{cname}: terminated {reason} (exit {code})"),
-                ));
-            }
-        } else if !ready {
+        } else {
             // Running but not ready: almost always a failing readiness probe.
             out.push((
                 Level::Warn,
-                format!("{cname}: running but not ready (readiness probe failing?)"),
+                format!("{label}: running but not ready (readiness probe failing?)"),
             ));
-        } else if restarts > 0 {
-            // Healthy now, but it has restarted — surface the OOM/last cause.
-            if let Some((lreason, code)) = last_termination(cs) {
-                out.push((
-                    Level::Warn,
-                    format!("{cname}: {restarts} restarts (last: {lreason}, exit {code})"),
-                ));
-            }
+        }
+    } else if restarts > 0 {
+        // Healthy now, but it has restarted — surface the OOM/last cause.
+        if let Some((lreason, code)) = last_termination(cs) {
+            out.push((
+                Level::Warn,
+                format!("{label}: {restarts} restarts (last: {lreason}, exit {code})"),
+            ));
         }
     }
-    out
 }
 
 /// `(reason, exitCode)` of a container's last termination, if any.
@@ -1122,6 +1174,26 @@ fn container_statuses(pod: &DynamicObject) -> Vec<&Value> {
         .and_then(Value::as_array)
         .map(|a| a.iter().collect())
         .unwrap_or_default()
+}
+
+fn init_container_statuses(pod: &DynamicObject) -> Vec<&Value> {
+    pod.data
+        .pointer("/status/initContainerStatuses")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().collect())
+        .unwrap_or_default()
+}
+
+fn is_sidecar_init(pod: &DynamicObject, name: &str) -> bool {
+    pod.data
+        .pointer("/spec/initContainers")
+        .and_then(Value::as_array)
+        .is_some_and(|list| {
+            list.iter().any(|c| {
+                c.get("name").and_then(Value::as_str) == Some(name)
+                    && c.get("restartPolicy").and_then(Value::as_str) == Some("Always")
+            })
+        })
 }
 
 fn conditions(obj: &DynamicObject) -> Vec<&Value> {
@@ -1172,37 +1244,43 @@ fn event_message(e: &DynamicObject, events_v1: bool) -> String {
     one_line(raw)
 }
 
-fn event_time(e: &DynamicObject, events_v1: bool) -> String {
+fn event_time_raw(e: &DynamicObject, events_v1: bool) -> Option<&str> {
     let d = &e.data;
-    let v = if events_v1 {
+    if events_v1 {
         ptr_str(d, "/series/lastObservedTime")
             .or_else(|| ptr_str(d, "/eventTime"))
             .or_else(|| ptr_str(d, "/deprecatedLastTimestamp"))
     } else {
         ptr_str(d, "/lastTimestamp").or_else(|| ptr_str(d, "/eventTime"))
-    };
-    v.map(String::from)
-        .or_else(|| {
-            e.metadata
-                .creation_timestamp
-                .as_ref()
-                .map(|ts| ts.0.to_string())
-        })
+    }
+}
+
+fn event_timestamp(e: &DynamicObject, events_v1: bool) -> Option<Timestamp> {
+    event_time_raw(e, events_v1)
+        .and_then(|raw| raw.parse::<Timestamp>().ok())
+        .or_else(|| e.metadata.creation_timestamp.as_ref().map(|ts| ts.0))
+}
+
+fn format_event_time(e: &DynamicObject, events_v1: bool) -> String {
+    if let Some(ts) = event_timestamp(e, events_v1) {
+        return ts.strftime("%H:%M:%S").to_string();
+    }
+    event_time_raw(e, events_v1)
+        .map(str::trim)
         .unwrap_or_default()
+        .to_string()
 }
 
-/// `2026-10-06 10:00:05` from an RFC 3339 time.
+/// `2026-10-06 10:00:05` in UTC from a [`Timestamp`].
+fn format_short_datetime(ts: Timestamp) -> String {
+    ts.strftime("%Y-%m-%d %H:%M:%S").to_string()
+}
+
+/// `2026-10-06 10:00:05` in UTC from an RFC 3339 time.
 fn short_datetime(raw: &str) -> String {
-    let trimmed = raw.trim_end_matches('Z');
-    let trimmed = trimmed.split('.').next().unwrap_or(trimmed);
-    trimmed.replacen('T', " ", 1)
-}
-
-fn compact_time(raw: &str) -> String {
-    let trimmed = raw.trim_end_matches('Z');
-    match trimmed.split_once('T') {
-        Some((_date, time)) => time.split('.').next().unwrap_or(time).to_string(),
-        None => raw.to_string(),
+    match raw.parse::<Timestamp>() {
+        Ok(ts) => format_short_datetime(ts),
+        Err(_) => raw.trim().to_string(),
     }
 }
 
@@ -1891,5 +1969,124 @@ mod tests {
                 "lastTransitionTime": "2026-10-01T08:00:00Z"}]}}));
         let f = explain(&ev("Node", "nodes", &node, &[], &[]));
         assert_eq!(f[0].text, "Node/worker is Ready since 2026-10-01 08:00:00");
+    }
+
+    #[test]
+    fn omitted_spec_replicas_defaults_to_one() {
+        let unready = obj(json!({
+            "apiVersion": "apps/v1", "kind": "Deployment",
+            "metadata": {"name": "web"},
+            "spec": {},
+            "status": {}
+        }));
+        let f = explain(&ev("Deployment", "deployments", &unready, &[], &[]));
+        assert_eq!(f[0].level, Level::Critical);
+        assert!(f[0].text.contains("unavailable"), "{}", f[0].text);
+        assert!(has(&f, Level::Critical, "desired 1 → updated 0 → ready 0"));
+
+        let ready = obj(json!({
+            "apiVersion": "apps/v1", "kind": "Deployment",
+            "metadata": {"name": "web"},
+            "spec": {},
+            "status": {"readyReplicas": 1, "updatedReplicas": 1, "availableReplicas": 1, "replicas": 1}
+        }));
+        let f = explain(&ev("Deployment", "deployments", &ready, &[], &[]));
+        assert_eq!(f[0].level, Level::Good);
+        assert!(f[0].text.contains("healthy"), "{}", f[0].text);
+    }
+
+    #[test]
+    fn init_container_failures_are_reported_and_completed_init_is_quiet() {
+        let broken = obj(json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": "web-0"},
+            "status": {
+                "phase": "Pending",
+                "conditions": [{"type": "Ready", "status": "False"}],
+                "initContainerStatuses": [{
+                    "name": "migrate", "ready": false, "restartCount": 4,
+                    "state": {"waiting": {"reason": "CrashLoopBackOff"}},
+                    "lastState": {"terminated": {"reason": "OOMKilled", "exitCode": 137}}
+                }],
+                "containerStatuses": [{
+                    "name": "app", "ready": false, "restartCount": 0,
+                    "state": {"waiting": {"reason": "PodInitializing"}}
+                }]
+            }
+        }));
+        let f = explain(&ev("Pod", "pods", &broken, &[], &[]));
+        assert_eq!(f[0].level, Level::Critical);
+        assert!(f[0].text.contains("Init:CrashLoopBackOff"), "{}", f[0].text);
+        assert!(has(
+            &f,
+            Level::Critical,
+            "init migrate: CrashLoopBackOff (last: OOMKilled, exit 137, 4 restarts)"
+        ));
+
+        let healthy = obj(json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": "web-1"},
+            "status": {
+                "phase": "Running",
+                "conditions": [{"type": "Ready", "status": "True"}],
+                "initContainerStatuses": [{
+                    "name": "migrate", "ready": false, "restartCount": 0,
+                    "state": {"terminated": {"reason": "Completed", "exitCode": 0}}
+                }],
+                "containerStatuses": [{
+                    "name": "app", "ready": true, "restartCount": 0,
+                    "state": {"running": {}}
+                }]
+            }
+        }));
+        let f = explain(&ev("Pod", "pods", &healthy, &[], &[]));
+        assert_eq!(f[0].level, Level::Good);
+        assert!(has(&f, Level::Info, "all containers ready"));
+    }
+
+    #[test]
+    fn events_sort_and_format_using_parsed_timestamps() {
+        let pod = obj(json!({
+            "apiVersion": "v1", "kind": "Pod", "metadata": {"name": "p"},
+            "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}],
+                       "containerStatuses": [{"name": "c", "ready": true, "state": {"running": {}}}]}
+        }));
+        // Fractional seconds beat whole seconds ('.' < 'Z' in ASCII broke string sort),
+        // and +02:00 offset is older than 14:00:00Z despite "15:" > "14:".
+        let e_offset_older = obj(json!({
+            "type": "Warning", "reason": "OffsetOld", "message": "13:00 UTC",
+            "lastTimestamp": "2026-01-01T15:00:00+02:00"
+        }));
+        let e_whole = obj(json!({
+            "type": "Warning", "reason": "Whole", "message": "14:03:00 UTC",
+            "lastTimestamp": "2026-01-01T14:03:00Z"
+        }));
+        let e_frac_newer = obj(json!({
+            "type": "Warning", "reason": "FracNew", "message": "14:03:00.5 UTC",
+            "lastTimestamp": "2026-01-01T14:03:00.500Z"
+        }));
+        let events = [e_offset_older, e_whole, e_frac_newer];
+        let f = explain(&ev("Pod", "pods", &pod, &[], &events));
+        let ev_lines: Vec<_> = f.iter().filter(|x| x.level == Level::Evidence).collect();
+        assert_eq!(ev_lines.len(), 3);
+        assert!(
+            ev_lines[0].text.starts_with("14:03:00  FracNew:"),
+            "{:?}",
+            ev_lines
+        );
+        assert!(
+            ev_lines[1].text.starts_with("14:03:00  Whole:"),
+            "{:?}",
+            ev_lines
+        );
+        assert!(
+            ev_lines[2].text.starts_with("13:00:00  OffsetOld:"),
+            "{:?}",
+            ev_lines
+        );
+        assert_eq!(
+            short_datetime("2026-10-06T12:00:05+02:00"),
+            "2026-10-06 10:00:05"
+        );
     }
 }

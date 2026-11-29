@@ -428,12 +428,14 @@ pub enum Msg {
         provider: Box<crate::providers::LogProvider>,
     },
     /// Result of a `:debug-clean` node-debugger cleanup: how many pods were
-    /// deleted and any per-pod failures (`ns/name: reason`).
+    /// deleted, any per-pod failures (`ns/name: reason`), and which tracked
+    /// debugger entries finished cleanly so failed entries stay tracked.
     DebuggersCleaned {
         generation: u64,
         claim: StatusClaim,
         deleted: usize,
         failed: Vec<String>,
+        cleaned: Vec<crate::app::LaunchedNodeDebugger>,
     },
     /// Result of a `:pvc-clean` sweep for leftover PVC-explore helper pods.
     PvcHelpersCleaned {
@@ -499,6 +501,15 @@ pub enum Msg {
     FleetRow {
         generation: u64,
         row: Box<crate::fleet::FleetRow>,
+    },
+    /// A `:dir` manifest file read off-thread for the detail viewer.
+    DirFile {
+        generation: u64,
+        claim: StatusClaim,
+        /// Matched against the browser's current request; older ones drop.
+        request: u64,
+        title: String,
+        result: Result<Vec<String>, String>,
     },
     /// A `:dir` selection rendered for apply (with its diff) or delete.
     DirPlan {

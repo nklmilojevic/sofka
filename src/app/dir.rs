@@ -16,6 +16,15 @@ use std::path::{Path, PathBuf};
 /// `-k` instead of `-f`.
 const KUSTOMIZATION_FILES: &[&str] = &["kustomization.yaml", "kustomization.yml", "Kustomization"];
 
+/// Cap on entries read from one directory in `:dir`.
+const MAX_DIR_ENTRIES: usize = 5_000;
+
+/// Cap on manifest file size opened in the detail viewer (4 MiB).
+pub(super) const MAX_MANIFEST_VIEW_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Ceiling on one `kubectl` invocation from `:dir` (render, diff, apply, delete).
+const KUBECTL_TIMEOUT: Duration = Duration::from_secs(60);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DirEntryKind {
     Dir,
@@ -101,11 +110,24 @@ impl DirBrowser {
     }
 }
 
+fn sort_dir_entries(out: &mut [DirEntry]) {
+    out.sort_by(|a, b| {
+        (b.kind != DirEntryKind::Manifest)
+            .cmp(&(a.kind != DirEntryKind::Manifest))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+}
+
 /// The directories, kustomizations, and YAML/JSON manifests in `dir`,
 /// directories first. Hidden entries are skipped.
-pub(super) fn read_manifest_dir(dir: &Path) -> Result<Vec<DirEntry>, String> {
+pub(super) fn read_manifest_dir_limited(
+    dir: &Path,
+    limit: usize,
+) -> Result<(Vec<DirEntry>, bool), String> {
     let read = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let mut out = Vec::new();
+    let mut truncated = false;
+    let compact_at = limit.saturating_mul(2).max(1);
     for entry in read.flatten() {
         let file_name = entry.file_name();
         let name = file_name.to_string_lossy().into_owned();
@@ -132,13 +154,20 @@ pub(super) fn read_manifest_dir(dir: &Path) -> Result<Vec<DirEntry>, String> {
             kind,
             size: (kind == DirEntryKind::Manifest).then_some(meta.len()),
         });
+        // Keep memory bounded while preserving the exact globally sorted
+        // prefix across arbitrary `read_dir` order.
+        if out.len() >= compact_at && out.len() > limit {
+            sort_dir_entries(&mut out);
+            out.truncate(limit);
+            truncated = true;
+        }
     }
-    out.sort_by(|a, b| {
-        (b.kind != DirEntryKind::Manifest)
-            .cmp(&(a.kind != DirEntryKind::Manifest))
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
-    Ok(out)
+    sort_dir_entries(&mut out);
+    if out.len() > limit {
+        out.truncate(limit);
+        truncated = true;
+    }
+    Ok((out, truncated))
 }
 
 fn is_manifest(name: &str) -> bool {
@@ -148,6 +177,61 @@ fn is_manifest(name: &str) -> bool {
 
 fn is_kustomization(dir: &Path) -> bool {
     KUSTOMIZATION_FILES.iter().any(|f| dir.join(f).is_file())
+}
+
+/// Whether `kubectl` would split `path` on `,` because `-f` parses a
+/// comma-separated filename list (`-k` takes a single directory path).
+pub(super) fn path_has_comma_for_f(path: &Path, kind: DirEntryKind) -> bool {
+    kind != DirEntryKind::Kustomization && path.to_string_lossy().contains(',')
+}
+
+const COMMA_PATH_ERROR: &str =
+    "kubectl -f splits paths containing ','; rename the path or use a kustomization";
+
+/// Read a manifest file up to `max_bytes`, rejecting non-regular files,
+/// oversized files, and non-UTF-8 content.
+pub(super) fn read_manifest_file(path: &Path, max_bytes: u64) -> Result<Vec<String>, String> {
+    use std::io::Read as _;
+    // Check before opening so a FIFO or device node cannot block `open()`.
+    let pre = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if !pre.is_file() {
+        return Err(format!("{}: not a regular file", path.display()));
+    }
+    if pre.len() > max_bytes {
+        return Err(format!(
+            "{}: file is too large to preview (limit: {} bytes)",
+            path.display(),
+            max_bytes
+        ));
+    }
+    let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{}: not a regular file", path.display()));
+    }
+    if meta.len() > max_bytes {
+        return Err(format!(
+            "{}: file is too large to preview (limit: {} bytes)",
+            path.display(),
+            max_bytes
+        ));
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if buf.len() as u64 > max_bytes {
+        return Err(format!(
+            "{}: file is too large to preview (limit: {} bytes)",
+            path.display(),
+            max_bytes
+        ));
+    }
+    let body = String::from_utf8(buf)
+        .map_err(|_| format!("{}: file is not valid UTF-8", path.display()))?;
+    Ok(body.lines().map(String::from).collect())
 }
 
 /// The `-f`/`-k` source arguments for `path`: a kustomization is built with
@@ -178,10 +262,10 @@ pub(super) fn resolve_dir_arg(arg: &str, cwd: &Path, home: Option<&Path>) -> Pat
     std::fs::canonicalize(&path).unwrap_or(path)
 }
 
-struct KubectlOutput {
-    code: Option<i32>,
-    stdout: String,
-    stderr: String,
+pub(super) struct KubectlOutput {
+    pub(super) code: Option<i32>,
+    pub(super) stdout: String,
+    pub(super) stderr: String,
 }
 
 impl KubectlOutput {
@@ -194,11 +278,21 @@ impl KubectlOutput {
     }
 }
 
-/// Run kubectl, writing `stdin` to it when given.
+/// Run kubectl, writing `stdin` concurrently with draining stdout and stderr so
+/// payloads larger than the OS pipe buffer never deadlock.
 async fn run_kubectl(argv: Vec<OsString>, stdin: Option<&str>) -> Result<KubectlOutput, String> {
-    use tokio::io::AsyncWriteExt as _;
+    run_kubectl_with_timeout(argv, stdin, KUBECTL_TIMEOUT).await
+}
+
+pub(super) async fn run_kubectl_with_timeout(
+    argv: Vec<OsString>,
+    stdin: Option<&str>,
+    timeout: Duration,
+) -> Result<KubectlOutput, String> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     let mut cmd = tokio::process::Command::new(&argv[0]);
     cmd.args(&argv[1..])
+        .kill_on_drop(true)
         .stdin(if stdin.is_some() {
             std::process::Stdio::piped()
         } else {
@@ -206,23 +300,59 @@ async fn run_kubectl(argv: Vec<OsString>, stdin: Option<&str>) -> Result<Kubectl
         })
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    let output = async {
-        let mut child = cmd.spawn()?;
-        if let (Some(text), Some(mut pipe)) = (stdin, child.stdin.take()) {
-            pipe.write_all(text.as_bytes()).await?;
-        }
-        child.wait_with_output().await
-    };
-    match output.await {
-        Ok(out) => Ok(KubectlOutput {
-            code: out.status.code(),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        }),
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            Err("kubectl not found on PATH".to_string())
+            return Err("kubectl not found on PATH".to_string());
         }
-        Err(e) => Err(e.to_string()),
+        Err(e) => return Err(e.to_string()),
+    };
+    let child_stdin = child.stdin.take();
+    let child_stdout = child.stdout.take();
+    let child_stderr = child.stderr.take();
+    let io = async {
+        let write_fut = async move {
+            if let (Some(text), Some(mut pipe)) = (stdin, child_stdin) {
+                match pipe.write_all(text.as_bytes()).await {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+                    Err(e) => return Err(e),
+                }
+                let _ = pipe.shutdown().await;
+            }
+            Ok::<(), std::io::Error>(())
+        };
+        let read_stdout = async move {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = child_stdout {
+                pipe.read_to_end(&mut buf).await?;
+            }
+            Ok::<Vec<u8>, std::io::Error>(buf)
+        };
+        let read_stderr = async move {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = child_stderr {
+                pipe.read_to_end(&mut buf).await?;
+            }
+            Ok::<Vec<u8>, std::io::Error>(buf)
+        };
+        let (write_res, stdout_res, stderr_res) = tokio::join!(write_fut, read_stdout, read_stderr);
+        let status = child.wait().await?;
+        write_res?;
+        Ok::<KubectlOutput, std::io::Error>(KubectlOutput {
+            code: status.code(),
+            stdout: String::from_utf8_lossy(&stdout_res?).into_owned(),
+            stderr: String::from_utf8_lossy(&stderr_res?).into_owned(),
+        })
+    };
+    match tokio::time::timeout(timeout, io).await {
+        Ok(Ok(out)) => Ok(out),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            Err(format!("kubectl timed out after {}s", timeout.as_secs()))
+        }
     }
 }
 
@@ -283,6 +413,9 @@ pub(super) async fn plan(
     path: PathBuf,
     kind: DirEntryKind,
 ) -> Result<DirPlan, String> {
+    if path_has_comma_for_f(&path, kind) {
+        return Err(COMMA_PATH_ERROR.into());
+    }
     let mut render = base.clone();
     render.extend(["apply", "--dry-run=client", "-o", "json"].map(OsString::from));
     // A delete needs only identities; a manifest holding just `apiVersion`,
@@ -339,8 +472,8 @@ impl App {
     /// List `path` and select `keep` (or the first entry). Returns whether
     /// the listing succeeded.
     fn load_dir(&mut self, path: PathBuf, keep: Option<&OsStr>) -> bool {
-        match read_manifest_dir(&path) {
-            Ok(entries) => {
+        match read_manifest_dir_limited(&path, MAX_DIR_ENTRIES) {
+            Ok((entries, truncated)) => {
                 let at = keep
                     .and_then(|k| entries.iter().position(|e| e.file_name == k))
                     .unwrap_or(0);
@@ -350,6 +483,11 @@ impl App {
                     .state
                     .select((!self.dir.entries.is_empty()).then_some(at));
                 self.dir.request += 1;
+                if truncated {
+                    self.flash_warn(&format!(
+                        "directory listing truncated to {MAX_DIR_ENTRIES} entries"
+                    ));
+                }
                 true
             }
             Err(e) => {
@@ -416,20 +554,77 @@ impl App {
         self.load_dir(parent, child.as_deref());
     }
 
+    /// Base `kubectl` argv for `:dir` operations, pinned to the active context
+    /// and (when a concrete single namespace is active) to that namespace.
+    pub(super) fn dir_kubectl_base(&self) -> Result<Vec<OsString>, String> {
+        if self.namespace_is_pattern() {
+            return Err(
+                "select one namespace or all namespaces to apply or delete manifests".into(),
+            );
+        }
+        let mut argv: Vec<OsString> = self
+            .kubectl_base()
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+        if !self.namespace.is_empty() {
+            argv.push("-n".into());
+            argv.push(OsString::from(&self.namespace));
+        }
+        Ok(argv)
+    }
+
     fn dir_view_file(&mut self, path: &Path) {
-        match std::fs::read_to_string(path) {
-            Ok(body) => {
+        self.dir.request += 1;
+        let request = self.dir.request;
+        let title = display_path(path);
+        let claim = self.claim_status(format!("reading {title}…"));
+        let path = path.to_path_buf();
+        let tx = self.tx.clone();
+        let genr = self.generation;
+        tokio::spawn(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                read_manifest_file(&path, MAX_MANIFEST_VIEW_BYTES)
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("read failed: {e}")));
+            let _ = tx
+                .send(Msg::DirFile {
+                    generation: genr,
+                    claim,
+                    request,
+                    title,
+                    result,
+                })
+                .await;
+        });
+    }
+
+    pub(super) fn finish_dir_file(
+        &mut self,
+        claim: StatusClaim,
+        request: u64,
+        title: String,
+        result: Result<Vec<String>, String>,
+    ) {
+        if request != self.dir.request || self.mode != Mode::Dir {
+            self.clear_claimed_status(claim);
+            return;
+        }
+        match result {
+            Ok(lines) => {
                 self.detail = Scrollable {
                     wrap: self.detail.wrap,
-                    title: display_path(path),
-                    lines: body.lines().map(String::from).collect::<Vec<_>>().into(),
+                    title,
+                    lines: lines.into(),
                     yaml: true,
                     ..Default::default()
                 };
                 self.return_mode = Mode::Dir;
                 self.mode = Mode::Detail;
+                self.clear_claimed_status(claim);
             }
-            Err(e) => self.flash_warn(&format!("{}: {e}", path.display())),
+            Err(e) => self.set_claimed_status(claim, e, true),
         }
     }
 
@@ -456,6 +651,17 @@ impl App {
         let Some((path, kind)) = self.dir.selected_path() else {
             return;
         };
+        if path_has_comma_for_f(&path, kind) {
+            self.flash_warn(COMMA_PATH_ERROR);
+            return;
+        }
+        let base = match self.dir_kubectl_base() {
+            Ok(base) => base,
+            Err(e) => {
+                self.flash_warn(&e);
+                return;
+            }
+        };
         self.dir.request += 1;
         let request = self.dir.request;
         let doing = match verb {
@@ -463,11 +669,6 @@ impl App {
             DirVerb::Delete => "reading",
         };
         let claim = self.claim_status(format!("{doing} {}…", display_path(&path)));
-        let base = self
-            .kubectl_base()
-            .into_iter()
-            .map(OsString::from)
-            .collect();
         let tx = self.tx.clone();
         let genr = self.generation;
         tokio::spawn(async move {
@@ -632,13 +833,15 @@ impl App {
     }
 
     pub(super) fn do_manifest(&mut self, verb: DirVerb, plan: DirPlan) {
+        let mut argv = match self.dir_kubectl_base() {
+            Ok(base) => base,
+            Err(e) => {
+                self.flash_warn(&e);
+                return;
+            }
+        };
         let shown = display_path(&plan.path);
         self.note_action(verb.name(), shown.clone());
-        let mut argv: Vec<OsString> = self
-            .kubectl_base()
-            .into_iter()
-            .map(OsString::from)
-            .collect();
         argv.extend([verb.name(), "-f", "-"].map(OsString::from));
         if verb == DirVerb::Delete {
             argv.push("--ignore-not-found".into());
@@ -673,6 +876,11 @@ impl App {
 /// object, named the way kubectl names it (`apps.v1.Deployment.ns.name`).
 pub(super) fn preview_lines(diff: &str) -> Vec<String> {
     let mut out = Vec::new();
+    // Only the `--- ` / `+++ ` file headers immediately following a `diff `
+    // line are temp-file boilerplate. Inside hunks, removed `-- ` lines and
+    // added `++ ` lines also start with `--- ` / `+++ ` and must be kept.
+    let mut expect_old_header = false;
+    let mut expect_new_header = false;
     for line in diff.lines() {
         if let Some(rest) = line.strip_prefix("diff ") {
             let object = rest.rsplit(['/', '\\']).next().unwrap_or(rest).to_string();
@@ -680,9 +888,16 @@ pub(super) fn preview_lines(diff: &str) -> Vec<String> {
                 out.push(String::new());
             }
             out.push(format!("── {object}"));
-        } else if line.starts_with("--- ") || line.starts_with("+++ ") {
-            continue;
+            expect_old_header = true;
+            expect_new_header = false;
+        } else if expect_old_header && line.starts_with("--- ") {
+            expect_old_header = false;
+            expect_new_header = true;
+        } else if expect_new_header && line.starts_with("+++ ") {
+            expect_new_header = false;
         } else {
+            expect_old_header = false;
+            expect_new_header = false;
             out.push(line.to_string());
         }
     }

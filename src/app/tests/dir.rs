@@ -115,11 +115,19 @@ async fn dir_enters_folders_and_backspace_returns_to_the_folder_left() {
 #[tokio::test]
 async fn dir_enter_on_a_manifest_shows_it_and_esc_returns_to_the_listing() {
     let root = manifests();
-    let (mut app, _rx) = test_app();
+    let (mut app, mut rx) = test_app();
     type_command(&mut app, &format!("dir {}", root.display()));
 
     select(&mut app, "web.yaml");
     app.handle_key(press(KeyCode::Enter)).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while app.mode != Mode::Detail {
+            let msg = rx.recv().await.unwrap();
+            app.handle_msg(msg);
+        }
+    })
+    .await
+    .unwrap();
     assert_eq!(app.mode, Mode::Detail);
     assert!(app.detail.lines.iter().any(|l| l == "  name: web"));
 
@@ -397,11 +405,19 @@ async fn dir_opens_a_manifest_whose_name_is_not_utf8() {
         // Some filesystems (APFS) refuse non-UTF-8 names outright.
         return;
     }
-    let (mut app, _rx) = test_app();
+    let (mut app, mut rx) = test_app();
     type_command(&mut app, &format!("dir {}", root.display()));
     let lossy = name.to_string_lossy().into_owned();
     select(&mut app, &lossy);
     app.handle_key(press(KeyCode::Enter)).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while app.mode != Mode::Detail {
+            let msg = rx.recv().await.unwrap();
+            app.handle_msg(msg);
+        }
+    })
+    .await
+    .unwrap();
     assert_eq!(app.mode, Mode::Detail);
     assert_eq!(app.detail.lines[0], "kind: ConfigMap");
 }
@@ -651,6 +667,27 @@ fn manifest_summary_names_the_first_object() {
         manifest_summary("apply", "x", ""),
         "applied x: nothing to do"
     );
+}
+
+#[test]
+fn dir_listing_truncates_after_sorting_and_reports_truncation() {
+    let root = manifests();
+    std::fs::write(root.join("z.yaml"), "kind: ConfigMap\n").unwrap();
+    std::fs::write(root.join("a.yaml"), "kind: ConfigMap\n").unwrap();
+    std::fs::write(root.join("m.yaml"), "kind: ConfigMap\n").unwrap();
+
+    let (all, truncated_all) =
+        crate::app::dir::read_manifest_dir_limited(&root, 100).expect("untruncated listing");
+    assert!(!truncated_all);
+    assert!(all.len() >= 5, "{all:?}");
+
+    let (capped, truncated) =
+        crate::app::dir::read_manifest_dir_limited(&root, 3).expect("truncated listing");
+    assert!(truncated);
+    assert_eq!(capped.len(), 3);
+    let capped_names: Vec<&str> = capped.iter().map(|e| e.name.as_str()).collect();
+    let expected_names: Vec<&str> = all.iter().take(3).map(|e| e.name.as_str()).collect();
+    assert_eq!(capped_names, expected_names);
 }
 
 /// The kubectl contract `:dir` relies on, checked against a real cluster with

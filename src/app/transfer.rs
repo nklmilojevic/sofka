@@ -193,6 +193,7 @@ impl App {
     /// The copy is over, whichever way it went.
     pub(super) fn end_transfer(&mut self, claim: StatusClaim) {
         self.transfers.retain(|t| t.claim != claim);
+        self.release_pvc_helper_transfer(claim);
     }
 
     /// The rows in `pane` being copied while it shows `dir`, as `(name,
@@ -200,6 +201,7 @@ impl App {
     /// with a measured total: a bar against a total nobody knows would be
     /// an animation, not a report.
     pub fn pane_transfers(&self, pane: Pane, dir: &str) -> Vec<(&str, u64, u64)> {
+        let want_dir = normalize_anchor_dir(dir);
         self.transfers
             .iter()
             .filter_map(|t| {
@@ -208,8 +210,8 @@ impl App {
                 (t.generation == self.generation
                     && anchor.claim == self.pvc_key()
                     && anchor.pane == pane
-                    && anchor.dir == dir.trim_end_matches('/'))
-                .then_some((anchor.name.as_str(), t.done, total))
+                    && normalize_anchor_dir(&anchor.dir) == want_dir)
+                    .then_some((anchor.name.as_str(), t.done, total))
             })
             .collect()
     }
@@ -227,27 +229,27 @@ impl App {
         if upload {
             let path = Path::new(src);
             let name = path.file_name()?.to_string_lossy().into_owned();
-            // Compared as paths, stored as the pane's own rendering of it:
-            // that rendering is what the renderer looks the bar up by, so
-            // deriving a second one here would be a second chance to differ.
+            // Compared as paths, stored normalized so `/` and `/tmp/` match
+            // what `pane_transfers` looks up.
             if path.parent() != Some(self.pvc.local_path.as_path()) {
                 return None;
             }
+            let local_dir = self.pvc.local_path.to_string_lossy();
             return Some(TransferAnchor {
                 pane: Pane::Local,
                 claim: self.pvc_key(),
-                dir: self.pvc.local_path.to_string_lossy().into_owned(),
+                dir: normalize_anchor_dir(&local_dir).to_string(),
                 name,
             });
         }
         let (dir, name) = src.rsplit_once('/')?;
-        // Trimmed on both sides and stored trimmed, so a directory has
-        // exactly one spelling. A `mountPath` written as `/srv/` is shown
-        // verbatim at the mount root but comes back from `parent_path` as
-        // `/srv`, so an anchor holding either spelling stops matching the
-        // moment the browser walks down and back up.
-        let shown = self.pvc.current_dir().trim_end_matches('/');
-        (dir.trim_end_matches('/') == shown).then(|| TransferAnchor {
+        let dir = if dir.is_empty() && src.starts_with('/') {
+            "/"
+        } else {
+            normalize_anchor_dir(dir)
+        };
+        let shown = normalize_anchor_dir(self.pvc.current_dir());
+        (dir == shown).then(|| TransferAnchor {
             pane: Pane::Remote,
             claim: self.pvc_key(),
             dir: shown.to_string(),
@@ -270,6 +272,17 @@ impl App {
         // A directory has no size in either listing — `ls` reports its
         // inode's, not its tree's — so this is a file's size or nothing.
         entries.iter().find(|e| e.name == anchor.name)?.size
+    }
+}
+
+/// Normalize a directory path for progress-bar anchor matching while keeping
+/// the filesystem root `"/"` distinct from an empty string.
+fn normalize_anchor_dir(dir: &str) -> &str {
+    let trimmed = dir.trim_end_matches('/');
+    if trimmed.is_empty() && dir.starts_with('/') {
+        "/"
+    } else {
+        trimmed
     }
 }
 

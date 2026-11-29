@@ -2186,6 +2186,15 @@ enum SortOrigin {
     Cleared,
 }
 
+/// One node debugger pod launched by sofka during this session, tracked by its
+/// unique `-c` container name so `:debug-clean` only deletes sofka's own pods.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchedNodeDebugger {
+    pub namespace: String,
+    pub node: String,
+    pub container: String,
+}
+
 pub struct App {
     pub cluster: Cluster,
     pub store: Store,
@@ -2456,9 +2465,10 @@ pub struct App {
     /// Ephemeral-debug-container defaults (`[debug]`) for `:debug`, re-applied
     /// on context switch and `:reload`.
     pub debug: crate::config::DebugConfig,
-    /// Node debugger pods launched this session, as `(namespace, node)`, so
-    /// `:debug-clean` can find and delete them. Cleared on context switch.
-    pub launched_node_debuggers: Vec<(String, String)>,
+    /// Node debugger pods launched this session, with their unique container
+    /// name so `:debug-clean` only deletes pods sofka created. Cleared on
+    /// context switch.
+    pub launched_node_debuggers: Vec<LaunchedNodeDebugger>,
     /// Diagnostic-bundle (`:bundle`) options, re-applied on context switch and
     /// `:reload`.
     pub bundle_cfg: crate::config::BundleConfig,
@@ -2714,6 +2724,9 @@ pub struct App {
     pub gitops_state: ListState,
     pub gitops_title: String,
     pub gitops_source: Option<DynamicObject>,
+    /// Kind of `gitops_source` when `:gitops` opened, so `r` refreshes the
+    /// right resource even from `:workloads`.
+    gitops_source_kind: Option<Kind>,
     /// Latest GitOps request, independent of the table watch generation.
     gitops_request: u64,
     gitops_claim: Option<StatusClaim>,
@@ -2723,6 +2736,9 @@ pub struct App {
     pub argocd_state: ListState,
     pub argocd_title: String,
     pub argocd_source: Option<DynamicObject>,
+    /// Kind of `argocd_source` when `:argocd` opened, so `r`, follow ticks,
+    /// and jumps work accurately from `:workloads`.
+    argocd_source_kind: Option<Kind>,
     /// The resolved Application or ApplicationSet displayed by `:argocd`, so
     /// row-0 `t` and `s` selective sync work even when `:argocd` was opened
     /// from a managed object.
@@ -2771,6 +2787,11 @@ pub struct App {
     /// a notify must survive `bump_generation` (view switches) and fire from
     /// anywhere until toggled off or the context changes.
     pub(super) notify_tasks: HashMap<String, tokio::task::JoinHandle<()>>,
+    /// Bounds concurrent notifier subprocesses spawned by [`Self::run_notify_command`].
+    pub(super) notify_permits: Arc<tokio::sync::Semaphore>,
+    /// PVC-explore helper pods created this session, tracked immediately on
+    /// creation with their originating `Client` and active transfer ref-counts.
+    pvc_helpers: pvcexplore::PvcHelperRegistry,
     /// The `:notify <text>` note per active watch, same keys as
     /// [`Self::notify_tasks`]. Prepended to that watch's messages.
     pub(super) notify_notes: HashMap<String, String>,
@@ -3174,12 +3195,14 @@ impl App {
             gitops_state: ListState::default(),
             gitops_title: String::new(),
             gitops_source: None,
+            gitops_source_kind: None,
             gitops_request: 0,
             gitops_claim: None,
             argocd_items: Vec::new(),
             argocd_state: ListState::default(),
             argocd_title: String::new(),
             argocd_source: None,
+            argocd_source_kind: None,
             argocd_subject: None,
             argocd_destination: crate::argocd::Destination::Current,
             argocd_request: 0,
@@ -3198,6 +3221,8 @@ impl App {
             timeline: crate::timeline::Timeline::default(),
             table_hit: RefCell::new(None),
             notify_tasks: HashMap::new(),
+            notify_permits: Arc::new(tokio::sync::Semaphore::new(notify::NOTIFY_MAX_CONCURRENT)),
+            pvc_helpers: Arc::new(std::sync::Mutex::new(Default::default())),
             notify_notes: HashMap::new(),
             notify_epoch: 0,
             context_epoch: 0,
@@ -3391,6 +3416,8 @@ impl App {
             Mode::Dir
         } else if self.over_argocd_view() {
             Mode::Argocd
+        } else if self.drain_confirmation() {
+            Mode::Drain
         } else if self.confirm_over_document() {
             Mode::Detail
         } else {
