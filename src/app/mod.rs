@@ -142,9 +142,10 @@ pub const CRONJOB_MENU_ITEMS: &[&str] = &["Trigger now", "Suspend", "Resume", "C
 /// controller clears after re-comparing against Git. "Sync now" patches
 /// the top-level `operation` field, which the ArgoCD application controller
 /// picks up — the same mechanism the `argocd app sync` API endpoint uses.
-/// "Sync with prune" sets `prune: true` on that operation, so resources no
-/// longer in Git are deleted, and asks for confirmation first. No `argocd`
-/// binary.
+/// Like that endpoint, an Application whose operation is still pending or
+/// running is refused. "Sync with prune" sets `prune: true` on that
+/// operation, so resources no longer in Git are deleted, and asks for
+/// confirmation first. No `argocd` binary.
 pub const ARGOCD_MENU_ITEMS: &[&str] = &[
     "Suspend",
     "Resume",

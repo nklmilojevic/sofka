@@ -8803,7 +8803,7 @@ async fn argocd_menu_sync_with_prune_patches_after_confirmation() {
     );
     assert_eq!(
         log[0]["body"],
-        json!({"operation": {"sync": {"prune": true}}})
+        json!({"operation": {"initiatedBy": {"username": "sofka"}, "sync": {"prune": true}}})
     );
     assert!(
         app.journal
@@ -8827,7 +8827,7 @@ async fn argocd_menu_sync_now_patches_without_prune() {
     assert_eq!(log.len(), 1);
     assert_eq!(
         log[0]["body"],
-        json!({"operation": {"sync": {"prune": false}}})
+        json!({"operation": {"initiatedBy": {"username": "sofka"}, "sync": {"prune": false}}})
     );
 }
 
@@ -8856,6 +8856,7 @@ async fn argocd_menu_sync_now_carries_spec_sync_options_and_retry() {
         log[0]["body"],
         json!({
             "operation": {
+                "initiatedBy": {"username": "sofka"},
                 "sync": {
                     "prune": false,
                     "syncOptions": ["CreateNamespace=true", "ServerSideApply=true"]
@@ -8892,6 +8893,7 @@ async fn argocd_menu_sync_with_prune_carries_spec_sync_options_and_retry() {
         log[0]["body"],
         json!({
             "operation": {
+                "initiatedBy": {"username": "sofka"},
                 "sync": {
                     "prune": true,
                     "syncOptions": ["CreateNamespace=true", "PruneLast=true"]
@@ -8937,6 +8939,7 @@ async fn argocd_bulk_sync_uses_each_applications_own_sync_policy() {
         by_name["guestbook"],
         &json!({
             "operation": {
+                "initiatedBy": {"username": "sofka"},
                 "sync": {"prune": false, "syncOptions": ["CreateNamespace=true"]},
                 "retry": {"limit": 3}
             }
@@ -8946,6 +8949,7 @@ async fn argocd_bulk_sync_uses_each_applications_own_sync_policy() {
         by_name["frontend"],
         &json!({
             "operation": {
+                "initiatedBy": {"username": "sofka"},
                 "sync": {"prune": false, "syncOptions": ["ServerSideApply=true"]}
             }
         })
@@ -8973,6 +8977,7 @@ async fn argocd_sync_reads_live_spec_from_server_not_stale_watch_cache() {
         log[0]["body"],
         json!({
             "operation": {
+                "initiatedBy": {"username": "sofka"},
                 "sync": {
                     "prune": false,
                     "syncOptions": ["SkipDryRunOnMissingResource=true"]
@@ -8995,6 +9000,85 @@ async fn argocd_sync_reports_error_when_get_fails() {
     .await;
     assert!(app.flash_err, "{}", app.flash);
     assert!(log.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn argocd_sync_refuses_an_application_with_an_operation_in_progress() {
+    let (mut app, mut rx, log, store) = argocd_patch_app_with(vec![argocd_app("guestbook")]);
+    // Someone else started a sync after the table watch saw the Application.
+    store.lock().unwrap().get_mut("guestbook").unwrap()["operation"] =
+        json!({"sync": {"prune": true}});
+
+    open_argocd_menu_item(&mut app, "Sync now");
+    drain_until(&mut app, &mut rx, |app| {
+        app.flash.contains("sync guestbook failed")
+    })
+    .await;
+    assert!(app.flash_err, "{}", app.flash);
+    assert!(
+        app.flash
+            .contains("another operation is already in progress"),
+        "{}",
+        app.flash
+    );
+    assert!(log.lock().unwrap().is_empty());
+    assert_eq!(
+        store.lock().unwrap()["guestbook"]["operation"],
+        json!({"sync": {"prune": true}}),
+        "the pending operation is left alone"
+    );
+}
+
+#[tokio::test]
+async fn argocd_sync_with_prune_refuses_an_application_with_an_operation_in_progress() {
+    let mut guestbook = argocd_app("guestbook");
+    guestbook["operation"] = json!({"sync": {"prune": false}});
+    let (mut app, mut rx, log, _) = argocd_patch_app_with(vec![guestbook]);
+
+    open_argocd_menu_item(&mut app, "Sync with prune");
+    assert_eq!(app.mode, Mode::Confirm);
+    app.handle_key(press(KeyCode::Char('y'))).unwrap();
+    drain_until(&mut app, &mut rx, |app| {
+        app.flash.contains("sync with prune guestbook failed")
+    })
+    .await;
+    assert!(app.flash_err, "{}", app.flash);
+    assert!(
+        app.flash
+            .contains("another operation is already in progress"),
+        "{}",
+        app.flash
+    );
+    assert!(log.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn argocd_bulk_sync_skips_applications_with_an_operation_in_progress() {
+    let mut busy = argocd_app("busy");
+    busy["operation"] = json!({"sync": {"prune": false}});
+    let (mut app, mut rx, log, _) = argocd_patch_app_with(vec![argocd_app("guestbook"), busy]);
+    app.marked.insert("argocd/guestbook".into());
+    app.marked.insert("argocd/busy".into());
+
+    open_argocd_menu_item(&mut app, "Sync now");
+    drain_until(&mut app, &mut rx, |app| {
+        app.flash.contains("sync busy failed")
+    })
+    .await;
+    assert!(app.flash_err, "{}", app.flash);
+    assert!(
+        app.flash
+            .contains("another operation is already in progress"),
+        "{}",
+        app.flash
+    );
+    let log = log.lock().unwrap();
+    assert_eq!(log.len(), 1, "the idle Application still syncs");
+    assert!(
+        log[0]["path"].as_str().unwrap().ends_with("/guestbook"),
+        "{}",
+        log[0]["path"]
+    );
 }
 
 #[tokio::test]
@@ -9101,6 +9185,7 @@ async fn argocd_sync_retries_on_conflict_and_uses_updated_sync_policy() {
         json!({
             "metadata": {"resourceVersion": "2"},
             "operation": {
+                "initiatedBy": {"username": "sofka"},
                 "sync": {
                     "prune": false,
                     "syncOptions": ["CreateNamespace=true"]
@@ -9111,7 +9196,10 @@ async fn argocd_sync_retries_on_conflict_and_uses_updated_sync_policy() {
     let final_obj = live.lock().unwrap();
     assert_eq!(
         final_obj["operation"],
-        json!({"sync": {"prune": false, "syncOptions": ["CreateNamespace=true"]}})
+        json!({
+            "initiatedBy": {"username": "sofka"},
+            "sync": {"prune": false, "syncOptions": ["CreateNamespace=true"]}
+        })
     );
 }
 
@@ -9380,10 +9468,8 @@ async fn argocd_sync_with_prune_patches_every_marked_application() {
         .collect();
     paths.sort();
     assert_eq!(paths, ["frontend", "guestbook"]);
-    assert!(
-        log.iter()
-            .all(|r| r["body"] == json!({"operation": {"sync": {"prune": true}}}))
-    );
+    assert!(log.iter().all(|r| r["body"]
+        == json!({"operation": {"initiatedBy": {"username": "sofka"}, "sync": {"prune": true}}})));
 }
 
 #[tokio::test]
@@ -9469,7 +9555,7 @@ async fn argocd_sync_with_prune_typed_confirmation() {
     assert_eq!(log.len(), 1);
     assert_eq!(
         log[0]["body"],
-        json!({"operation": {"sync": {"prune": true}}})
+        json!({"operation": {"initiatedBy": {"username": "sofka"}, "sync": {"prune": true}}})
     );
 }
 
@@ -9674,10 +9760,16 @@ fn argocd_appset_resume_without_annotation_defaults_to_sync() {
 #[test]
 fn argocd_sync_patch_sets_operation() {
     let o = obj(argocd_app("guestbook"));
-    let p = argocd_sync_patch(&o, false, &[]);
-    assert_eq!(p, json!({"operation": {"sync": {"prune": false}}}));
-    let p = argocd_sync_patch(&o, true, &[]);
-    assert_eq!(p, json!({"operation": {"sync": {"prune": true}}}));
+    let p = argocd_sync_patch(&o, false, &[]).unwrap();
+    assert_eq!(
+        p,
+        json!({"operation": {"initiatedBy": {"username": "sofka"}, "sync": {"prune": false}}})
+    );
+    let p = argocd_sync_patch(&o, true, &[]).unwrap();
+    assert_eq!(
+        p,
+        json!({"operation": {"initiatedBy": {"username": "sofka"}, "sync": {"prune": true}}})
+    );
 }
 
 #[test]
@@ -9686,8 +9778,8 @@ fn argocd_sync_patch_ignores_empty_sync_options_and_retry() {
     raw["spec"]["syncPolicy"] = json!({"syncOptions": [], "retry": {}});
     let o = obj(raw);
     assert_eq!(
-        argocd_sync_patch(&o, false, &[]),
-        json!({"operation": {"sync": {"prune": false}}})
+        argocd_sync_patch(&o, false, &[]).unwrap(),
+        json!({"operation": {"initiatedBy": {"username": "sofka"}, "sync": {"prune": false}}})
     );
 }
 
@@ -9696,89 +9788,43 @@ fn argocd_sync_patch_pins_resource_version_when_present() {
     let mut raw = argocd_app("guestbook");
     raw["metadata"]["resourceVersion"] = json!("42");
     assert_eq!(
-        argocd_sync_patch(&obj(raw), false, &[]),
+        argocd_sync_patch(&obj(raw), false, &[]).unwrap(),
         json!({
             "metadata": {"resourceVersion": "42"},
-            "operation": {"sync": {"prune": false}}
+            "operation": {"initiatedBy": {"username": "sofka"}, "sync": {"prune": false}}
         })
     );
 
     let mut empty_rv = argocd_app("guestbook");
     empty_rv["metadata"]["resourceVersion"] = json!("");
     assert_eq!(
-        argocd_sync_patch(&obj(empty_rv), false, &[]),
-        json!({"operation": {"sync": {"prune": false}}})
+        argocd_sync_patch(&obj(empty_rv), false, &[]).unwrap(),
+        json!({"operation": {"initiatedBy": {"username": "sofka"}, "sync": {"prune": false}}})
     );
 }
 
-/// RFC 7386 JSON merge patch, the semantics the API server applies to
-/// `Patch::Merge`.
-fn merge_patch(target: &mut Value, patch: &Value) {
-    let Some(fields) = patch.as_object() else {
-        *target = patch.clone();
-        return;
-    };
-    if !target.is_object() {
-        *target = json!({});
-    }
-    let map = target.as_object_mut().unwrap();
-    for (key, value) in fields {
-        if value.is_null() {
-            map.remove(key);
-        } else {
-            merge_patch(map.entry(key.clone()).or_insert(Value::Null), value);
-        }
-    }
-}
-
 #[test]
-fn argocd_plain_sync_clears_a_pending_prune() {
-    let mut app = argocd_app("guestbook");
-    let first = argocd_sync_patch(&obj(app.clone()), true, &[]);
-    merge_patch(&mut app, &first);
-    assert_eq!(app["operation"]["sync"]["prune"], json!(true));
-    let second = argocd_sync_patch(&obj(app.clone()), false, &[]);
-    merge_patch(&mut app, &second);
-    assert_eq!(app["operation"]["sync"]["prune"], json!(false));
-}
-
-#[test]
-fn argocd_sync_patch_clears_stale_pending_sync_options_and_retry() {
-    let mut app = argocd_app("guestbook");
-    app["spec"]["syncPolicy"] = json!({
-        "syncOptions": ["CreateNamespace=true", "ServerSideApply=true"],
-        "retry": {
-            "limit": 5,
-            "backoff": {"duration": "5s", "factor": 2, "maxDuration": "3m"}
-        }
-    });
-    let first = argocd_sync_patch(&obj(app.clone()), false, &[]);
-    merge_patch(&mut app, &first);
-
-    // Narrow retry (dropping backoff.factor and backoff.maxDuration) and replace syncOptions.
-    app["spec"]["syncPolicy"] = json!({
-        "syncOptions": ["CreateNamespace=true"],
-        "retry": {"limit": 3, "backoff": {"duration": "10s"}}
-    });
-    let second = argocd_sync_patch(&obj(app.clone()), false, &[]);
-    merge_patch(&mut app, &second);
+fn argocd_sync_patch_refuses_while_an_operation_is_pending() {
+    let mut raw = argocd_app("guestbook");
+    raw["operation"] = json!({"sync": {"prune": true}});
+    let o = obj(raw);
     assert_eq!(
-        app["operation"],
-        json!({
-            "sync": {"prune": false, "syncOptions": ["CreateNamespace=true"]},
-            "retry": {"limit": 3, "backoff": {"duration": "10s"}}
-        })
+        argocd_sync_patch(&o, false, &[]),
+        Err(ARGOCD_OPERATION_IN_PROGRESS)
+    );
+    assert_eq!(
+        argocd_sync_patch(&o, true, &[]),
+        Err(ARGOCD_OPERATION_IN_PROGRESS)
     );
 
-    // Remove syncOptions and retry altogether while the previous operation is still pending.
-    app["spec"]["syncPolicy"] = json!({});
-    let third = argocd_sync_patch(&obj(app.clone()), false, &[]);
-    merge_patch(&mut app, &third);
-    assert_eq!(app["operation"], json!({"sync": {"prune": false}}));
+    // A cleared operation (`null`) no longer blocks a new sync.
+    let mut done = argocd_app("guestbook");
+    done["operation"] = Value::Null;
+    assert!(argocd_sync_patch(&obj(done), false, &[]).is_ok());
 }
 
 #[test]
-fn argocd_sync_patch_writes_selective_resources_and_clears_them_on_full_sync() {
+fn argocd_sync_patch_writes_selective_resources() {
     let mut app = argocd_app("guestbook");
     app["metadata"]["resourceVersion"] = json!("77");
     app["spec"]["syncPolicy"] = json!({
@@ -9806,12 +9852,12 @@ fn argocd_sync_patch_writes_selective_resources_and_clears_them_on_full_sync() {
         },
     ];
 
-    let selective = argocd_sync_patch(&obj(app.clone()), true, &resources);
     assert_eq!(
-        selective,
+        argocd_sync_patch(&obj(app), true, &resources).unwrap(),
         json!({
             "metadata": {"resourceVersion": "77"},
             "operation": {
+                "initiatedBy": {"username": "sofka"},
                 "sync": {
                     "prune": true,
                     "syncOptions": ["CreateNamespace=true"],
@@ -9825,14 +9871,6 @@ fn argocd_sync_patch_writes_selective_resources_and_clears_them_on_full_sync() {
             }
         })
     );
-    merge_patch(&mut app, &selective);
-
-    // A subsequent full sync while the selective operation is still pending
-    // must null out `operation.sync.resources` so RFC 7386 merge patch drops it.
-    let full = argocd_sync_patch(&obj(app.clone()), false, &[]);
-    assert_eq!(full["operation"]["sync"]["resources"], Value::Null);
-    merge_patch(&mut app, &full);
-    assert!(app["operation"]["sync"].get("resources").is_none());
 }
 
 fn argocd_appset(name: &str) -> serde_json::Value {
@@ -31737,7 +31775,7 @@ async fn argocd_view_syncs_child_application_in_place_and_follows_until_done() {
         assert_eq!(log[0]["path"], child_path);
         assert_eq!(
             log[0]["body"],
-            json!({"operation": {"sync": {"prune": false}}})
+            json!({"operation": {"initiatedBy": {"username": "sofka"}, "sync": {"prune": false}}})
         );
     }
 
@@ -31808,6 +31846,7 @@ async fn argocd_view_child_sync_carries_spec_sync_options_and_retry() {
         log[0]["body"],
         json!({
             "operation": {
+                "initiatedBy": {"username": "sofka"},
                 "sync": {
                     "prune": false,
                     "syncOptions": ["CreateNamespace=true", "ServerSideApply=true"]
@@ -31898,7 +31937,7 @@ async fn argocd_view_child_sync_with_prune_confirms_and_respects_guardrails() {
     assert_eq!(log[0]["path"], child_path);
     assert_eq!(
         log[0]["body"],
-        json!({"operation": {"sync": {"prune": true}}})
+        json!({"operation": {"initiatedBy": {"username": "sofka"}, "sync": {"prune": true}}})
     );
 }
 
@@ -32150,7 +32189,7 @@ async fn argocd_view_row_zero_t_acts_on_current_application_and_applicationset()
         assert_eq!(log[0]["path"], root_path);
         assert_eq!(
             log[0]["body"],
-            json!({"operation": {"sync": {"prune": false}}})
+            json!({"operation": {"initiatedBy": {"username": "sofka"}, "sync": {"prune": false}}})
         );
     }
     assert_eq!(
@@ -32301,6 +32340,9 @@ async fn argocd_view_row_zero_t_and_s_work_when_opened_from_managed_deployment()
     .await;
     receive_argocd_report(&mut app, &mut rx).await;
 
+    // The controller finishes the first sync; a new one is refused while it is pending.
+    objects.lock().unwrap().get_mut(&root_path).unwrap()["operation"] = Value::Null;
+
     // `s` on ConfigMap/cfg patches Application/root with `operation.sync.resources`.
     select_argocd_row(&mut app, "ConfigMap/cfg:");
     choose_argocd_selective_item(&mut app, "Sync selected");
@@ -32319,6 +32361,7 @@ async fn argocd_view_row_zero_t_and_s_work_when_opened_from_managed_deployment()
         log[1]["body"],
         json!({
             "operation": {
+                "initiatedBy": {"username": "sofka"},
                 "sync": {
                     "prune": false,
                     "resources": [
@@ -32495,7 +32538,7 @@ async fn argocd_view_selective_sync_single_marked_prune_and_remote() {
         {"version": "v1", "kind": "ConfigMap",
          "namespace": "default", "name": "cfg", "status": "OutOfSync"}
     ]);
-    let (mut app, mut rx, _, patches, api_version) = argocd_child_action_app(
+    let (mut app, mut rx, objects, patches, api_version) = argocd_child_action_app(
         "applications",
         root.clone(),
         vec![
@@ -32559,6 +32602,9 @@ async fn argocd_view_selective_sync_single_marked_prune_and_remote() {
         argocd_texts(&app)
     );
     assert!(app.argocd_following);
+
+    // The controller finishes the first sync; a new one is refused while it is pending.
+    objects.lock().unwrap().get_mut(&root_path).unwrap()["operation"] = Value::Null;
 
     // Multi-row selective sync with prune: confirm, guardrail deny, typed confirm.
     select_argocd_row(&mut app, "Application/child-a:");
@@ -32624,6 +32670,7 @@ async fn argocd_view_selective_sync_single_marked_prune_and_remote() {
             log[1]["body"],
             json!({
                 "operation": {
+                    "initiatedBy": {"username": "sofka"},
                     "sync": {
                         "prune": true,
                         "resources": [
