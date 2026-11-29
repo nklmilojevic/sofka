@@ -144,9 +144,7 @@ impl NodeHistory {
 
 impl App {
     fn container_trend_target(&self) -> Option<TrendTarget> {
-        if self.mode != Mode::Containers
-            && !(self.mode == Mode::Command && self.palette_return == Mode::Containers)
-        {
+        if !self.mode_or_under_overlay(Mode::Containers) {
             return None;
         }
         let (ns, pod) = self.container_pod.as_ref()?;

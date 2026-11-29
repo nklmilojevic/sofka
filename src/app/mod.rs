@@ -265,6 +265,55 @@ pub enum Mode {
     PluginForm,
 }
 
+impl Mode {
+    /// Whether this mode is a transient overlay stacked on top of a host view,
+    /// so entering it keeps the underlying view's session state alive (e.g.
+    /// active PVC Explorer helper pod, open document source, RBAC request,
+    /// running plugin, or skin preview).
+    pub const fn is_overlay(self) -> bool {
+        match self {
+            Self::Command
+            | Self::Help
+            | Self::Filter
+            | Self::DocFilter
+            | Self::LogFilter
+            | Self::Confirm
+            | Self::Prompt
+            | Self::PluginForm
+            | Self::SortPicker
+            | Self::CopyPicker => true,
+            Self::Table
+            | Self::Detail
+            | Self::Logs
+            | Self::Diff
+            | Self::Events
+            | Self::Namespaces
+            | Self::Contexts
+            | Self::Containers
+            | Self::SetImage
+            | Self::Drain
+            | Self::Pulse
+            | Self::Xray
+            | Self::Rbac
+            | Self::Explain
+            | Self::Timeline
+            | Self::Gitops
+            | Self::Argocd
+            | Self::Adjacent
+            | Self::FluxMenu
+            | Self::TransferMenu
+            | Self::PortForwards
+            | Self::Skins
+            | Self::Snapshots
+            | Self::Fleet
+            | Self::Find
+            | Self::PvcExplore
+            | Self::Dir
+            | Self::PortForwardPicker => false,
+        }
+    }
+}
+
 /// A request for the run loop to suspend the TUI and run an interactive
 /// command (exec, edit, port-forward), then resume.
 pub enum Suspend {
@@ -3306,37 +3355,211 @@ impl App {
     }
 
     fn arm_confirm(&mut self, action: ConfirmAction) {
-        self.confirm_action = Some(action);
+        if let Some(ConfirmAction::PvcShell { .. }) = self.confirm_action.replace(action) {
+            self.pvc_shell_cancelled();
+        }
+        self.confirm_note.clear();
         self.confirm_epoch = self.context_epoch;
     }
 
     fn arm_prompt(&mut self, kind: PromptKind) {
-        self.prompt_kind = Some(kind);
+        if let Some(PromptKind::GuardConfirm { action, .. }) = self.prompt_kind.replace(kind)
+            && matches!(*action, ConfirmAction::PvcShell { .. })
+        {
+            self.pvc_shell_cancelled();
+        }
         self.prompt_epoch = self.context_epoch;
+    }
+
+    /// Tear down `Mode::Confirm` state, releasing any side-effects held by a
+    /// pending `ConfirmAction` and clearing all confirm fields.
+    ///
+    /// Pass `reset_return = false` only when `Mode::Prompt` currently owns
+    /// `confirm_return` (e.g. a guardrail prompt).
+    fn clear_confirm_state(&mut self, reset_return: bool) -> Option<ConfirmAction> {
+        let cancelled = self.confirm_action.take();
+        if matches!(cancelled, Some(ConfirmAction::PvcShell { .. })) {
+            self.pvc_shell_cancelled();
+        }
+        self.confirm_label.clear();
+        self.confirm_note.clear();
+        self.confirm_epoch = self.context_epoch;
+        if reset_return {
+            self.confirm_return = Mode::Table;
+        }
+        cancelled
+    }
+
+    /// Tear down `Mode::Prompt` state, releasing any side-effects held by a
+    /// pending `PromptKind` and clearing all prompt fields.
+    fn clear_prompt_state(&mut self, reset_return: bool) -> Option<PromptKind> {
+        let cancelled = self.prompt_kind.take();
+        if matches!(
+            cancelled,
+            Some(PromptKind::GuardConfirm { ref action, .. })
+                if matches!(**action, ConfirmAction::PvcShell { .. })
+        ) {
+            self.pvc_shell_cancelled();
+        }
+        self.prompt_label.clear();
+        self.prompt_input.clear();
+        self.prompt_epoch = self.context_epoch;
+        if reset_return {
+            self.confirm_return = Mode::Table;
+        }
+        cancelled
+    }
+
+    /// Step down one layer of a stacked transient overlay (`Command` / `Help` /
+    /// `DocFilter`), returning `None` once the bottom of those overlays is
+    /// reached.
+    fn overlay_parent(&self, mode: Mode) -> Option<Mode> {
+        match mode {
+            Mode::Command => Some(self.palette_return),
+            Mode::Help => Some(self.help_return),
+            Mode::DocFilter => Some(self.doc_filter_return),
+            _ => None,
+        }
+    }
+
+    /// Whether `target` is either the current mode or sits underneath stacked
+    /// transient overlays (`Command`, `Help`, `DocFilter`) that return to it.
+    fn mode_or_under_overlay(&self, target: Mode) -> bool {
+        let mut mode = self.mode;
+        for _ in 0..5 {
+            if mode == target {
+                return true;
+            }
+            let Some(parent) = self.overlay_parent(mode) else {
+                break;
+            };
+            if parent == mode {
+                break;
+            }
+            mode = parent;
+        }
+        false
+    }
+
+    /// Where an open `Mode::Prompt` returns to when dismissed or accepted.
+    fn prompt_return(&self, include_pf_picker: bool) -> Mode {
+        if include_pf_picker
+            && matches!(
+                self.prompt_kind,
+                Some(PromptKind::PortForwardRemote { .. } | PromptKind::PortForwardLocal { .. })
+            )
+        {
+            Mode::PortForwardPicker
+        } else if self.prompt_over_logs() {
+            Mode::Logs
+        } else if self.prompt_over_contexts() {
+            Mode::Contexts
+        } else if self.prompt_over_pvc() {
+            Mode::PvcExplore
+        } else if self.over_dir_browser() {
+            Mode::Dir
+        } else if self.over_argocd_view() {
+            Mode::Argocd
+        } else if self.drain_confirmation() {
+            Mode::Drain
+        } else if self.prompt_over_document() {
+            Mode::Detail
+        } else {
+            Mode::Table
+        }
+    }
+
+    /// The host view underneath any active overlay(s). Used before a key event
+    /// and during overlay teardown so returning from an overlay to its host
+    /// does not look like leaving that view, while navigating away to another
+    /// host cleanly runs teardown for the view left behind.
+    fn overlay_host_mode(&self) -> Mode {
+        let mut mode = self.mode;
+        for _ in 0..6 {
+            let next = match mode {
+                Mode::Command => self.palette_return,
+                Mode::Help => self.help_return,
+                Mode::DocFilter => self.doc_filter_return,
+                Mode::LogFilter => Mode::Logs,
+                Mode::Confirm | Mode::PluginForm => self.overlay_return(),
+                Mode::Prompt => self.prompt_return(true),
+                Mode::Filter | Mode::SortPicker | Mode::CopyPicker => Mode::Table,
+                other => return other,
+            };
+            if next == mode {
+                return mode;
+            }
+            mode = next;
+        }
+        mode
+    }
+
+    /// Enforce overlay lifecycle invariants after any key or async message
+    /// transition so `input.rs` and `lifecycle.rs` share a single source of
+    /// truth and cannot diverge.
+    fn reconcile_overlays(&mut self) {
+        if self.should_quit || self.mode != Mode::Adjacent {
+            self.cancel_children();
+        }
+        // Anything that navigated out of the PVC browser — a palette jump, a
+        // bookmark, a workspace, an async view taking the screen — would
+        // otherwise leave it holding a helper pod and two stale panes.
+        // Transient overlays rooted at the browser (help, help search, palette,
+        // transfer confirm/guardrail prompt) keep it alive.
+        if self.pvc.active
+            && self.mode != Mode::PvcExplore
+            && (!self.mode.is_overlay() || self.overlay_host_mode() != Mode::PvcExplore)
+        {
+            self.leave_pvc_explore();
+        }
+        // A palette command that leaves the skin picker abandons its preview;
+        // a palette or help visit that returns to the picker keeps it.
+        if self.skin_preview_origin.is_some()
+            && self.mode != Mode::Skins
+            && (!self.mode.is_overlay() || self.overlay_host_mode() != Mode::Skins)
+        {
+            self.cancel_skin_preview();
+        }
+        // An apply preview lives only while its diff is on screen, or under
+        // overlays that eventually return to it (help over the diff, then a
+        // search over help).
+        if self.dir.preview.is_some() && !self.mode_or_under_overlay(Mode::Diff) {
+            self.dir.preview = None;
+        }
+        // Tear down orphaned Confirm / Prompt state once the dialog is neither
+        // active nor sitting underneath a stacked transient overlay (`:`, `?`,
+        // `/`). Only reset `confirm_return` when neither dialog owns it.
+        let confirm_active = self.mode_or_under_overlay(Mode::Confirm);
+        let prompt_active = self.mode_or_under_overlay(Mode::Prompt);
+        if !confirm_active
+            && (self.confirm_action.is_some()
+                || !self.confirm_label.is_empty()
+                || !self.confirm_note.is_empty()
+                || (!prompt_active && self.confirm_return != Mode::Table))
+        {
+            self.clear_confirm_state(!prompt_active);
+        }
+        if !prompt_active
+            && (self.prompt_kind.is_some()
+                || !self.prompt_label.is_empty()
+                || !self.prompt_input.is_empty())
+        {
+            self.clear_prompt_state(!confirm_active);
+        }
+        // A PVC shell waiting on a dialog can also be walked away from; if no
+        // dialog or pending suspend still holds it, release the helper pod.
+        let awaiting = confirm_active || prompt_active || self.pending.is_some();
+        if self.pvc.shell_pending && !self.pvc.active && !awaiting {
+            self.after_suspend();
+        }
     }
 
     /// Discard modal mutation state that belongs to the previous context so an
     /// open dialog, prompt, or menu cannot execute against a different cluster
     /// or bypass the new context's read-only / guardrail settings.
     fn cancel_pending_modals(&mut self) {
-        if let Some(cancelled) = self.confirm_action.take()
-            && matches!(cancelled, ConfirmAction::PvcShell { .. })
-        {
-            self.pvc_shell_cancelled();
-        }
-        self.confirm_label.clear();
-        self.confirm_note.clear();
-        self.confirm_return = Mode::Table;
-        self.confirm_epoch = self.context_epoch;
-
-        if let Some(PromptKind::GuardConfirm { action, .. }) = self.prompt_kind.take()
-            && matches!(*action, ConfirmAction::PvcShell { .. })
-        {
-            self.pvc_shell_cancelled();
-        }
-        self.prompt_label.clear();
-        self.prompt_input.clear();
-        self.prompt_epoch = self.context_epoch;
+        self.clear_confirm_state(true);
+        self.clear_prompt_state(true);
 
         let had_dir_preview = self.dir.preview.take().is_some();
 
@@ -3456,10 +3679,10 @@ impl App {
                 Mode::Argocd => return true,
                 Mode::FluxMenu if self.action_menu_over_argocd() => Mode::Argocd,
                 Mode::Confirm | Mode::Prompt if self.over_argocd_view() => Mode::Argocd,
-                Mode::Command => self.palette_return,
-                Mode::Help => self.help_return,
-                Mode::DocFilter => self.doc_filter_return,
-                _ => break,
+                other => match self.overlay_parent(other) {
+                    Some(parent) if parent != other => parent,
+                    _ => break,
+                },
             };
         }
         false

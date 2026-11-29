@@ -123,9 +123,11 @@ impl App {
         name_hint: String,
     ) {
         // Full-screen views that launch guarded actions keep their own return
-        // target; every other guarded action starts (and belongs) at the table.
-        self.confirm_return = if matches!(self.mode, Mode::PvcExplore | Mode::Dir | Mode::Argocd) {
-            self.mode
+        // target even when a transient overlay (e.g. `?` help) sits above them;
+        // every other guarded action starts (and belongs) at the table.
+        let host = self.overlay_host_mode();
+        self.confirm_return = if matches!(host, Mode::PvcExplore | Mode::Dir | Mode::Argocd) {
+            host
         } else {
             Mode::Table
         };
