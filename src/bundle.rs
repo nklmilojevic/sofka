@@ -8,6 +8,8 @@
 //! credential-looking annotations never reach the file, and the manifest spells
 //! out exactly what was included and what was withheld.
 
+use std::borrow::Cow;
+
 use kube::core::DynamicObject;
 use serde_json::Value;
 
@@ -16,7 +18,17 @@ pub use crate::redact::REDACTED;
 /// Mask credentials in one pod log line. Replace control characters other
 /// than tabs with spaces. The flag is true if credentials were masked.
 pub fn clean_log_line(line: &str) -> (String, bool) {
-    let redacted = crate::redact::credentials(line);
+    clean_log_line_with(line, false)
+}
+
+/// Mask credentials (and literal IP addresses when `anonymize` is true) in one
+/// pod log line. Replaces control characters other than tabs with spaces.
+pub fn clean_log_line_with(line: &str, anonymize: bool) -> (String, bool) {
+    let redacted = if anonymize {
+        crate::redact::text(line)
+    } else {
+        crate::redact::credentials(line)
+    };
     let masked = redacted != line;
     let clean = redacted
         .chars()
@@ -30,27 +42,18 @@ pub fn clean_log_line(line: &str) -> (String, bool) {
 ///
 /// Redacts: `managedFields` (noise), the `last-applied-configuration`
 /// annotation (can embed a whole Secret), any annotation whose key looks like a
-/// credential, literal env values with credential names, and every
-/// `data`/`stringData` value in Secrets. Env vars
-/// sourced from Secrets are counted and flagged (their values are references,
-/// not literals, so nothing to strip).
+/// credential (plus credential-like text inside other annotation values),
+/// literal env values with credential names or credential-like text, container
+/// `command`/`args` carrying credentials, and every `data`/`stringData` value
+/// in Secrets. Env vars sourced from Secrets are counted and flagged (their
+/// values are references, not literals, so nothing to strip).
 pub fn redact_object(kind: &str, v: &mut Value) -> Vec<String> {
     let mut notes = Vec::new();
 
     if let Some(md) = v.get_mut("metadata").and_then(Value::as_object_mut) {
         md.remove("managedFields");
-        if let Some(ann) = md.get_mut("annotations").and_then(Value::as_object_mut) {
-            for (k, val) in ann.iter_mut() {
-                if k == "kubectl.kubernetes.io/last-applied-configuration" {
-                    *val = Value::String(REDACTED.into());
-                    notes.push("annotation last-applied-configuration".into());
-                } else if crate::redact::is_credential_key(k) {
-                    *val = Value::String(REDACTED.into());
-                    notes.push(format!("annotation {k}"));
-                }
-            }
-        }
     }
+    redact_metadata_annotations(v, &mut notes);
 
     if kind == "Secret" {
         for field in ["data", "stringData"] {
@@ -66,10 +69,29 @@ pub fn redact_object(kind: &str, v: &mut Value) -> Vec<String> {
         }
     }
 
-    let literal_env = redact_literal_env(v);
+    let (literal_env, env_text_masked) = redact_literal_env(v);
     if literal_env > 0 {
         notes.push(format!(
             "{literal_env} literal env value(s) with credential-like names"
+        ));
+    }
+    if env_text_masked > 0 {
+        notes.push(format!(
+            "{env_text_masked} literal env value(s) with credential-like text masked"
+        ));
+    }
+
+    let cmd_args = redact_command_args(v);
+    if cmd_args > 0 {
+        notes.push(format!(
+            "{cmd_args} container command/arg value(s) with credential-like text masked"
+        ));
+    }
+
+    let status_msgs = redact_status_messages(v);
+    if status_msgs > 0 {
+        notes.push(format!(
+            "{status_msgs} status message(s) with credential-like text masked"
         ));
     }
 
@@ -83,36 +105,163 @@ pub fn redact_object(kind: &str, v: &mut Value) -> Vec<String> {
     notes
 }
 
-fn redact_literal_env(v: &mut Value) -> usize {
-    let mut n = 0;
+fn redact_metadata_annotations(v: &mut Value, notes: &mut Vec<String>) {
     match v {
         Value::Object(map) => {
-            if let Some(env) = map.get_mut("env").and_then(Value::as_array_mut) {
-                for entry in env {
-                    if entry
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .is_some_and(crate::redact::is_credential_key)
-                        && let Some(value) = entry.get_mut("value")
-                        && value.is_string()
+            if let Some(md) = map.get_mut("metadata").and_then(Value::as_object_mut)
+                && let Some(ann) = md.get_mut("annotations").and_then(Value::as_object_mut)
+            {
+                for (k, val) in ann.iter_mut() {
+                    if k == "kubectl.kubernetes.io/last-applied-configuration" {
+                        *val = Value::String(REDACTED.into());
+                        notes.push("annotation last-applied-configuration".into());
+                    } else if crate::redact::is_credential_key(k) {
+                        *val = Value::String(REDACTED.into());
+                        notes.push(format!("annotation {k}"));
+                    } else if let Value::String(s) = val
+                        && let Cow::Owned(redacted) = crate::redact::credentials(s)
                     {
-                        *value = Value::String(REDACTED.into());
-                        n += 1;
+                        *s = redacted;
+                        notes.push(format!("annotation {k} (credential-like text masked)"));
                     }
                 }
             }
-            for value in map.values_mut() {
-                n += redact_literal_env(value);
+            for (k, value) in map.iter_mut() {
+                if k != "metadata" {
+                    redact_metadata_annotations(value, notes);
+                }
             }
         }
         Value::Array(arr) => {
             for value in arr {
-                n += redact_literal_env(value);
+                redact_metadata_annotations(value, notes);
             }
         }
         _ => {}
     }
-    n
+}
+
+fn redact_literal_env(v: &mut Value) -> (usize, usize) {
+    let mut named = 0;
+    let mut text_masked = 0;
+    match v {
+        Value::Object(map) => {
+            if let Some(env) = map.get_mut("env").and_then(Value::as_array_mut) {
+                for entry in env {
+                    let is_cred = entry
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .is_some_and(crate::redact::is_credential_key);
+                    if let Some(value) = entry.get_mut("value") {
+                        if is_cred && !value.is_null() {
+                            *value = Value::String(REDACTED.into());
+                            named += 1;
+                        } else if let Value::String(s) = value
+                            && let Cow::Owned(redacted) = crate::redact::credentials(s)
+                        {
+                            *s = redacted;
+                            text_masked += 1;
+                        }
+                    }
+                }
+            }
+            for (k, value) in map.iter_mut() {
+                if k != "env" {
+                    let (n, m) = redact_literal_env(value);
+                    named += n;
+                    text_masked += m;
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for value in arr {
+                let (n, m) = redact_literal_env(value);
+                named += n;
+                text_masked += m;
+            }
+        }
+        _ => {}
+    }
+    (named, text_masked)
+}
+
+fn redact_command_args(v: &mut Value) -> usize {
+    let mut masked = 0;
+    match v {
+        Value::Object(map) => {
+            for field in ["command", "args"] {
+                if let Some(arr) = map.get_mut(field).and_then(Value::as_array_mut) {
+                    let mut redact_next = false;
+                    for item in arr.iter_mut() {
+                        let Some(s) = item.as_str().map(str::to_owned) else {
+                            redact_next = false;
+                            continue;
+                        };
+                        if redact_next {
+                            redact_next = false;
+                            if !s.is_empty() && !s.starts_with('-') {
+                                *item = Value::String(REDACTED.into());
+                                masked += 1;
+                                continue;
+                            }
+                        }
+                        if let Cow::Owned(redacted) = crate::redact::credentials(&s) {
+                            *item = Value::String(redacted);
+                            masked += 1;
+                        }
+                        if crate::redact::is_credential_cli_flag(&s) {
+                            redact_next = true;
+                        }
+                    }
+                }
+            }
+            for (k, value) in map.iter_mut() {
+                if k != "command" && k != "args" {
+                    masked += redact_command_args(value);
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for value in arr {
+                masked += redact_command_args(value);
+            }
+        }
+        _ => {}
+    }
+    masked
+}
+
+fn redact_status_messages(v: &mut Value) -> usize {
+    let Some(status) = v.get_mut("status") else {
+        return 0;
+    };
+    return walk(status);
+
+    fn walk(v: &mut Value) -> usize {
+        let mut masked = 0;
+        match v {
+            Value::Object(map) => {
+                for (k, value) in map.iter_mut() {
+                    if matches!(k.as_str(), "message" | "reason")
+                        && let Value::String(s) = value
+                        && let Cow::Owned(redacted) = crate::redact::credentials(s)
+                    {
+                        *s = redacted;
+                        masked += 1;
+                    } else {
+                        masked += walk(value);
+                    }
+                }
+            }
+            Value::Array(arr) => {
+                for value in arr {
+                    masked += walk(value);
+                }
+            }
+            _ => {}
+        }
+        masked
+    }
 }
 
 /// Count `env[*].valueFrom.secretKeyRef` across every container list in a pod
@@ -204,17 +353,37 @@ impl Doc {
             self.out.push_str("_none_\n");
             return;
         }
-        self.out.push_str(&format!("```{lang}\n"));
+        let max_run = lines
+            .iter()
+            .map(|l| longest_backtick_run(l))
+            .max()
+            .unwrap_or(0);
+        let fence = "`".repeat(max_run.max(2) + 1);
+        self.out.push_str(&format!("{fence}{lang}\n"));
         for l in lines {
             self.out.push_str(l);
             self.out.push('\n');
         }
-        self.out.push_str("```\n");
+        self.out.push_str(&format!("{fence}\n"));
     }
 
     pub fn finish(self) -> String {
         self.out
     }
+}
+
+fn longest_backtick_run(s: &str) -> usize {
+    let mut max_run = 0;
+    let mut cur = 0;
+    for b in s.bytes() {
+        if b == b'`' {
+            cur += 1;
+            max_run = max_run.max(cur);
+        } else {
+            cur = 0;
+        }
+    }
+    max_run
 }
 
 #[cfg(test)]
@@ -236,6 +405,9 @@ mod tests {
             clean_log_line("connected to 10.0.0.1\tOK"),
             ("connected to 10.0.0.1\tOK".into(), false)
         );
+        let (anon, masked) = clean_log_line_with("connected to 10.0.0.1\tOK", true);
+        assert!(masked);
+        assert_eq!(anon, format!("connected to {REDACTED}\tOK"));
     }
 
     #[test]
@@ -248,7 +420,9 @@ mod tests {
                 {"name": "API_TOKEN", "valueFrom": {"secretKeyRef": {
                     "name": "creds", "key": "token"
                 }}},
-                {"name": "PASSWORD", "value": 42}
+                {"name": "PASSWORD", "value": 42},
+                {"name": "DATABASE_URL", "value": "postgres://admin:s3cr3t@db.internal:5432/app"},
+                {"name": "REDIS_URI", "value": "redis://:p@ssword@redis:6379/0"}
             ]}]}}}
         });
         let notes = redact_object("Deployment", &mut v);
@@ -256,10 +430,95 @@ mod tests {
         assert_eq!(env[0]["value"], REDACTED);
         assert_eq!(env[1]["value"], "debug");
         assert_eq!(env[2]["valueFrom"]["secretKeyRef"]["name"], "creds");
-        assert_eq!(env[3]["value"], 42);
+        assert_eq!(env[3]["value"], REDACTED);
+        assert_eq!(
+            env[4]["value"],
+            format!("postgres://{REDACTED}@db.internal:5432/app")
+        );
+        assert_eq!(env[5]["value"], format!("redis://{REDACTED}@redis:6379/0"));
         assert!(!v.to_string().contains("hunter2"));
-        assert!(notes.contains(&"1 literal env value(s) with credential-like names".into()));
+        assert!(!v.to_string().contains("s3cr3t"));
+        assert!(!v.to_string().contains("p@ssword"));
+        assert!(notes.contains(&"2 literal env value(s) with credential-like names".into()));
+        assert!(notes.contains(&"2 literal env value(s) with credential-like text masked".into()));
         assert!(notes.iter().any(|note| note.contains("1 env var(s)")));
+    }
+
+    #[test]
+    fn redact_object_masks_container_commands_args_and_annotation_values() {
+        let mut v = json!({
+            "kind": "Deployment",
+            "metadata": {
+                "name": "app",
+                "annotations": {
+                    "example.com/webhook": "https://user:topsecret@hooks.example.com/in",
+                    "harmless": "keep-me"
+                }
+            },
+            "spec": {
+                "template": {
+                    "metadata": {
+                        "annotations": {
+                            "example.com/header": "Authorization: Bearer tok-xyz"
+                        }
+                    },
+                    "spec": {
+                        "containers": [{
+                            "name": "app",
+                            "command": ["sh", "-c", "curl https://u:pw@api.example.com"],
+                            "args": [
+                                "--password=inline-pw",
+                                "--token", "split-token",
+                                "--enable-bootstrap-token-auth", "true",
+                                "keep-this-arg"
+                            ]
+                        }]
+                    }
+                }
+            }
+        });
+        let notes = redact_object("Deployment", &mut v);
+        let dumped = v.to_string();
+        for secret in ["topsecret", "tok-xyz", "u:pw", "inline-pw", "split-token"] {
+            assert!(!dumped.contains(secret), "{secret} leaked in {dumped}");
+        }
+        assert!(dumped.contains("keep-me"));
+        assert!(dumped.contains("keep-this-arg"));
+        assert!(dumped.contains("--enable-bootstrap-token-auth"));
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("container command/arg value(s)")),
+            "{notes:?}"
+        );
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("annotation example.com/webhook")),
+            "{notes:?}"
+        );
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("annotation example.com/header")),
+            "{notes:?}"
+        );
+    }
+
+    #[test]
+    fn doc_code_uses_fence_longer_than_contained_backticks() {
+        let mut d = Doc::new("bundle");
+        d.code("text", &["normal line".into(), "```injected".into()]);
+        let out = d.finish();
+        assert!(
+            out.contains("````text\nnormal line\n```injected\n````\n"),
+            "{out}"
+        );
+
+        let mut d2 = Doc::new("bundle");
+        d2.code("text", &["````four".into()]);
+        let out2 = d2.finish();
+        assert!(out2.contains("`````text\n````four\n`````\n"), "{out2}");
     }
 
     #[test]

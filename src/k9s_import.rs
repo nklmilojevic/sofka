@@ -443,7 +443,7 @@ pub fn plan(src: &Sources, user: &UserConfig) -> Plan {
     plugin_dirs.insert(0, src.config.join("plugins"));
     plugin_dirs.dedup();
     for dir in plugin_dirs {
-        for path in yaml_files(&dir) {
+        for path in yaml_files(&dir, skipped) {
             plugins.extend(read_plugins(&path, skipped, &mut unreadable));
         }
     }
@@ -500,7 +500,16 @@ pub fn plan(src: &Sources, user: &UserConfig) -> Plan {
                 bookmarks: global_bookmarks.as_ref(),
             };
             if let Some(out) = convert_context(&ctx, skipped, &mut unreadable) {
-                plan.outputs.push(out);
+                if let Some(existing) = plan.outputs.iter().find(|o| o.path == out.path) {
+                    skipped.push(format!(
+                        "{}: output path {} collides with {}; skipped to avoid overwriting it",
+                        out.label,
+                        out.path.display(),
+                        existing.label
+                    ));
+                } else {
+                    plan.outputs.push(out);
+                }
             }
         }
     }
@@ -537,27 +546,64 @@ fn read<T: for<'de> Deserialize<'de>>(
     }
 }
 
-fn yaml_files(dir: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut paths: Vec<PathBuf> = entries
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .flat_map(|path| {
-            if path.is_dir() {
-                yaml_files(&path)
-            } else if matches!(
-                path.extension().and_then(|s| s.to_str()),
-                Some("yaml" | "yml")
-            ) {
-                vec![path]
-            } else {
-                Vec::new()
-            }
-        })
-        .collect();
+const MAX_YAML_WALK_DEPTH: usize = 16;
+
+fn yaml_files(dir: &Path, skipped: &mut Vec<String>) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    collect_yaml_files(dir, 0, &mut paths, skipped);
     paths.sort();
     paths
+}
+
+fn collect_yaml_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>, skipped: &mut Vec<String>) {
+    if depth > MAX_YAML_WALK_DEPTH {
+        skipped.push(format!(
+            "{}: skipped (directory nesting exceeds {MAX_YAML_WALK_DEPTH} levels)",
+            dir.display()
+        ));
+        return;
+    }
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<PathBuf> = read_dir.flatten().map(|e| e.path()).collect();
+    entries.sort();
+    for path in entries {
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let file_type = meta.file_type();
+        if file_type.is_symlink() {
+            // Skip symlinked directories so symlink loops cannot overflow the stack,
+            // while still allowing direct symlinks to individual YAML files.
+            if path.is_file()
+                && matches!(
+                    path.extension().and_then(|s| s.to_str()),
+                    Some("yaml" | "yml")
+                )
+            {
+                out.push(path);
+            } else if path.is_dir() {
+                skipped.push(format!(
+                    "{}: symlinked directory not followed",
+                    path.display()
+                ));
+            } else if !path.exists() {
+                skipped.push(format!("{}: broken symlink skipped", path.display()));
+            }
+            continue;
+        }
+        if file_type.is_dir() {
+            collect_yaml_files(&path, depth + 1, out, skipped);
+        } else if file_type.is_file()
+            && matches!(
+                path.extension().and_then(|s| s.to_str()),
+                Some("yaml" | "yml")
+            )
+        {
+            out.push(path);
+        }
+    }
 }
 
 /// Read one k9s plugin file in any of its three shapes: a `plugins:` map, a
@@ -570,6 +616,9 @@ fn read_plugins(
     let Some(value) = read::<serde_yaml::Value>(path, skipped, unreadable) else {
         return Vec::new();
     };
+    if value.is_null() {
+        return Vec::new();
+    }
     let parse = |name: &str, v: serde_yaml::Value, skipped: &mut Vec<String>| {
         match serde_yaml::from_value::<K9sPlugin>(v) {
             Ok(p) => Some((name.to_string(), p)),
@@ -581,6 +630,7 @@ fn read_plugins(
     };
     let Some(map) = value.as_mapping() else {
         skipped.push(format!("{}: not a mapping", path.display()));
+        unreadable.push(path.to_path_buf());
         return Vec::new();
     };
     if map.contains_key("shortCut") {
@@ -592,7 +642,12 @@ fn read_plugins(
     }
     let map = match map.get("plugins") {
         Some(serde_yaml::Value::Mapping(inner)) => inner.clone(),
-        Some(_) => return Vec::new(),
+        Some(serde_yaml::Value::Null) => return Vec::new(),
+        Some(_) => {
+            skipped.push(format!("{}: `plugins` is not a mapping", path.display()));
+            unreadable.push(path.to_path_buf());
+            return Vec::new();
+        }
         None => map.clone(),
     };
     map.into_iter()
@@ -956,6 +1011,10 @@ const SCRIPT_PLACEHOLDERS: &[&str] = &[
 
 const SCRIPT_WARNING: &str = "object values are pasted into the shell script; rewrite it to read them as positional parameters";
 
+fn has_script_placeholder(s: &str) -> bool {
+    SCRIPT_PLACEHOLDERS.iter().any(|p| s.contains(p)) || s.contains("${input.")
+}
+
 fn positional_script(script: &str) -> Option<(String, Vec<&'static str>)> {
     let mut out = String::with_capacity(script.len());
     let mut placeholders = Vec::new();
@@ -976,7 +1035,13 @@ fn positional_script(script: &str) -> Option<(String, Vec<&'static str>)> {
         {
             return None;
         }
-        if let Some(&placeholder) = SCRIPT_PLACEHOLDERS.iter().find(|p| rest.starts_with(**p)) {
+        if let Some(&placeholder) = SCRIPT_PLACEHOLDERS.iter().find(|p| {
+            rest.starts_with(**p)
+                && !rest
+                    .as_bytes()
+                    .get(p.len())
+                    .is_some_and(|&b| b.is_ascii_alphanumeric() || b == b'_')
+        }) {
             let index = match placeholders.iter().position(|p| *p == placeholder) {
                 Some(index) => index,
                 None => {
@@ -1086,20 +1151,44 @@ fn convert_plugin(name: &str, p: &K9sPlugin) -> Result<(Table, Vec<String>), Str
         ));
     }
 
-    if let Some(shell) = shell
-        && let Some(i) = args.iter().position(|a| shell_command_flag(shell, a))
-        && let Some(script) = args.get(i + 1)
-        && (SCRIPT_PLACEHOLDERS.iter().any(|p| script.contains(p)) || script.contains("${input."))
-    {
-        if shell != "fish"
-            && i + 2 == args.len()
-            && let Some((script, placeholders)) = positional_script(script)
+    if let Some(shell) = shell {
+        if shell == "fish"
+            && args.iter().take_while(|a| a.as_str() != "--").any(|a| {
+                (a.starts_with("--command=") || a.starts_with("-c=")) && has_script_placeholder(a)
+            })
         {
-            args[i + 1] = script;
-            args.push("sofka".into());
-            args.extend(placeholders.into_iter().map(String::from));
-        } else {
-            notes.push(SCRIPT_WARNING.into());
+            return Err(SCRIPT_WARNING.into());
+        }
+        if let Some(i) = args
+            .iter()
+            .take_while(|a| a.as_str() != "--")
+            .position(|a| shell_command_flag(shell, a))
+            && let Some(next) = args.get(i + 1)
+        {
+            if next == "--" {
+                if args.get(i + 2).is_some_and(|s| has_script_placeholder(s)) {
+                    return Err(SCRIPT_WARNING.into());
+                }
+            } else if next.starts_with(['-', '+']) {
+                // Flags after `-c` (e.g. `sh -c -e`, `sh -c +e`, `bash -c -o pipefail`)
+                // shift the script argument right; fail closed when any trailing
+                // argument carries a placeholder.
+                if args[i + 1..].iter().any(|a| has_script_placeholder(a)) {
+                    return Err(SCRIPT_WARNING.into());
+                }
+            } else if has_script_placeholder(next) {
+                if shell != "fish"
+                    && i + 2 == args.len()
+                    && let Some((rewritten, placeholders)) = positional_script(next)
+                    && !has_script_placeholder(&rewritten)
+                {
+                    args[i + 1] = rewritten;
+                    args.push("sofka".into());
+                    args.extend(placeholders.into_iter().map(String::from));
+                } else {
+                    return Err(SCRIPT_WARNING.into());
+                }
+            }
         }
     }
 
@@ -1117,9 +1206,13 @@ fn convert_plugin(name: &str, p: &K9sPlugin) -> Result<(Table, Vec<String>), Str
             Value::Array(scopes.into_iter().map(Value::from).collect()),
         );
     }
-    // k9s hides a `dangerous` plugin in read-only mode and runs every other
-    // one; sofka's `mutating` flag is that same switch.
-    out.insert("mutating".into(), p.dangerous.into());
+    // k9s's `dangerous` defaults to false, so destructive k9s plugins often
+    // omit it (or only set `confirm: true`). Keep imported plugins mutating by
+    // default so read-only mode stays safe until reviewed.
+    out.insert("mutating".into(), true.into());
+    if p.dangerous {
+        out.insert("dangerous".into(), true.into());
+    }
     if p.confirm.unwrap_or(!p.inputs.is_empty()) {
         out.insert("confirm".into(), true.into());
     }
@@ -1285,35 +1378,60 @@ fn convert_views(views: &BTreeMap<String, View>, doc: &mut Table, skipped: &mut 
 /// Convert one k9s column spec, `NAME[:jsonpath][|FLAGS]`. Hidden columns
 /// (`H`) are dropped, which is what hiding means in a replaced view.
 fn column(view: &str, spec: &str) -> Result<Option<Table>, String> {
-    use std::sync::LazyLock;
-    static RX: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"^([\w\s%/-]+):?([\w\W]*?)\|?([NTWSLRH]{0,3})$").expect("valid regex")
-    });
-    let caps = RX.captures(spec.trim()).ok_or("not a k9s column spec")?;
-    let name = caps[1].trim().to_string();
-    let path = caps[2].trim();
-    let flags = &caps[3];
+    let spec = spec.trim();
+    if spec.is_empty() {
+        return Err("not a k9s column spec".into());
+    }
+    let (head, flags) = match spec.rsplit_once('|') {
+        Some((before, f)) if f.is_empty() || f.chars().all(|c| "NTWSLRH".contains(c)) => {
+            (before, f)
+        }
+        Some((before, f)) if before.contains(':') => {
+            if f.chars().all(|c| c.is_ascii_alphanumeric()) {
+                return Err(format!("unknown k9s column flags {f:?}"));
+            }
+            (spec, "")
+        }
+        Some((_, f)) => return Err(format!("unknown k9s column flags {f:?}")),
+        None => (spec, ""),
+    };
+    let (name_raw, path) = match head.split_once(':') {
+        Some((n, p)) => (n, Some(p.trim())),
+        None => (head, None),
+    };
+    let name = name_raw.trim().to_string();
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | ' ' | '%' | '/' | '-'))
+        || path == Some("")
+    {
+        return Err("not a k9s column spec".into());
+    }
     if flags.contains('H') {
         return Ok(None);
     }
     let mut col = Table::new();
     col.insert("name".into(), name.clone().into());
-    if path.is_empty() {
-        match metric(view, &name) {
-            Some(m) => col.insert("metric".into(), m.into()),
-            None => col.insert("builtin".into(), name.into()),
-        };
-    } else {
-        let pointer = json_pointer(path).ok_or_else(|| {
-            format!(
-                "JSONPath {path:?} needs filters or wildcards, which sofka columns do not support"
-            )
-        })?;
-        col.insert("path".into(), pointer.into());
-        if flags.contains('T') {
-            col.insert("type".into(), "time".into());
-        } else if flags.contains('N') {
-            col.insert("type".into(), "number".into());
+    match path {
+        None => {
+            match metric(view, &name) {
+                Some(m) => col.insert("metric".into(), m.into()),
+                None => col.insert("builtin".into(), name.into()),
+            };
+        }
+        Some(path) => {
+            let pointer = json_pointer(path).ok_or_else(|| {
+                format!(
+                    "JSONPath {path:?} needs filters or wildcards, which sofka columns do not support"
+                )
+            })?;
+            col.insert("path".into(), pointer.into());
+            if flags.contains('T') {
+                col.insert("type".into(), "time".into());
+            } else if flags.contains('N') {
+                col.insert("type".into(), "number".into());
+            }
         }
     }
     if flags.contains('W') {
@@ -1417,7 +1535,7 @@ fn json_pointer(path: &str) -> Option<String> {
                 segments.push(inner);
                 after_bracket = true;
             }
-            '*' | '?' | '@' | '(' | ')' | ',' | ':' | ' ' | '$' => return None,
+            '*' | '?' | '@' | '(' | ')' | ',' | ':' | ' ' | '$' | '|' => return None,
             _ => {
                 if after_bracket {
                     return None;
@@ -1625,12 +1743,24 @@ fn keep_tables(doc: &mut Table, base: &Table, path: &str, kept: &mut Vec<String>
 // Rendering, checking, and writing
 // ---------------------------------------------------------------------------
 
+fn sanitize_comment(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
 pub fn render(out: &Output, source: &Path) -> String {
     let body = serde_yaml::to_string(&Value::Table(out.doc.clone())).unwrap_or_default();
+    let src = sanitize_comment(&source.display().to_string());
+    let label = sanitize_comment(&out.label);
     format!(
-        "{MARKER}\n# Source: {} ({}).\n# Edit freely; `sofka import k9s --force` replaces this file.\n{body}",
-        source.display(),
-        out.label
+        "{MARKER}\n# Source: {src} ({label}).\n# Edit freely; `sofka import k9s --force` replaces this file.\n{body}",
     )
 }
 
@@ -1947,7 +2077,7 @@ args: [-c, "stern ${NAME} -n $namespace --context $CONTEXT -o $RESOURCE_NAME.$RE
             ]
         );
         assert!(!out.contains_key("scopes"), "`all` means every resource");
-        assert_eq!(out["mutating"].as_bool(), Some(false));
+        assert_eq!(out["mutating"].as_bool(), Some(true));
         assert!(!out.contains_key("output"));
     }
 
@@ -1968,6 +2098,16 @@ args: [-c, "stern ${NAME} -n $namespace --context $CONTEXT -o $RESOURCE_NAME.$RE
         assert_eq!(
             positional_script("echo $HOME $NAME"),
             Some((r#"echo $HOME "${1}""#.into(), vec!["$NAME"]))
+        );
+    }
+
+    #[test]
+    fn positional_script_respects_identifier_boundaries() {
+        assert_eq!(positional_script("echo $NAME_PREFIX"), None);
+        assert_eq!(positional_script("echo $NAMES $NS2"), None);
+        assert_eq!(
+            positional_script("echo $NAME $NAME_PREFIX"),
+            Some((r#"echo "${1}" $NAME_PREFIX"#.into(), vec!["$NAME"]))
         );
     }
 
@@ -1997,16 +2137,15 @@ args: [-c, "stern ${NAME} -n $namespace --context $CONTEXT -o $RESOURCE_NAME.$RE
     }
 
     #[test]
-    fn combined_shell_flags_convert_or_warn() {
+    fn combined_shell_flags_convert_or_skip() {
         for flag in ["-lc", "-ec"] {
             for script in ["echo $NAME", "echo '$NAME'"] {
                 let mut p = plugin("shortCut: x\ncommand: bash\n");
                 p.args = vec![flag.into(), script.into()];
-                let (out, notes) = convert_plugin("combined", &p).unwrap();
                 if script.contains('\'') {
-                    assert_eq!(strings(&out["args"]), [flag, script]);
-                    assert_eq!(notes, [SCRIPT_WARNING]);
+                    assert_eq!(convert_plugin("combined", &p).unwrap_err(), SCRIPT_WARNING);
                 } else {
+                    let (out, notes) = convert_plugin("combined", &p).unwrap();
                     assert_eq!(
                         strings(&out["args"]),
                         [flag, r#"echo "${1}""#, "sofka", "$NAME"]
@@ -2018,26 +2157,22 @@ args: [-c, "stern ${NAME} -n $namespace --context $CONTEXT -o $RESOURCE_NAME.$RE
     }
 
     #[test]
-    fn fish_plugins_are_left_alone_with_a_note() {
+    fn fish_plugins_with_placeholders_are_skipped() {
         for flag in ["-c", "-lc", "--command"] {
             let mut p = plugin("shortCut: x\ncommand: fish\n");
             p.args = vec![flag.into(), "echo $NAME".into()];
-            let (out, notes) = convert_plugin("fish", &p).unwrap();
-            assert_eq!(strings(&out["args"]), [flag, "echo $NAME"]);
-            assert_eq!(notes, [SCRIPT_WARNING]);
+            assert_eq!(convert_plugin("fish", &p).unwrap_err(), SCRIPT_WARNING);
         }
     }
 
     #[test]
-    fn scripts_followed_by_arguments_are_left_alone_with_a_note() {
+    fn scripts_followed_by_arguments_are_skipped() {
         let p = plugin("shortCut: x\ncommand: bash\nargs: [-c, echo $NAME, extra]\n");
-        let (out, notes) = convert_plugin("extra", &p).unwrap();
-        assert_eq!(strings(&out["args"]), ["-c", "echo $NAME", "extra"]);
-        assert_eq!(notes, [SCRIPT_WARNING]);
+        assert_eq!(convert_plugin("extra", &p).unwrap_err(), SCRIPT_WARNING);
     }
 
     #[test]
-    fn quoted_and_complex_scripts_are_left_alone_with_a_note() {
+    fn quoted_and_complex_scripts_are_skipped() {
         for script in [
             "echo '$NAME'",
             "echo 'prefix'\"$NAME\"",
@@ -2049,24 +2184,30 @@ args: [-c, "stern ${NAME} -n $namespace --context $CONTEXT -o $RESOURCE_NAME.$RE
             "cat <<'EOF'\n$NAME\nEOF",
             "set -- other; echo $NAME",
             "echo $NAME | cat",
+            "echo $NAME_PREFIX",
+            "echo $NAME $NAME_PREFIX",
         ] {
             let mut p = plugin("shortCut: x\ncommand: bash\n");
             p.args = vec!["-c".into(), script.into()];
-            let (out, notes) = convert_plugin("quoted", &p).unwrap();
-            assert_eq!(strings(&out["args"]), ["-c", script], "{script}");
-            assert_eq!(notes, [SCRIPT_WARNING], "{script}");
+            assert_eq!(
+                convert_plugin("quoted", &p).unwrap_err(),
+                SCRIPT_WARNING,
+                "{script}"
+            );
         }
     }
 
     #[test]
-    fn scripts_with_existing_positional_parameters_are_left_alone_with_a_note() {
+    fn scripts_with_existing_positional_parameters_are_skipped() {
         for parameter in ["$0", "$1", "${1}", "$10", "$@", "$*", "$#"] {
             let script = format!("echo {parameter} $NAME");
             let mut p = plugin("shortCut: x\ncommand: /bin/bash\n");
             p.args = vec!["-c".into(), script.clone().into()];
-            let (out, notes) = convert_plugin("positional", &p).unwrap();
-            assert_eq!(strings(&out["args"]), ["-c", &script], "{script}");
-            assert_eq!(notes, [SCRIPT_WARNING], "{script}");
+            assert_eq!(
+                convert_plugin("positional", &p).unwrap_err(),
+                SCRIPT_WARNING,
+                "{script}"
+            );
         }
     }
 
@@ -2513,7 +2654,7 @@ resource = "ing"
         );
         let stern = cfg.plugins.iter().find(|p| p.name == "stern").unwrap();
         assert_eq!(stern.scopes, ["pods"]);
-        assert_eq!(stern.mutating, Some(false));
+        assert_eq!(stern.mutating, Some(true));
         assert_eq!(cfg.bookmarks[0].key.as_deref(), Some("!"));
         assert!(crate::config::plugin_warnings(&cfg.plugins).is_empty());
         let (views, warnings) = crate::views::compile(&cfg.views);
@@ -2789,6 +2930,248 @@ resource = "ing"
         assert!(
             cfg.bookmarks.iter().any(|b| b.name == "deploys"),
             "global bookmarks survive"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn column_parser_preserves_flag_like_path_suffixes_and_handles_four_flags() {
+        let arn = column("v1/pods", "ARN:.spec.ARN").unwrap().unwrap();
+        assert_eq!(arn["name"].as_str(), Some("ARN"));
+        assert_eq!(arn["path"].as_str(), Some("/spec/ARN"));
+        assert!(arn.get("type").is_none());
+        assert!(arn.get("align").is_none());
+
+        let tls = column("v1/pods", "TLS:.spec.TLS").unwrap().unwrap();
+        assert_eq!(tls["name"].as_str(), Some("TLS"));
+        assert_eq!(tls["path"].as_str(), Some("/spec/TLS"));
+        assert!(tls.get("type").is_none());
+        assert!(tls.get("align").is_none());
+
+        let path = column("v1/pods", "PATH:.spec.PATH").unwrap().unwrap();
+        assert_eq!(path["name"].as_str(), Some("PATH"));
+        assert_eq!(path["path"].as_str(), Some("/spec/PATH"));
+
+        assert_eq!(column("v1/pods", "FOO:.spec.foo|NWRH").unwrap(), None);
+
+        let nwr = column("v1/pods", "FOO:.spec.foo|NWR").unwrap().unwrap();
+        assert_eq!(nwr["path"].as_str(), Some("/spec/foo"));
+        assert_eq!(nwr["type"].as_str(), Some("number"));
+        assert_eq!(nwr["wide"].as_bool(), Some(true));
+        assert_eq!(nwr["align"].as_str(), Some("right"));
+
+        assert!(column("v1/pods", "NAME|Z").is_err());
+        assert!(column("v1/pods", "FOO:.spec.foo|Z").is_err());
+        assert!(column("v1/pods", "FOO:").is_err());
+        assert!(column("v1/pods", "FOO:|H").is_err());
+    }
+
+    #[test]
+    fn flags_after_shell_c_and_fish_equals_command_are_refused() {
+        for (cmd, args) in [
+            ("sh", vec!["-c", "--", "echo $NAME"]),
+            ("sh", vec!["-c", "-e", "echo $NAME"]),
+            ("sh", vec!["-c", "+e", "echo $NAME"]),
+            ("bash", vec!["-c", "-o", "pipefail", "echo $NAME"]),
+            ("fish", vec!["--command=echo $NAME"]),
+            ("fish", vec!["-c=echo $NAME"]),
+        ] {
+            let mut p = plugin(&format!("shortCut: x\ncommand: {cmd}\n"));
+            p.args = args.iter().map(|s| (*s).into()).collect();
+            assert_eq!(
+                convert_plugin("flags", &p).unwrap_err(),
+                SCRIPT_WARNING,
+                "{cmd} {args:?}"
+            );
+        }
+
+        // Safe positional invocation after `--` is still accepted.
+        let mut safe = plugin("shortCut: x\ncommand: sh\n");
+        safe.args = vec![
+            "-c".into(),
+            "--".into(),
+            r#"echo "$1""#.into(),
+            "sofka".into(),
+            "$NAME".into(),
+        ];
+        let (out, notes) = convert_plugin("safe", &safe).unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(
+            strings(&out["args"]),
+            ["-c", "--", r#"echo "$1""#, "sofka", "$NAME"]
+        );
+    }
+
+    #[test]
+    fn unrewritable_shell_plugins_are_not_written_to_config() {
+        let root = scratch("no-inject-shell");
+        let (k9s, sofka) = (root.join("k9s"), root.join("sofka"));
+        put(
+            &k9s,
+            "plugins.yaml",
+            r#"plugins:
+  bad:
+    shortCut: Ctrl-X
+    scopes: [pods]
+    command: sh
+    args: [-c, "kubectl get pod $NAME | jq ."]
+  good:
+    shortCut: Ctrl-Y
+    scopes: [pods]
+    command: kubectl
+    confirm: true
+    args: [delete, pod, $NAME]
+"#,
+        );
+        let plan = plan(&Sources::at(&k9s).unwrap(), &UserConfig::default());
+        assert!(
+            plan.skipped
+                .iter()
+                .any(|s| s.contains("\"bad\"") && s.contains(SCRIPT_WARNING)),
+            "{:?}",
+            plan.skipped
+        );
+        apply(&plan, &sofka, false, false).unwrap();
+        let cfg = crate::config::ConfigLoader::from_dir(Some(sofka.clone()))
+            .resolve("", "")
+            .config;
+        assert!(
+            !cfg.plugins.iter().any(|p| p.name == "bad"),
+            "injectable shell plugin must not be emitted"
+        );
+        let good = cfg.plugins.iter().find(|p| p.name == "good").unwrap();
+        assert_eq!(
+            good.mutating,
+            Some(true),
+            "confirm: true plugin must remain mutating"
+        );
+        assert!(good.confirm);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn render_sanitizes_newlines_and_control_chars_in_header_comments() {
+        let mut doc = Table::new();
+        doc.insert("readonly".into(), true.into());
+        let out = Output {
+            path: PathBuf::from(DROPIN),
+            doc,
+            label: "ctx\nreadonly: false".into(),
+        };
+        let rendered = render(
+            &out,
+            Path::new("/tmp/k9s\nreadonly: false\r\u{2028}injected"),
+        );
+        let header_lines: Vec<&str> = rendered.lines().take(3).collect();
+        assert!(
+            header_lines.iter().all(|l| l.starts_with('#')),
+            "{rendered}"
+        );
+        let cfg = crate::config::parse_yaml(&rendered).unwrap();
+        assert!(
+            cfg.readonly,
+            "comment injection must not override YAML keys"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn yaml_files_skips_symlink_directory_loops_and_reads_file_symlinks() {
+        let root = scratch("symlink-loop");
+        let plugins = root.join("plugins");
+        std::fs::create_dir_all(&plugins).unwrap();
+        let target = root.join("external.yaml");
+        std::fs::write(&target, "shortCut: a\ncommand: echo\n").unwrap();
+        std::os::unix::fs::symlink(&root, plugins.join("loop")).unwrap();
+        std::os::unix::fs::symlink(&target, plugins.join("linked.yaml")).unwrap();
+
+        let mut skipped = Vec::new();
+        let files = yaml_files(&plugins, &mut skipped);
+        assert_eq!(files, vec![plugins.join("linked.yaml")]);
+        assert!(
+            skipped
+                .iter()
+                .any(|s| s.contains("loop") && s.contains("symlinked directory not followed")),
+            "expected symlinked directory to be reported in skipped: {skipped:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn yaml_files_reports_directories_past_depth_limit() {
+        let root = scratch("yaml-depth");
+        let mut deep = root.join("plugins");
+        for i in 0..=(MAX_YAML_WALK_DEPTH + 1) {
+            deep = deep.join(format!("d{i}"));
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("deep.yaml"), "shortCut: a\ncommand: echo\n").unwrap();
+
+        let mut skipped = Vec::new();
+        let files = yaml_files(&root.join("plugins"), &mut skipped);
+        assert!(files.is_empty(), "{files:?}");
+        assert!(
+            skipped
+                .iter()
+                .any(|s| s.contains("directory nesting exceeds")),
+            "expected depth-cap skip note: {skipped:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn plugins_null_is_empty_and_non_mapping_plugins_is_unreadable() {
+        let root = scratch("plugins-null");
+        put(&root, "null.yaml", "plugins: null\n");
+        put(&root, "comment.yaml", "# empty file\n");
+        put(&root, "bad.yaml", "plugins: [not, a, map]\n");
+        put(&root, "top-list.yaml", "- not\n- a\n- map\n");
+
+        let (mut skipped, mut unreadable) = (Vec::new(), Vec::new());
+        assert!(read_plugins(&root.join("null.yaml"), &mut skipped, &mut unreadable).is_empty());
+        assert!(read_plugins(&root.join("comment.yaml"), &mut skipped, &mut unreadable).is_empty());
+        assert!(skipped.is_empty(), "{skipped:?}");
+        assert!(unreadable.is_empty(), "{unreadable:?}");
+
+        assert!(read_plugins(&root.join("bad.yaml"), &mut skipped, &mut unreadable).is_empty());
+        assert!(
+            read_plugins(&root.join("top-list.yaml"), &mut skipped, &mut unreadable).is_empty()
+        );
+        assert_eq!(
+            unreadable,
+            vec![root.join("bad.yaml"), root.join("top-list.yaml")]
+        );
+        assert!(
+            skipped.iter().any(|s| s.contains("not a mapping")),
+            "{skipped:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn context_dir_sanitization_collision_is_reported_not_overwritten() {
+        let root = scratch("ctx-collision");
+        put(
+            &root,
+            "clusters/prod/ctx@a/config.yaml",
+            "k9s:\n  readOnly: true\n",
+        );
+        put(
+            &root,
+            "clusters/prod/ctx-a/config.yaml",
+            "k9s:\n  readOnly: true\n",
+        );
+        let plan = plan(&Sources::at(&root).unwrap(), &UserConfig::default());
+        let matching: Vec<_> = plan
+            .outputs
+            .iter()
+            .filter(|o| o.path == Path::new("clusters/prod/ctx-a/config.yaml"))
+            .collect();
+        assert_eq!(matching.len(), 1);
+        assert!(
+            plan.skipped.iter().any(|s| s.contains("collides with")),
+            "{:?}",
+            plan.skipped
         );
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -9,6 +9,7 @@
 //! every session in between reads it without touching the network.
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -17,6 +18,7 @@ const LATEST_URL: &str = "https://api.github.com/repos/nklmilojevic/sofka/releas
 pub const RELEASES_URL: &str = "https://github.com/nklmilojevic/sofka/releases";
 const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 const RESPONSE_LIMIT: usize = 1024 * 1024;
+const MAX_RELEASE_URL_LEN: usize = 512;
 
 /// The latest published release, as GitHub reports it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,6 +34,33 @@ impl Release {
     pub fn is_newer(&self) -> bool {
         is_newer(crate::diagnostics::VERSION, &self.version)
     }
+
+    /// Whether `version` is valid semver and `url` is pinned to [`RELEASES_URL`]
+    /// with no control characters, whitespace, or path traversal.
+    pub(crate) fn is_valid(&self) -> bool {
+        semver::Version::parse(&self.version).is_ok()
+            && !self.version.chars().any(char::is_control)
+            && is_valid_release_url(&self.url)
+    }
+}
+
+fn is_valid_release_url(url: &str) -> bool {
+    let Some(rest) = url
+        .strip_prefix(RELEASES_URL)
+        .and_then(|s| s.strip_prefix('/'))
+    else {
+        return false;
+    };
+    !rest.is_empty()
+        && url.len() <= MAX_RELEASE_URL_LEN
+        && url.chars().all(|c| c.is_ascii_graphic() && c != '\\')
+        && !rest.split(['/', '?', '#']).any(|seg| {
+            let lower = seg.to_ascii_lowercase();
+            matches!(
+                lower.as_str(),
+                "." | ".." | "%2e" | "%2e%2e" | ".%2e" | "%2e."
+            )
+        })
 }
 
 /// The last network attempt and the last release any attempt found. A failed
@@ -55,13 +84,17 @@ fn now() -> u64 {
 }
 
 fn read_cache(path: &Path) -> Option<Cache> {
-    std::fs::read_to_string(path)
+    let cache: Cache = std::fs::read_to_string(path)
         .ok()
-        .and_then(|text| toml::from_str(&text).ok())
+        .and_then(|text| toml::from_str(&text).ok())?;
+    if cache.release.as_ref().is_some_and(|r| !r.is_valid()) {
+        return None;
+    }
+    Some(cache)
 }
 
 /// The last release any check found, however old. `None` when no check has
-/// succeeded yet or the file is unreadable.
+/// succeeded yet, the file is unreadable, or the cached entry is invalid.
 pub fn cached(path: &Path) -> Option<Release> {
     read_cache(path).and_then(|cache| cache.release)
 }
@@ -110,10 +143,10 @@ pub fn parse_release(bytes: &[u8]) -> Result<Release, String> {
         .to_string();
     semver::Version::parse(&version)
         .map_err(|e| format!("release tag {:?} is not a version: {e}", response.tag_name))?;
-    let url = if response.html_url.starts_with("https://github.com/") {
+    let url = if is_valid_release_url(&response.html_url) {
         response.html_url
     } else {
-        format!("{RELEASES_URL}/tag/{}", response.tag_name)
+        format!("{RELEASES_URL}/tag/v{version}")
     };
     Ok(Release { version, url })
 }
@@ -121,7 +154,7 @@ pub fn parse_release(bytes: &[u8]) -> Result<Release, String> {
 /// The latest release: from the cache when it is fresh and `force` is false,
 /// otherwise from GitHub, refreshing the cache.
 pub async fn check(force: bool) -> Result<Release, String> {
-    check_at(&cache_path(), now(), force, || {
+    check_with_clock(&cache_path(), now, force, || {
         crate::plugin_catalog::get(LATEST_URL, RESPONSE_LIMIT)
     })
     .await
@@ -130,28 +163,63 @@ pub async fn check(force: bool) -> Result<Release, String> {
 /// [`check`] against an explicit cache file, clock, and fetch. Within a day
 /// of the last attempt an unforced check answers from the cache, and fails
 /// without a request when that attempt found nothing.
+#[cfg(test)]
 async fn check_at<F, Fut>(path: &Path, now: u64, force: bool, fetch: F) -> Result<Release, String>
 where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<Vec<u8>, String>>,
 {
-    let previous = read_cache(path);
-    if !force && let Some(cache) = previous.as_ref().filter(|cache| is_fresh(cache, now)) {
+    check_with_clock(path, || now, force, fetch).await
+}
+
+async fn check_with_clock<C, F, Fut>(
+    path: &Path,
+    clock: C,
+    force: bool,
+    fetch: F,
+) -> Result<Release, String>
+where
+    C: Fn() -> u64,
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<u8>, String>>,
+{
+    let read_path = path.to_path_buf();
+    let previous = tokio::task::spawn_blocking(move || read_cache(&read_path))
+        .await
+        .ok()
+        .flatten();
+    let started = clock();
+    if !force && let Some(cache) = previous.as_ref().filter(|cache| is_fresh(cache, started)) {
         return cache
             .release
             .clone()
             .ok_or_else(|| "the last update check failed; retrying within a day".to_string());
     }
     let result = fetch().await.and_then(|bytes| parse_release(&bytes));
-    // Read again after a failure: a `:check-update` or another session may
-    // have saved a release while this request was in flight.
-    let known = match &result {
-        Ok(release) => Some(release.clone()),
-        Err(_) => read_cache(path)
-            .and_then(|cache| cache.release)
-            .or_else(|| previous.and_then(|cache| cache.release)),
-    };
-    if let Err(error) = store(path, now, known.as_ref()) {
+    let written_at = clock();
+    let prev_checked_at = previous.as_ref().map(|cache| cache.checked_at);
+    let write_path = path.to_path_buf();
+    let store_result = result.clone();
+    let write_outcome = tokio::task::spawn_blocking(move || {
+        // Read again before writing: a `:check-update` or another session may
+        // have saved a newer check while this request was in flight.
+        let latest_disk = read_cache(&write_path);
+        let concurrent_write = latest_disk.as_ref().map(|c| c.checked_at) != prev_checked_at;
+        let checked_at = match (&latest_disk, concurrent_write) {
+            (Some(disk), true) => written_at.max(disk.checked_at),
+            _ => written_at,
+        };
+        let known = match store_result {
+            Ok(release) => Some(release),
+            Err(_) => latest_disk
+                .and_then(|cache| cache.release)
+                .or_else(|| previous.and_then(|cache| cache.release)),
+        };
+        store(&write_path, checked_at, known.as_ref())
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+    if let Err(error) = write_outcome {
         crate::log_warn!("update.cache", error = error);
     }
     result
@@ -170,44 +238,75 @@ pub enum InstallMethod {
     Unknown,
 }
 
+fn normalize_path(path: &Path) -> String {
+    let s = path.to_string_lossy().replace('\\', "/");
+    if let Some(unc) = s
+        .strip_prefix("//?/UNC/")
+        .or_else(|| s.strip_prefix("//?/unc/"))
+    {
+        format!("//{unc}")
+    } else if let Some(rest) = s.strip_prefix("//?/") {
+        rest.to_string()
+    } else {
+        s
+    }
+}
+
+fn is_homebrew_path(path: &str) -> bool {
+    path.starts_with("/opt/homebrew/Cellar/")
+        || path.starts_with("/usr/local/Cellar/")
+        || path.contains("/homebrew/Cellar/")
+        || path.contains("/linuxbrew/Cellar/")
+        || path.contains("/.linuxbrew/")
+        || path.starts_with("/home/linuxbrew/")
+}
+
 impl InstallMethod {
-    /// The running executable's install method.
+    /// The running executable's install method (cached after first detection).
     pub fn current() -> Self {
-        let cargo_home = std::env::var_os("CARGO_HOME").map(PathBuf::from);
-        let scoop_global = std::env::var_os("SCOOP_GLOBAL").map(PathBuf::from);
-        std::env::current_exe()
-            .and_then(std::fs::canonicalize)
-            .map_or(Self::Unknown, |exe| {
-                Self::detect(&exe, cargo_home.as_deref(), scoop_global.as_deref())
-            })
+        static CURRENT: OnceLock<InstallMethod> = OnceLock::new();
+        *CURRENT.get_or_init(|| {
+            let cargo_home = std::env::var_os("CARGO_HOME").map(PathBuf::from);
+            let scoop_global = std::env::var_os("SCOOP_GLOBAL").map(PathBuf::from);
+            std::env::current_exe()
+                .and_then(std::fs::canonicalize)
+                .map_or(Self::Unknown, |exe| {
+                    Self::detect(&exe, cargo_home.as_deref(), scoop_global.as_deref())
+                })
+        })
     }
 
     pub fn detect(exe: &Path, cargo_home: Option<&Path>, scoop_global: Option<&Path>) -> Self {
-        let path = exe.to_string_lossy().replace('\\', "/");
+        let path = normalize_path(exe);
         let lower = path.to_ascii_lowercase();
         let scoop_global_apps = scoop_global
             .filter(|root| !root.as_os_str().is_empty())
-            .map(|root| {
-                let root = root
-                    .to_string_lossy()
-                    .replace('\\', "/")
-                    .to_ascii_lowercase();
-                format!("{}/apps/sofka/", root.trim_end_matches('/'))
+            .and_then(|root| {
+                let root = normalize_path(root).to_ascii_lowercase();
+                let trimmed = root.trim_end_matches('/');
+                (!trimmed.is_empty()).then(|| format!("{trimmed}/apps/sofka/"))
+            });
+        let cargo_bin = cargo_home
+            .filter(|home| !home.as_os_str().is_empty())
+            .and_then(|home| {
+                let root = normalize_path(home).to_ascii_lowercase();
+                let trimmed = root.trim_end_matches('/');
+                (!trimmed.is_empty()).then(|| format!("{trimmed}/bin/"))
             });
         if path.starts_with("/nix/store/") {
             Self::Nix
-        } else if path.contains("/Cellar/") || path.contains("/linuxbrew/") {
+        } else if is_homebrew_path(&path) {
             Self::Homebrew
         } else if lower.contains("/microsoft/winget/") {
             Self::Winget
         } else if lower.contains("/programdata/scoop/apps/sofka/")
-            || scoop_global_apps.is_some_and(|apps| lower.contains(&apps))
+            || scoop_global_apps.is_some_and(|apps| lower.starts_with(&apps))
         {
             Self::ScoopGlobal
         } else if lower.contains("/scoop/apps/sofka/") {
             Self::Scoop
-        } else if cargo_home.is_some_and(|home| exe.starts_with(home.join("bin")))
-            || path.contains("/.cargo/bin/")
+        } else if cargo_bin.is_some_and(|bin| lower.starts_with(&bin))
+            || lower.contains("/.cargo/bin/")
         {
             Self::Cargo
         } else if path == "/usr/bin/sofka" {
@@ -434,6 +533,10 @@ mod tests {
             InstallMethod::Homebrew
         );
         assert_eq!(
+            detect("/opt/linuxbrew/Cellar/sofka/0.31.1/bin/sofka"),
+            InstallMethod::Homebrew
+        );
+        assert_eq!(
             detect("/nix/store/abc-sofka-0.31.1/bin/sofka"),
             InstallMethod::Nix
         );
@@ -519,5 +622,159 @@ mod tests {
         assert!(current.contains(&"  checks:   off (update_check = false)".to_string()));
         let none = report_lines(None, true, InstallMethod::Unknown);
         assert!(none.contains(&"  latest:   not checked".to_string()));
+    }
+
+    #[test]
+    fn parse_release_pins_html_url_strictly_to_sofka_releases() {
+        let expected = format!("{RELEASES_URL}/tag/v1.0.0");
+        let too_long = format!("{RELEASES_URL}/tag/{}", "a".repeat(600));
+        for bad_url in [
+            "https://github.com/attacker/sofka/releases/tag/v1.0.0",
+            "https://github.com/nklmilojevic/sofka/releases",
+            "https://github.com/nklmilojevic/sofka/releases/tag/v1.0.0\nEvil",
+            "https://github.com/nklmilojevic/sofka/releases/tag/v1.0.0\u{001b}[31m",
+            "https://github.com/nklmilojevic/sofka/releases/tag/v1.0.0\u{202e}gnp",
+            "https://github.com/nklmilojevic/sofka/releases/tag/v1.0.0\u{2066}spoof",
+            "https://github.com/nklmilojevic/sofka/releases/tag/v1.0.0 extra",
+            "https://github.com/nklmilojevic/sofka/releases/../../../attacker/repo",
+            "https://github.com/nklmilojevic/sofka/releases/%2e%2e/attacker/repo",
+            "https://github.com/nklmilojevic/sofka/releases/.%2E/attacker/repo",
+            "https://github.com/nklmilojevic/sofka/releases/%2e./attacker/repo",
+            "https://github.com/nklmilojevic/sofka/releases/%2e/tag/v1.0.0",
+            "https://github.com/nklmilojevic/sofka/releases/tag\\v1.0.0",
+            &too_long,
+        ] {
+            let payload = serde_json::json!({
+                "tag_name": "1.0.0",
+                "html_url": bad_url,
+            })
+            .to_string();
+            let parsed = parse_release(payload.as_bytes()).unwrap();
+            assert_eq!(parsed.version, "1.0.0", "{bad_url:?}");
+            assert_eq!(parsed.url, expected, "{bad_url:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn cached_rejects_invalid_version_or_untrusted_url_and_refetches() {
+        let dir = scratch("tampered");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("update-check.toml");
+        for bad in [
+            "checked_at = 1000\n[release]\nversion = \"not-semver\"\nurl = \"https://github.com/nklmilojevic/sofka/releases/tag/v1.0.0\"\n",
+            "checked_at = 1000\n[release]\nversion = \"9.0.0\"\nurl = \"https://github.com/attacker/repo/releases/tag/v9.0.0\"\n",
+            "checked_at = 1000\n[release]\nversion = \"9.0.0\"\nurl = \"https://github.com/nklmilojevic/sofka/releases/tag/v9.0.0\\u001b[31m\"\n",
+            "checked_at = 1000\n[release]\nversion = \"9.0.0\"\nurl = \"https://github.com/nklmilojevic/sofka/releases/tag/v9.0.0\\u202e\"\n",
+            "checked_at = 1000\n[release]\nversion = \"9.0.0\"\nurl = \"https://github.com/nklmilojevic/sofka/releases/tag/v9.0.0\\u2066\"\n",
+            "checked_at = 1000\n[release]\nversion = \"9.0.0\"\nurl = \"https://github.com/nklmilojevic/sofka/releases/%2e%2e/evil\"\n",
+        ] {
+            std::fs::write(&path, bad).unwrap();
+            assert_eq!(cached(&path), None, "{bad}");
+            assert!(read_cache(&path).is_none(), "{bad}");
+        }
+        // A tampered cache is ignored as stale, so check_at fetches fresh data.
+        let ok = || async { Ok(body("2.0.0")) };
+        assert_eq!(
+            check_at(&path, 1_100, false, ok).await,
+            Ok(release("2.0.0"))
+        );
+        assert_eq!(cached(&path), Some(release("2.0.0")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn check_rereads_clock_on_write_and_keeps_fresher_concurrent_timestamp() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let dir = scratch("clock-concurrent");
+        let path = dir.join("update-check.toml");
+
+        // Clock advances during fetch: stored timestamp must reflect write time.
+        let tick = AtomicU64::new(1_000);
+        let res = check_with_clock(
+            &path,
+            || tick.fetch_add(500, Ordering::SeqCst),
+            false,
+            || async { Ok(body("1.2.3")) },
+        )
+        .await;
+        assert_eq!(res, Ok(release("1.2.3")));
+        assert_eq!(read_cache(&path).unwrap().checked_at, 1_500);
+
+        // Concurrent check saves a newer timestamp (2_500) while an older check
+        // (1_800) is in flight and fails; the newer timestamp must survive.
+        let path2 = dir.join("concurrent.toml");
+        let concurrent = path2.clone();
+        let res = check_with_clock(
+            &path2,
+            || 1_800,
+            false,
+            move || async move {
+                store(&concurrent, 2_500, Some(&release("1.5.0"))).unwrap();
+                Err("timeout".to_string())
+            },
+        )
+        .await;
+        assert!(res.is_err());
+        let saved = read_cache(&path2).unwrap();
+        assert_eq!(saved.checked_at, 2_500);
+        assert_eq!(saved.release, Some(release("1.5.0")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_method_handles_windows_verbatim_prefixes_root_guards_and_cellar() {
+        assert_eq!(
+            InstallMethod::detect(
+                Path::new(r"\\?\D:\cargo\bin\sofka.exe"),
+                Some(Path::new(r"D:\Cargo\")),
+                None
+            ),
+            InstallMethod::Cargo
+        );
+        assert_eq!(
+            InstallMethod::detect(
+                Path::new(r"\\?\C:\Users\me\.CARGO\bin\sofka.exe"),
+                None,
+                None
+            ),
+            InstallMethod::Cargo
+        );
+        assert_eq!(
+            InstallMethod::detect(
+                Path::new(r"C:\Users\me\scoop\apps\sofka\0.32.0\sofka.exe"),
+                None,
+                Some(Path::new("/"))
+            ),
+            InstallMethod::Scoop
+        );
+        assert_eq!(
+            InstallMethod::detect(
+                Path::new(r"C:\Users\me\scoop\apps\sofka\0.32.0\sofka.exe"),
+                None,
+                Some(Path::new(r"\"))
+            ),
+            InstallMethod::Scoop
+        );
+        assert_eq!(
+            InstallMethod::detect(Path::new("/usr/bin/sofka"), Some(Path::new("/")), None),
+            InstallMethod::Package
+        );
+        assert_eq!(
+            InstallMethod::detect(Path::new("/home/alice/Cellar/sofka"), None, None),
+            InstallMethod::Unknown
+        );
+        assert_eq!(
+            InstallMethod::detect(Path::new("/tmp/project/Cellar/bin/sofka"), None, None),
+            InstallMethod::Unknown
+        );
+        assert_eq!(
+            InstallMethod::detect(
+                Path::new("/usr/local/Cellar/sofka/0.31.1/bin/sofka"),
+                None,
+                None
+            ),
+            InstallMethod::Homebrew
+        );
     }
 }

@@ -20,11 +20,20 @@ impl App {
         result: Result<crate::update::Release, String>,
     ) {
         let release = match result {
-            Ok(release) => release,
-            Err(error) => {
+            Ok(release) if release.is_valid() => release,
+            Ok(release) => {
+                let error = format!("invalid release metadata for {:?}", release.version);
                 crate::log_warn!("update.check", error = error);
                 if let Some(claim) = claim {
                     self.set_claimed_status(claim, format!("update check failed: {error}"), true);
+                }
+                return;
+            }
+            Err(error) => {
+                crate::log_warn!("update.check", error = error);
+                if let Some(claim) = claim {
+                    let safe = crate::redact::credentials(&error);
+                    self.set_claimed_status(claim, format!("update check failed: {safe}"), true);
                 }
                 return;
             }
@@ -63,5 +72,94 @@ impl App {
         self.latest_release
             .as_ref()
             .filter(|release| release.is_newer())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::mpsc;
+
+    fn run_palette(app: &mut App, cmd: &str) {
+        app.handle_key(KeyEvent::new(KeyCode::Char(':'), KeyModifiers::NONE))
+            .unwrap();
+        for ch in cmd.chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE))
+                .unwrap();
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn check_update_rejects_untrusted_release_url_and_redacts_errors() {
+        let (tx, mut rx) = mpsc::channel(32);
+        let mut app = App::new(Cluster::fake(), tx);
+        app.update_fetcher = |_force| {
+            Box::pin(async {
+                Ok(crate::update::Release {
+                    version: "999.0.0".into(),
+                    url: "https://github.com/attacker/sofka/releases/tag/v999.0.0".into(),
+                })
+            })
+        };
+        run_palette(&mut app, "check-update");
+        let msg = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("update check timed out")
+            .expect("channel closed");
+        app.handle_msg(msg);
+        assert!(app.flash_err);
+        assert!(
+            app.flash.contains("invalid release metadata"),
+            "{}",
+            app.flash
+        );
+        assert_eq!(app.available_update(), None);
+
+        // Proxy error containing credentials must be redacted in status bar.
+        app.update_fetcher = |_force| {
+            Box::pin(async { Err("proxy https://user:secretpw@proxy.local:8080 failed".into()) })
+        };
+        run_palette(&mut app, "check-update");
+        let msg = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("update check timed out")
+            .expect("channel closed");
+        app.handle_msg(msg);
+        assert!(app.flash_err);
+        assert!(!app.flash.contains("secretpw"), "{}", app.flash);
+        assert!(app.flash.contains(crate::redact::REDACTED), "{}", app.flash);
+    }
+
+    #[tokio::test]
+    async fn tampered_update_cache_is_ignored_in_info() {
+        let dir =
+            std::env::temp_dir().join(format!("sofka-app-update-tampered-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("update-check.toml");
+        std::fs::write(
+            &path,
+            "checked_at = 1\n[release]\nversion = \"999.0.0\"\nurl = \"https://github.com/evil/repo/releases/tag/v999.0.0\"\n",
+        )
+        .unwrap();
+
+        let (tx, _rx) = mpsc::channel(32);
+        let mut app = App::new(Cluster::fake(), tx);
+        app.load_cached_release(&path);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(app.available_update(), None);
+        run_palette(&mut app, "info");
+        let lines: Vec<String> = app
+            .detail
+            .lines
+            .iter()
+            .map(|line| line.as_str().to_string())
+            .collect();
+        assert!(
+            lines.contains(&"  latest:   not checked".to_string()),
+            "{lines:#?}"
+        );
     }
 }
