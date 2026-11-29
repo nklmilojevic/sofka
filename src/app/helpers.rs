@@ -270,9 +270,15 @@ pub(super) fn csr_decision_body(
     } else {
         ("Denied", "denied")
     };
-    let mut body = serde_json::to_value(obj).unwrap_or_default();
+    let mut body = match serde_json::to_value(obj) {
+        Ok(Value::Object(map)) => Value::Object(map),
+        _ => json!({}),
+    };
     body["apiVersion"] = json!(api_version);
     body["kind"] = json!(kind);
+    if !body.get("status").is_some_and(Value::is_object) {
+        body["status"] = json!({});
+    }
     let conditions = &mut body["status"]["conditions"];
     if !conditions.is_array() {
         *conditions = json!([]);
@@ -1114,6 +1120,7 @@ pub(super) fn ivalue(v: &Value, path: &[&str]) -> Option<i64> {
 }
 
 /// Recursively flatten an object and its owned children into xray rows.
+/// Guards against cyclic `ownerReferences` and pathological depths.
 pub(super) fn emit_xray(
     kind: &str,
     obj: &DynamicObject,
@@ -1121,6 +1128,30 @@ pub(super) fn emit_xray(
     children: &std::collections::HashMap<String, Vec<(String, DynamicObject)>>,
     items: &mut Vec<XrayItem>,
 ) {
+    let mut active = HashSet::new();
+    emit_xray_inner(kind, obj, depth, children, &mut active, items);
+}
+
+fn emit_xray_inner<'a>(
+    kind: &str,
+    obj: &'a DynamicObject,
+    depth: usize,
+    children: &'a std::collections::HashMap<String, Vec<(String, DynamicObject)>>,
+    active: &mut HashSet<&'a str>,
+    items: &mut Vec<XrayItem>,
+) {
+    const MAX_XRAY_DEPTH: usize = 64;
+    const MAX_XRAY_ITEMS: usize = 10_000;
+    if depth > MAX_XRAY_DEPTH || items.len() >= MAX_XRAY_ITEMS {
+        return;
+    }
+    let uid = obj.metadata.uid.as_deref();
+    if let Some(uid) = uid
+        && !active.insert(uid)
+    {
+        return;
+    }
+
     let name = obj.metadata.name.clone().unwrap_or_default();
     let ns = obj.metadata.namespace.clone().unwrap_or_default();
     items.push(XrayItem {
@@ -1133,17 +1164,23 @@ pub(super) fn emit_xray(
         pod: (kind == "pod").then(|| Box::new(obj.clone())),
     });
 
-    if let Some(uid) = &obj.metadata.uid
+    if let Some(uid) = uid
         && let Some(kids) = children.get(uid)
     {
         for (clabel, cobj) in kids {
-            emit_xray(clabel, cobj, depth + 1, children, items);
+            if items.len() >= MAX_XRAY_ITEMS {
+                break;
+            }
+            emit_xray_inner(clabel, cobj, depth + 1, children, active, items);
         }
     }
 
     // Pods expand into their containers as leaves.
     if kind == "pod" {
         for c in container_names(obj) {
+            if items.len() >= MAX_XRAY_ITEMS {
+                break;
+            }
             items.push(XrayItem {
                 depth: depth + 1,
                 kind: "container".into(),
@@ -1154,6 +1191,10 @@ pub(super) fn emit_xray(
                 pod: None,
             });
         }
+    }
+
+    if let Some(uid) = uid {
+        active.remove(uid);
     }
 }
 

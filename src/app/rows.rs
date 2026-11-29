@@ -1,9 +1,24 @@
 use super::*;
 
+const WIDTH_FULL_SCAN_LIMIT: usize = 512;
+const DIRTY_WIDTH_KEY_LIMIT: usize = 32;
+
+fn record_dirty_width_key(slot: &mut Option<Vec<String>>, key: &str) {
+    if let Some(keys) = slot {
+        if keys.len() < DIRTY_WIDTH_KEY_LIMIT {
+            keys.push(key.to_string());
+        } else {
+            *slot = None;
+        }
+    }
+}
+
 impl App {
     /// Mark the cached row order/filter stale. Cheap; safe to over-call.
     pub(super) fn invalidate_rows(&self) {
-        self.rows_cache.borrow_mut().dirty = true;
+        let mut cache = self.rows_cache.borrow_mut();
+        cache.dirty = true;
+        cache.dirty_width_keys = None;
     }
 
     pub(super) fn clear_rows_cache(&self) {
@@ -12,6 +27,7 @@ impl App {
         cache.keys.clear();
         cache.cells.clear();
         cache.column_widths = None;
+        cache.dirty_width_keys = None;
         cache.sort_keys.clear();
         cache.helm_latest = None;
     }
@@ -21,6 +37,7 @@ impl App {
         cache.dirty = true;
         cache.cells.remove(key);
         cache.sort_keys.remove(key);
+        record_dirty_width_key(&mut cache.dirty_width_keys, key);
     }
 
     /// Drop derived data for an updated row. Its position and membership are
@@ -29,8 +46,9 @@ impl App {
     pub(super) fn invalidate_row_contents(&self, key: &str) {
         let mut cache = self.rows_cache.borrow_mut();
         cache.cells.remove(key);
-        cache.column_widths = None;
+        cache.rows_rev = cache.rows_rev.wrapping_add(1);
         cache.sort_keys.remove(key);
+        record_dirty_width_key(&mut cache.dirty_width_keys, key);
         if !self.filter.is_empty()
             || self.faults_filter_active()
             || self.sort_column.is_some()
@@ -568,7 +586,7 @@ impl App {
         cache.time_sensitive =
             parsed.terms.iter().any(crate::filter::Term::time_sensitive) || time_dependent_sort;
         cache.filter_second = now;
-        cache.column_widths = None;
+        cache.rows_rev = cache.rows_rev.wrapping_add(1);
 
         // CPU/MEM (and the node capacity percentages and pod counts) sort by
         // live poll snapshots, which move without a new resourceVersion, so
@@ -778,33 +796,62 @@ impl App {
             .collect()
     }
 
-    /// Measure the full filtered list once per data or view change.
-    /// Scrolling reuses these widths and renders only the rows on screen.
+    /// Measure column widths lazily over the visible viewport, retaining an
+    /// incremental high-watermark while the schema and filter stay unchanged so
+    /// a watch event never scans the entire store.
     pub(crate) fn table_column_widths(&self) -> Vec<u16> {
+        let offset = self.table_state.offset();
+        let window = if self.table_page_rows > 0 {
+            self.table_page_rows
+        } else {
+            64
+        };
+        self.table_column_widths_window(offset, window)
+    }
+
+    pub(crate) fn table_column_widths_window(
+        &self,
+        offset: usize,
+        visible_rows: usize,
+    ) -> Vec<u16> {
         use unicode_width::UnicodeWidthStr;
 
         self.ensure_rows_cache();
         let headers = self.display_headers();
+        let faults_only = self.faults_filter_active();
         let mut cache = self.rows_cache.borrow_mut();
-        if let Some(widths) = &cache.column_widths
-            && Rc::ptr_eq(&widths.headers, &headers)
+        let rows_rev = cache.rows_rev;
+        let width = |s: &str| u16::try_from(s.width()).unwrap_or(u16::MAX);
+        let same_layout = cache.column_widths.as_ref().is_some_and(|w| {
+            Rc::ptr_eq(&w.headers, &headers)
+                && w.filter == self.filter
+                && w.faults_only == faults_only
+        });
+
+        if same_layout
+            && let Some(widths) = &cache.column_widths
+            && widths.rows_rev == rows_rev
+            && (widths.full_scan
+                || (widths.offset == offset && widths.visible_rows == visible_rows))
         {
             return widths.needed.clone();
         }
 
-        let width = |s: &str| u16::try_from(s.width()).unwrap_or(u16::MAX);
-        let mut needed: Vec<u16> = headers.iter().map(|h| width(h)).collect();
         let show_ns = self.show_namespace_column();
         let ns_off = usize::from(show_ns);
         let now = crate::columns::now_secs();
-        let RowsCache { keys, cells, .. } = &mut *cache;
-        for key in keys.iter() {
-            let Some(obj) = self.store.get(key.as_ref()) else {
-                continue;
-            };
-            if show_ns {
-                needed[0] =
-                    needed[0].max(width(obj.metadata.namespace.as_deref().unwrap_or_default()));
+        let full_scan = cache.keys.len() <= WIDTH_FULL_SCAN_LIMIT;
+        let unfiltered = self.filter.is_empty()
+            && !faults_only
+            && self.owner.is_none()
+            && self.kind_plural != "helm";
+
+        let measure_row = |key: &RowKey,
+                           obj: &DynamicObject,
+                           cells: &mut crate::store::FastMap<RowKey, CellCacheEntry>,
+                           needed: &mut [u16]| {
+            if show_ns && let Some(slot) = needed.get_mut(0) {
+                *slot = (*slot).max(width(obj.metadata.namespace.as_deref().unwrap_or_default()));
             }
             let entry = self.cell_entry(key, obj, cells, now);
             for (i, cell) in entry.cells.iter().enumerate() {
@@ -817,13 +864,81 @@ impl App {
                 } else {
                     width(cell)
                 };
-                needed[i + ns_off] = needed[i + ns_off].max(cell_width);
+                if let Some(slot) = needed.get_mut(i + ns_off) {
+                    *slot = (*slot).max(cell_width);
+                }
+            }
+        };
+
+        // Incremental O(k) path for single/small watch updates on a previously
+        // full-scanned table: widen from the updated rows without rescanning.
+        let prev_full_scan =
+            same_layout && cache.column_widths.as_ref().is_some_and(|w| w.full_scan);
+        if prev_full_scan
+            && full_scan
+            && unfiltered
+            && let Some(dirty) = cache.dirty_width_keys.take()
+            && !dirty.is_empty()
+            && dirty.iter().all(|k| self.store.get(k.as_str()).is_some())
+        {
+            let RowsCache {
+                cells,
+                column_widths,
+                ..
+            } = &mut *cache;
+            if let Some(widths) = column_widths.as_mut() {
+                for key_str in &dirty {
+                    if let Some(obj) = self.store.get(key_str.as_str()) {
+                        let key = self
+                            .store
+                            .key(key_str.as_str())
+                            .cloned()
+                            .unwrap_or_else(|| Rc::from(key_str.as_str()));
+                        measure_row(&key, obj, cells, &mut widths.needed);
+                    }
+                }
+                widths.rows_rev = rows_rev;
+                let result = widths.needed.clone();
+                cache.dirty_width_keys = Some(Vec::new());
+                return result;
+            }
+        }
+
+        let mut needed: Vec<u16> = if !full_scan
+            && same_layout
+            && !cache.keys.is_empty()
+            && let Some(widths) = &cache.column_widths
+        {
+            widths.needed.clone()
+        } else {
+            headers.iter().map(|h| width(h)).collect()
+        };
+
+        let RowsCache { keys, cells, .. } = &mut *cache;
+        if full_scan {
+            for key in keys.iter() {
+                if let Some(obj) = self.store.get(key.as_ref()) {
+                    measure_row(key, obj, cells, &mut needed);
+                }
+            }
+        } else {
+            for key in keys.iter().skip(offset).take(visible_rows) {
+                if let Some(obj) = self.store.get(key.as_ref()) {
+                    measure_row(key, obj, cells, &mut needed);
+                }
             }
         }
         cache.column_widths = Some(TableWidthCache {
             headers,
+            filter: self.filter.clone(),
+            faults_only,
+            rows_rev,
+            offset,
+            visible_rows,
+            full_scan,
             needed: needed.clone(),
         });
+        cache.dirty_width_keys = Some(Vec::new());
         needed
     }
 
@@ -917,13 +1032,20 @@ impl App {
     /// column is hidden and returns when that column is available again.
     /// Cached cells are laid out for the old spec, so they're always dropped.
     pub(super) fn refresh_view_spec(&mut self) {
+        if self.spec_namespace != self.namespace && self.sort_origin == SortOrigin::Configured {
+            self.reset_sort();
+        }
         let sort = match &self.sort_origin {
             SortOrigin::Selected { header, desc } => Some((header.clone(), *desc)),
             _ => self.sort_column.and_then(|i| {
-                self.display_headers()
-                    .get(i)
-                    .cloned()
-                    .map(|h| (h, self.sort_desc))
+                let prev_headers = self
+                    .header_cache
+                    .borrow()
+                    .as_ref()
+                    .filter(|c| c.spec_rev == self.spec_rev)
+                    .map(|c| Rc::clone(&c.headers));
+                let headers = prev_headers.unwrap_or_else(|| self.display_headers());
+                headers.get(i).cloned().map(|h| (h, self.sort_desc))
             }),
         };
         let mut warnings = crate::columns::view_warnings(
@@ -941,9 +1063,17 @@ impl App {
         }
         self.spec.set_node_roles(Arc::clone(&self.node_roles));
         self.spec_rev = self.spec_rev.wrapping_add(1);
-        if let Some((h, desc)) = sort {
-            self.sort_column = self.display_headers().iter().position(|x| *x == h);
-            self.sort_desc = self.sort_column.is_some() && desc;
+        self.spec_namespace = self.namespace.clone();
+        match sort {
+            Some((h, desc)) => {
+                self.sort_column = self.display_headers().iter().position(|x| *x == h);
+                self.sort_desc = self.sort_column.is_some() && desc;
+            }
+            None if self.sort_column.is_some() => {
+                self.sort_column = None;
+                self.sort_desc = false;
+            }
+            None => {}
         }
         self.clear_rows_cache();
         self.col_offset = 0;

@@ -15,13 +15,54 @@ pub(super) struct LogLineMeta {
     timestamp: Option<(usize, String)>,
 }
 
+pub(super) const MAX_LOG_LINE_BYTES: usize = 256 * 1024;
+pub(super) const MAX_LOG_BATCH_BYTES: usize = 1024 * 1024;
+pub(super) const MAX_LOG_BUFFER_BYTES: usize = 32 * 1024 * 1024;
+pub(super) const TRUNCATED_SUFFIX: &str = "… [truncated]";
+
+pub(super) fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+pub(super) fn truncate_log_line(mut line: String, max_bytes: usize) -> String {
+    if line.len() <= max_bytes {
+        return line;
+    }
+    let keep = max_bytes.saturating_sub(TRUNCATED_SUFFIX.len());
+    let end = floor_char_boundary(&line, keep);
+    line.truncate(end);
+    if max_bytes >= TRUNCATED_SUFFIX.len() {
+        line.push_str(TRUNCATED_SUFFIX);
+    }
+    line
+}
+
+/// Byte offset immediately after a strict `[source] ` prefix produced by sofka
+/// (`[container] `, `[pod] `, `[pod:container] `, `[ns/pod:container] `).
+/// Shared between timestamp extraction and JSON formatting so both agree on
+/// where the prefix ends.
+fn source_prefix_end(line: &str) -> usize {
+    line.strip_prefix('[')
+        .and_then(|rest| {
+            let end = rest.find("] ")?;
+            let label = &rest[..end];
+            (!label.is_empty()
+                && !rest[end + 2..].trim().is_empty()
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"/._-:".contains(&b)))
+            .then_some(end + 3)
+        })
+        .unwrap_or(0)
+}
+
 impl LogLineMeta {
     fn parse(line: &str, fallback: Option<i128>) -> Self {
-        let start = if line.starts_with('[') {
-            line.find("] ").map_or(0, |end| end + 2)
-        } else {
-            0
-        };
+        let start = source_prefix_end(line);
         let end = line[start..]
             .find(' ')
             .map_or(line.len(), |end| start + end);
@@ -41,6 +82,11 @@ impl LogLineMeta {
             ..Self::default()
         }
     }
+
+    pub(super) fn record_level_severity(&self) -> Option<crate::logfilter::Severity> {
+        self.record.as_ref()?;
+        self.record_severity
+    }
 }
 
 pub(super) const JSON_CACHE_LIMIT: usize = 8 * 1024 * 1024;
@@ -57,19 +103,7 @@ impl LogLineMeta {
         }
         *budget -= line.len();
         self.json_charge = line.len();
-        let source_end = line
-            .strip_prefix('[')
-            .and_then(|rest| {
-                let end = rest.find("] ")?;
-                let label = &rest[..end];
-                (!label.is_empty()
-                    && !rest[end + 2..].trim().is_empty()
-                    && label
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"/._-:".contains(&b)))
-                .then_some(end + 3)
-            })
-            .unwrap_or(0);
+        let source_end = source_prefix_end(line);
         let time_end = self
             .timestamp
             .as_ref()
@@ -369,7 +403,19 @@ fn render_record(value: &Ordered, format: &RecordTime) -> Option<RecordRow> {
                 .map(|(index, (_, value))| (index, value))
         })
     };
-    let level = find(RECORD_LEVEL_KEYS);
+    let usable_level = |v: &Ordered| v.as_str().is_some() || v.as_u64().is_some();
+    let level = RECORD_LEVEL_KEYS
+        .iter()
+        .find_map(|&key| {
+            fields
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(_, (name, _))| name == key)
+                .filter(|(_, (_, value))| usable_level(value))
+                .map(|(index, (_, value))| (index, value))
+        })
+        .or_else(|| find(RECORD_LEVEL_KEYS));
     let message = find(RECORD_MESSAGE_KEYS);
     if level.is_none() && message.is_none() {
         return None;
@@ -421,7 +467,10 @@ fn render_record(value: &Ordered, format: &RecordTime) -> Option<RecordRow> {
         row.push("›", RecordPart::Separator);
     }
     row.push_fields(rest());
-    row.severity = level_name.map(|name| crate::logfilter::parse_level(&name.to_ascii_lowercase()));
+    row.severity = level
+        .filter(|(_, value)| usable_level(value))
+        .and(level_name)
+        .map(|name| crate::logfilter::parse_level(&name));
     Some(row)
 }
 
@@ -761,59 +810,125 @@ impl LogsView {
         }
     }
 
-    fn push_line(&mut self, mut line: String) {
-        self.line_meta
-            .resize_with(self.view.lines.len(), LogLineMeta::default);
-        let mut meta = LogLineMeta::parse(&line, self.line_meta.back().and_then(|m| m.sort_time));
-        if !self.timestamps
-            && let Some((start, timestamp)) = &meta.timestamp
-        {
-            line.replace_range(*start..start + timestamp.len(), "");
+    fn capture_paused_anchor(&mut self) -> Option<PausedAnchor> {
+        let scroll = self.view.scroll;
+        let index = self.refresh_index(self.last_wrap_width);
+        if index.shown.is_empty() || scroll >= index.total_rows() {
+            return None;
         }
-        if self.json != JsonView::Raw {
-            meta.format_json(&line, &mut self.json_budget, &self.record_time);
+        let shown = index.first_at_row(scroll);
+        let entry = *index.shown.get(shown)?;
+        let offset = scroll.saturating_sub(index.start_row(shown));
+        match entry {
+            Some(line) => Some(PausedAnchor::Line {
+                index: line as usize,
+                offset,
+            }),
+            None => {
+                let ordinal = index.shown[..shown].iter().filter(|l| l.is_none()).count();
+                Some(PausedAnchor::Marker { ordinal, offset })
+            }
         }
-        // Equal timestamps keep their arrival order. Missing timestamps use
-        // the newest known time, or the arrival time if no time is known.
-        let index = if self
-            .line_meta
-            .back()
-            .is_none_or(|m| m.sort_time <= meta.sort_time)
-        {
-            self.view.lines.len()
-        } else {
-            self.line_meta
-                .partition_point(|m| m.sort_time <= meta.sort_time)
+    }
+
+    fn restore_paused_anchor(&mut self, anchor: PausedAnchor) {
+        let index = &self.index;
+        let (shown, offset) = match anchor {
+            PausedAnchor::Line {
+                index: target,
+                offset,
+            } => {
+                let shown = index
+                    .shown
+                    .iter()
+                    .position(|entry| entry.is_some_and(|i| i as usize >= target))
+                    .or_else(|| index.shown.len().checked_sub(1));
+                let exact = shown.is_some_and(|s| index.shown[s] == Some(target as u32));
+                (shown, if exact { offset } else { 0 })
+            }
+            PausedAnchor::Marker { ordinal, offset } => {
+                let shown = index
+                    .shown
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, entry)| entry.is_none())
+                    .nth(ordinal)
+                    .map(|(s, _)| s);
+                (shown, offset)
+            }
         };
-        if index < self.view.lines.len() {
-            if !self.follow && self.matches(&line, Some(&meta)) {
-                self.refresh_index(self.last_wrap_width);
-                let mut marker_index = 0;
-                if let Some(shown) = self.index.shown.iter().position(|entry| match entry {
-                    Some(i) => *i as usize >= index,
-                    None => {
-                        let after = self.markers[marker_index] > self.line_offset + index;
-                        marker_index += 1;
-                        after
-                    }
-                }) && self.index.start_row(shown) <= self.view.scroll
-                {
-                    self.view.scroll += display_height(
-                        meta.display(self.json).unwrap_or(&line),
-                        self.last_wrap_width,
-                    );
-                }
-            }
-            for marker in &mut self.markers {
-                if *marker > self.line_offset + index {
-                    *marker += 1;
-                }
-            }
-            self.shift_selection(index);
-            self.view.revision = self.view.revision.wrapping_add(1);
+        if let Some(shown) = shown {
+            let clamped_offset = offset.min(index.height_at(shown).saturating_sub(1));
+            self.view.scroll = index.start_row(shown) + clamped_offset;
         }
-        self.line_meta.insert(index, meta);
-        self.view.lines.insert(index, line);
+    }
+
+    /// Insert a batch of lines in chronological order, refreshing the paused
+    /// scroll anchor at most once for the whole batch instead of per line.
+    pub(super) fn push_lines<I>(&mut self, lines: I)
+    where
+        I: IntoIterator<Item = String>,
+    {
+        let mut anchor: Option<Option<PausedAnchor>> = None;
+        let mut had_out_of_order = false;
+        for raw_line in lines {
+            let mut line = truncate_log_line(raw_line, MAX_LOG_LINE_BYTES);
+            self.line_meta
+                .resize_with(self.view.lines.len(), LogLineMeta::default);
+            let mut meta =
+                LogLineMeta::parse(&line, self.line_meta.back().and_then(|m| m.sort_time));
+            if !self.timestamps
+                && let Some((start, timestamp)) = &meta.timestamp
+                && line.get(*start..start + timestamp.len()) == Some(timestamp.as_str())
+            {
+                line.replace_range(*start..start + timestamp.len(), "");
+            }
+            if self.json != JsonView::Raw {
+                meta.format_json(&line, &mut self.json_budget, &self.record_time);
+            }
+            // Equal timestamps keep their arrival order. Missing timestamps use
+            // the newest known time, or the arrival time if no time is known.
+            let index = if self
+                .line_meta
+                .back()
+                .is_none_or(|m| m.sort_time <= meta.sort_time)
+            {
+                self.view.lines.len()
+            } else {
+                self.line_meta
+                    .partition_point(|m| m.sort_time <= meta.sort_time)
+            };
+            if index < self.view.lines.len() {
+                if !self.follow && anchor.is_none() {
+                    anchor = Some(self.capture_paused_anchor());
+                }
+                if let Some(Some(PausedAnchor::Line {
+                    index: anchor_idx, ..
+                })) = &mut anchor
+                    && index <= *anchor_idx
+                {
+                    *anchor_idx += 1;
+                }
+                for marker in &mut self.markers {
+                    if *marker > self.line_offset + index {
+                        *marker += 1;
+                    }
+                }
+                self.shift_selection(index);
+                self.view.revision = self.view.revision.wrapping_add(1);
+                had_out_of_order = true;
+            }
+            self.raw_bytes = self.raw_bytes.saturating_add(line.len());
+            self.line_meta.insert(index, meta);
+            self.view.lines.insert(index, line);
+        }
+        if had_out_of_order && !self.follow {
+            let width = self.last_wrap_width;
+            self.viewport_rows = self.refresh_index(width).total_rows();
+            if let Some(Some(anchor)) = anchor {
+                self.restore_paused_anchor(anchor);
+            }
+        }
     }
 
     pub(super) fn toggle_timestamps(&mut self) {
@@ -831,18 +946,52 @@ impl LogsView {
         };
         self.timestamps = !self.timestamps;
         for (line, meta) in self.view.lines.iter_mut().zip(&mut self.line_meta) {
-            if let Some((start, timestamp)) = &meta.timestamp {
-                for formatted in [&mut meta.pretty, &mut meta.record].into_iter().flatten() {
+            if let Some((start, timestamp)) = meta.timestamp.clone() {
+                if self.timestamps {
+                    if line.is_char_boundary(start) {
+                        line.insert_str(start, &timestamp);
+                        self.raw_bytes = self.raw_bytes.saturating_add(timestamp.len());
+                    }
+                } else if line.get(start..start + timestamp.len()) == Some(timestamp.as_str()) {
+                    line.replace_range(start..start + timestamp.len(), "");
+                    self.raw_bytes = self.raw_bytes.saturating_sub(timestamp.len());
+                }
+                let mut reformat = false;
+                if let Some(pretty) = &mut meta.pretty {
                     if self.timestamps {
-                        formatted.insert_str(*start, timestamp);
+                        if pretty.is_char_boundary(start) {
+                            pretty.insert_str(start, &timestamp);
+                        } else {
+                            reformat = true;
+                        }
+                    } else if pretty.get(start..start + timestamp.len()) == Some(timestamp.as_str())
+                    {
+                        pretty.replace_range(start..start + timestamp.len(), "");
                     } else {
-                        formatted.replace_range(*start..start + timestamp.len(), "");
+                        reformat = true;
                     }
                 }
-                if self.timestamps {
-                    line.insert_str(*start, timestamp);
-                } else {
-                    line.replace_range(*start..start + timestamp.len(), "");
+                if let Some(record) = &mut meta.record {
+                    let prefix_end = record.len().saturating_sub(meta.record_body_len);
+                    if self.timestamps {
+                        if start <= prefix_end && record.is_char_boundary(start) {
+                            record.insert_str(start, &timestamp);
+                        } else {
+                            reformat = true;
+                        }
+                    } else if start + timestamp.len() <= prefix_end
+                        && record.get(start..start + timestamp.len()) == Some(timestamp.as_str())
+                    {
+                        record.replace_range(start..start + timestamp.len(), "");
+                    } else {
+                        reformat = true;
+                    }
+                }
+                if reformat {
+                    self.json_budget = (self.json_budget + meta.clear_json()).min(JSON_CACHE_LIMIT);
+                    if self.json != JsonView::Raw {
+                        meta.format_json(line, &mut self.json_budget, &self.record_time);
+                    }
                 }
             }
         }
@@ -879,6 +1028,11 @@ impl LogsView {
     }
 }
 
+enum PausedAnchor {
+    Line { index: usize, offset: usize },
+    Marker { ordinal: usize, offset: usize },
+}
+
 impl App {
     /// Take a new `[logs]` config. The JSON view follows `json_view` only
     /// when the configured value changes, at startup or on a context switch,
@@ -898,8 +1052,8 @@ impl App {
         I: IntoIterator<Item = String>,
     {
         // Remove carriage returns and replace tabs with spaces for display.
-        for line in lines {
-            let line = if line.contains('\r') || line.contains('\t') {
+        self.logs.push_lines(lines.into_iter().map(|line| {
+            if line.contains('\r') || line.contains('\t') {
                 line.chars()
                     .filter_map(|c| match c {
                         '\r' => None,
@@ -909,9 +1063,8 @@ impl App {
                     .collect()
             } else {
                 line
-            };
-            self.logs.push_line(line);
-        }
+            }
+        }));
 
         self.trim_log_buffer();
     }
@@ -927,8 +1080,20 @@ impl App {
     pub(super) fn trim_log_buffer(&mut self) {
         let cap = self.log_buffer_cap();
         self.logs.limit_markers(cap);
-        self.logs
-            .drain_front(self.logs.view.lines.len().saturating_sub(cap));
+        let mut drop_count = self.logs.view.lines.len().saturating_sub(cap);
+        let byte_cap = self.logs.byte_cap;
+        if self.logs.raw_bytes > byte_cap {
+            let mut remaining = self.logs.raw_bytes;
+            for line in self.logs.view.lines.iter().take(drop_count) {
+                remaining = remaining.saturating_sub(line.len());
+            }
+            let max_drop = self.logs.view.lines.len().saturating_sub(1);
+            while remaining > byte_cap && drop_count < max_drop {
+                remaining = remaining.saturating_sub(self.logs.view.lines[drop_count].len());
+                drop_count += 1;
+            }
+        }
+        self.logs.drain_front(drop_count);
     }
 
     /// Logs for marked pods or the current selection. A pod streams its
@@ -1474,8 +1639,10 @@ impl App {
         let flag = self.log_flag.clone();
         let (tail, since) = self.log_tail_and_since();
         // The API applies the tail limit within the lookback window.
-        // Previous-container logs retain their full history.
-        let (tail_lines, since_seconds) = if previous {
+        // Previous-container logs open with their full history so an older
+        // crash isn't hidden behind a default `since`, while an explicit
+        // lookback or tail choice (`T`, `0`–`5`) is respected.
+        let (tail_lines, since_seconds) = if previous && self.logs.since_anchor.is_none() {
             (None, None)
         } else {
             (Some(tail), since)

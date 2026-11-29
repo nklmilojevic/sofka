@@ -27,6 +27,7 @@ mod namespace_patterns;
 mod node_roles;
 mod ns_resources;
 mod oidc;
+mod panics_perf;
 mod pin_columns;
 mod plugin_form;
 mod popup_wrapping;
@@ -36040,7 +36041,15 @@ async fn log_lookback_keys_keep_tail_limits_in_api_requests() {
                 app.handle_key(press(KeyCode::Enter)).unwrap();
                 let query = next_log_query(&mut queries).await;
                 assert_eq!(query.get("previous").map(String::as_str), Some("true"));
-                assert!(!query.contains_key("tailLines"));
+                assert_eq!(query.get("tailLines"), Some(&expected_tail));
+                assert_eq!(
+                    query.get("sinceSeconds").map(String::as_str),
+                    Some("172800")
+                );
+                app.handle_key(press(KeyCode::Char('0'))).unwrap();
+                let query = next_log_query(&mut queries).await;
+                assert_eq!(query.get("previous").map(String::as_str), Some("true"));
+                assert_eq!(query.get("tailLines"), Some(&expected_tail));
                 assert!(!query.contains_key("sinceSeconds"));
                 app.handle_key(press(KeyCode::Esc)).unwrap();
                 app.handle_key(press(KeyCode::Char('l'))).unwrap();
@@ -38673,7 +38682,7 @@ async fn quantity_formats_render_values_and_keep_unformatted_columns() {
         (json!("250m"), json!("512Mi"), "250m", "512Mi"),
         (json!("1000000n"), json!("1Gi"), "1m", "1.0Gi"),
         (json!("1500u"), json!("129M"), "2m", "123Mi"),
-        (json!("1e-3"), json!("1e6"), "1m", "1Mi"),
+        (json!("1e-3"), json!("1e6"), "1m", "977Ki"),
         (json!(4), json!(1048576), "4", "1Mi"),
         (json!(0), json!(0), "0m", "0Mi"),
         (json!("0"), json!("0Ki"), "0m", "0Mi"),

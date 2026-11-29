@@ -10,7 +10,8 @@
 //! keeps nothing on disk. The transition logic is pure and unit-tested; the app
 //! layer feeds it watch events and renders the history.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
 use k8s_openapi::jiff::Timestamp;
 use kube::core::DynamicObject;
@@ -24,6 +25,9 @@ const MAX_PER_OBJECT: usize = 50;
 /// How many distinct objects to keep history for before evicting the
 /// least-recently-touched one.
 const MAX_OBJECTS: usize = 2000;
+/// How many distinct keys to remember as already seen (so relists do not
+/// re-fire "created") before evicting the oldest key.
+const MAX_SEEN: usize = 20_000;
 
 /// Coloring/severity of a timeline entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,16 +47,24 @@ pub struct Entry {
     pub text: String,
 }
 
+struct ObjectHistory {
+    entries: VecDeque<Entry>,
+    last_touch: u64,
+}
+
 /// Per-object session-local history, keyed by `plural/namespace/name`.
 pub struct Timeline {
     /// Epoch seconds when this timeline started observing.
     started: i64,
-    history: HashMap<String, VecDeque<Entry>>,
-    /// Touch order for [`MAX_OBJECTS`] eviction (front = oldest).
-    order: VecDeque<String>,
+    history: HashMap<Arc<str>, ObjectHistory>,
+    /// Touch order for [`MAX_OBJECTS`] LRU eviction (smallest seq = oldest).
+    order: BTreeMap<u64, Arc<str>>,
+    touch_seq: u64,
     /// Keys observed at least once, so "created" fires only on genuine first
-    /// sight (not on a watcher relist, which re-applies everything).
-    seen: HashSet<String>,
+    /// sight (not on a watcher relist, which re-applies everything), capped at
+    /// [`MAX_SEEN`].
+    seen: HashSet<Arc<str>>,
+    seen_order: VecDeque<Arc<str>>,
 }
 
 impl Default for Timeline {
@@ -60,8 +72,10 @@ impl Default for Timeline {
         Timeline {
             started: Self::now(),
             history: HashMap::new(),
-            order: VecDeque::new(),
+            order: BTreeMap::new(),
+            touch_seq: 0,
             seen: HashSet::new(),
+            seen_order: VecDeque::new(),
         }
     }
 }
@@ -72,7 +86,9 @@ impl Timeline {
     pub fn clear(&mut self) {
         self.history.clear();
         self.order.clear();
+        self.touch_seq = 0;
         self.seen.clear();
+        self.seen_order.clear();
     }
 
     /// Record changes for one object under its own resource kind.
@@ -98,8 +114,8 @@ impl Timeline {
         new: &DynamicObject,
     ) {
         let now = Self::now();
-        let key = tkey(view, rk);
-        let first_ever = self.seen.insert(key.clone());
+        let key: Arc<str> = Arc::from(tkey(view, rk));
+        let first_ever = self.mark_seen(Arc::clone(&key));
         match prev {
             // First sight (initial list / post-relist). Record a creation only
             // for an object genuinely born after we started watching, and only
@@ -107,7 +123,7 @@ impl Timeline {
             None => {
                 if first_ever && created_after(new, self.started) {
                     self.push(
-                        &key,
+                        key,
                         now,
                         Level::Good,
                         format!("{} created", singular(plural)),
@@ -116,7 +132,7 @@ impl Timeline {
             }
             Some(prev) => {
                 for (level, text) in transitions(prev, new, plural) {
-                    self.push(&key, now, level, text);
+                    self.push(Arc::clone(&key), now, level, text);
                 }
             }
         }
@@ -131,7 +147,7 @@ impl Timeline {
     pub fn observe_delete_as(&mut self, view: &str, plural: &str, rk: &str) {
         let now = Self::now();
         self.push(
-            &tkey(view, rk),
+            Arc::from(tkey(view, rk)),
             now,
             Level::Bad,
             format!("{} deleted", singular(plural)),
@@ -140,27 +156,51 @@ impl Timeline {
 
     /// The recorded history for one object, oldest first.
     pub fn entries(&self, plural: &str, rk: &str) -> Option<&VecDeque<Entry>> {
-        self.history.get(&tkey(plural, rk))
+        self.history
+            .get(tkey(plural, rk).as_str())
+            .map(|h| &h.entries)
     }
 
-    fn push(&mut self, key: &str, at: i64, level: Level, text: String) {
+    fn mark_seen(&mut self, key: Arc<str>) -> bool {
+        if self.seen.contains(&key) {
+            return false;
+        }
+        if self.seen.len() >= MAX_SEEN
+            && let Some(oldest) = self.seen_order.pop_front()
+        {
+            self.seen.remove(&oldest);
+        }
+        self.seen_order.push_back(Arc::clone(&key));
+        self.seen.insert(key);
+        true
+    }
+
+    fn push(&mut self, key: Arc<str>, at: i64, level: Level, text: String) {
         let entry = Entry { at, level, text };
-        let dq = match self.history.get_mut(key) {
-            Some(dq) => {
-                if self.order.back().is_none_or(|last| last != key) {
-                    self.order.retain(|existing| existing != key);
-                    self.order.push_back(key.to_string());
-                }
-                dq
+        self.touch_seq = self.touch_seq.wrapping_add(1);
+        let seq = self.touch_seq;
+        let dq = match self.history.get_mut(&key) {
+            Some(slot) => {
+                self.order.remove(&slot.last_touch);
+                slot.last_touch = seq;
+                self.order.insert(seq, key);
+                &mut slot.entries
             }
             None => {
-                if self.order.len() >= MAX_OBJECTS
-                    && let Some(evict) = self.order.pop_front()
+                if self.history.len() >= MAX_OBJECTS
+                    && let Some((_, evict)) = self.order.pop_first()
                 {
                     self.history.remove(&evict);
                 }
-                self.order.push_back(key.to_string());
-                self.history.entry(key.to_string()).or_default()
+                self.order.insert(seq, Arc::clone(&key));
+                &mut self
+                    .history
+                    .entry(key)
+                    .or_insert_with(|| ObjectHistory {
+                        entries: VecDeque::new(),
+                        last_touch: seq,
+                    })
+                    .entries
             }
         };
         dq.push_back(entry);
@@ -598,5 +638,52 @@ mod tests {
                 .any(|(_, text)| text == "container restart (3 → 4 total)")
         );
         assert!(transitions(&app_restart, &app_restart, "pods").is_empty());
+    }
+
+    #[test]
+    fn seen_set_is_bounded_and_evicts_oldest_keys() {
+        let mut tl = Timeline::default();
+        let old = obj(json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": "p", "creationTimestamp": "1970-01-01T00:16:40Z"},
+            "status": {"phase": "Running"}
+        }));
+        for i in 0..(MAX_SEEN + 500) {
+            tl.observe_as("pods", "pods", &format!("default/p-{i}"), None, &old);
+        }
+        assert_eq!(tl.seen.len(), MAX_SEEN);
+        assert_eq!(tl.seen_order.len(), MAX_SEEN);
+        assert!(!tl.seen.contains("pods/default/p-0"));
+        assert!(
+            tl.seen
+                .contains(&*format!("pods/default/p-{}", MAX_SEEN + 499))
+        );
+    }
+
+    #[test]
+    fn lru_eviction_keeps_recently_touched_objects_in_order() {
+        let mut tl = Timeline::default();
+        let born = obj(json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": "p", "creationTimestamp": "2999-01-01T00:00:00Z"},
+            "status": {"phase": "Pending"}
+        }));
+        let running = obj(json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": "p", "creationTimestamp": "2999-01-01T00:00:00Z"},
+            "status": {"phase": "Running"}
+        }));
+        for i in 0..MAX_OBJECTS {
+            tl.observe_as("pods", "pods", &format!("default/p-{i}"), None, &born);
+        }
+        // Touch p-0 so p-1 becomes the least-recently-used key.
+        tl.observe_as("pods", "pods", "default/p-0", Some(&born), &running);
+        tl.observe_as("pods", "pods", "default/p-new", None, &born);
+
+        assert_eq!(tl.history.len(), MAX_OBJECTS);
+        assert_eq!(tl.order.len(), MAX_OBJECTS);
+        assert!(tl.entries("pods", "default/p-0").is_some());
+        assert!(tl.entries("pods", "default/p-1").is_none());
+        assert!(tl.entries("pods", "default/p-new").is_some());
     }
 }

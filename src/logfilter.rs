@@ -26,20 +26,21 @@ pub fn is_warning_or_error(line: &str) -> bool {
 
 pub fn severity(line: &str) -> Severity {
     let line = crate::ui::strip_ansi_if_present(line);
-    let l = line.to_ascii_lowercase();
     let body = log_body(&line);
     // Structured logs: read the level field directly (authoritative; a later
     // "…error…" in the message can't override it).
     let structured = json_level(body);
-    if let Some(Some(severity)) = structured {
+    if let JsonLevel::Object(Some(severity)) = structured {
         return severity;
     }
     // A JSON object without a usable top-level level keeps the text scan
-    // (`"msg":"request error: …"`), but a nested level is not its level.
-    if structured.is_none()
-        && let Some(level) = json_field(&l, "level").or_else(|| json_field(&l, "severity"))
+    // (`"msg":"request error: …"`), but a nested level is not its level;
+    // a complete object followed by trailing plain text (`{"level":30} WARN …`)
+    // also stays plain text.
+    if matches!(structured, JsonLevel::NotJson)
+        && let Some(severity) = json_field_severity(&line)
     {
-        return parse_level(level);
+        return severity;
     }
     // Source labels and timestamps are skipped before the klog level.
     if klog_level(body, 'e') || klog_level(body, 'f') {
@@ -50,85 +51,127 @@ pub fn severity(line: &str) -> Severity {
     }
     // Otherwise the leftmost level marker wins, since the level precedes the
     // message; so a later "…the last error:" can't override a `warn` level.
-    let first = |needles: &[&str]| needles.iter().filter_map(|n| l.find(n)).min();
-    let candidates = [
-        (
-            first(&[
-                " error",
-                "\terror",
-                "zerror",
-                "level=error",
-                " fatal",
-                "zfatal",
-                " panic",
-            ]),
-            Severity::Error,
-        ),
-        (
-            first(&[" warn", "\twarn", "zwarn", "level=warn"]),
-            Severity::Warning,
-        ),
-        (
-            first(&[
-                " debug",
-                "\tdebug",
-                "zdebug",
-                " trace",
-                "ztrace",
-                "level=debug",
-            ]),
-            Severity::Debug,
-        ),
-    ];
-    candidates
-        .into_iter()
-        .filter_map(|(pos, color)| pos.map(|p| (p, color)))
-        .min_by_key(|(p, _)| *p)
-        .map(|(_, color)| color)
-        .unwrap_or(Severity::Other)
+    text_severity(&line)
 }
 
-/// Severity for a level token in lowercase.
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
+/// Severity for a level token (ASCII case-insensitive).
 pub(crate) fn parse_level(level: &str) -> Severity {
-    if level.starts_with("err")
-        || level.starts_with("fatal")
-        || level.starts_with("crit")
-        || level.starts_with("panic")
+    if starts_with_ignore_ascii_case(level, "err")
+        || starts_with_ignore_ascii_case(level, "fatal")
+        || starts_with_ignore_ascii_case(level, "crit")
+        || starts_with_ignore_ascii_case(level, "panic")
     {
         Severity::Error
-    } else if level.starts_with("warn") {
+    } else if starts_with_ignore_ascii_case(level, "warn") {
         Severity::Warning
-    } else if level.starts_with("debug") || level.starts_with("trace") {
+    } else if starts_with_ignore_ascii_case(level, "debug")
+        || starts_with_ignore_ascii_case(level, "trace")
+    {
         Severity::Debug
     } else {
         Severity::Other
     }
 }
 
-/// Read a JSON string field's value, e.g. `json_field(r#"…"level":"warn"…"#,
-/// "level") == Some("warn")`. Tolerant of whitespace around the colon. Input is
-/// expected already lowercased.
-fn json_field<'a>(l: &'a str, key: &str) -> Option<&'a str> {
-    let pat = format!("\"{key}\"");
-    let i = l.find(&pat)?;
-    let rest = l[i + pat.len()..].trim_start();
-    let rest = rest.strip_prefix(':')?.trim_start();
-    let rest = rest.strip_prefix('"')?;
-    let end = rest.find('"')?;
-    Some(&rest[..end])
+fn text_severity(line: &str) -> Severity {
+    static MATCHER: std::sync::OnceLock<aho_corasick::AhoCorasick> = std::sync::OnceLock::new();
+    const PATTERNS: &[(&str, Severity)] = &[
+        (" error", Severity::Error),
+        ("\terror", Severity::Error),
+        ("zerror", Severity::Error),
+        ("level=error", Severity::Error),
+        (" fatal", Severity::Error),
+        ("zfatal", Severity::Error),
+        (" panic", Severity::Error),
+        (" warn", Severity::Warning),
+        ("\twarn", Severity::Warning),
+        ("zwarn", Severity::Warning),
+        ("level=warn", Severity::Warning),
+        (" debug", Severity::Debug),
+        ("\tdebug", Severity::Debug),
+        ("zdebug", Severity::Debug),
+        (" trace", Severity::Debug),
+        ("ztrace", Severity::Debug),
+        ("level=debug", Severity::Debug),
+    ];
+    let ac = MATCHER.get_or_init(|| {
+        aho_corasick::AhoCorasick::builder()
+            .ascii_case_insensitive(true)
+            .match_kind(aho_corasick::MatchKind::LeftmostFirst)
+            .build(PATTERNS.iter().map(|(pat, _)| *pat))
+            .expect("static severity patterns compile")
+    });
+    ac.find(line.as_bytes())
+        .map_or(Severity::Other, |m| PATTERNS[m.pattern().as_usize()].1)
 }
 
-/// The top-level `level` (or `severity`) of a JSON log line: a string such as
-/// `"warn"`, or a whole number as pino writes it. Nested fields are ignored
-/// and a repeated key keeps its last value, as in record view. The line is
-/// scanned without building a value, so a long record costs one pass. `None`
-/// means the body is not a single JSON object; `Some(None)` means it is one
-/// without a usable level.
-fn json_level(body: &str) -> Option<Option<Severity>> {
+/// Read a JSON `"level"`, `"lvl"`, or `"severity"` field (string or pino
+/// numeric level) from a non-JSON or truncated line without heap allocation.
+fn json_field_severity(line: &str) -> Option<Severity> {
+    json_field_key(line, b"\"level\"")
+        .or_else(|| json_field_key(line, b"\"lvl\""))
+        .or_else(|| json_field_key(line, b"\"severity\""))
+}
+
+fn json_field_key(line: &str, needle: &[u8]) -> Option<Severity> {
+    let bytes = line.as_bytes();
+    let mut offset = 0;
+    while offset + needle.len() <= bytes.len() {
+        let rel = bytes[offset..]
+            .windows(needle.len())
+            .position(|w| w.eq_ignore_ascii_case(needle))?;
+        let after = offset + rel + needle.len();
+        offset = after;
+        let rest = line[after..].trim_start();
+        let Some(rest) = rest.strip_prefix(':') else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        if let Some(rest) = rest.strip_prefix('"') {
+            let end = rest.find('"')?;
+            return Some(parse_level(&rest[..end]));
+        }
+        if rest.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+            let end = rest
+                .bytes()
+                .position(|b| !b.is_ascii_digit())
+                .unwrap_or(rest.len());
+            let valid_term = rest
+                .as_bytes()
+                .get(end)
+                .is_none_or(|b| matches!(b, b',' | b'}' | b' ' | b'\t' | b'\r' | b'\n'));
+            if valid_term
+                && let Ok(n) = rest[..end].parse::<u64>()
+                && matches!(n, 10 | 20 | 30 | 40 | 50 | 60)
+            {
+                return Some(numeric_level(n));
+            }
+        }
+    }
+    None
+}
+
+enum JsonLevel {
+    Object(Option<Severity>),
+    TrailingText,
+    NotJson,
+}
+
+/// The top-level `level`, `lvl`, or `severity` of a JSON log line: a string
+/// such as `"warn"`, or a whole number as pino writes it. Nested fields are
+/// ignored and a repeated key keeps its last value, as in record view. The
+/// line is scanned without building a value, so a long record costs one pass.
+fn json_level(body: &str) -> JsonLevel {
     use serde::Deserializer as _;
     struct Levels;
     impl<'de> serde::de::Visitor<'de> for Levels {
-        type Value = (Option<Level>, Option<Level>);
+        type Value = (Option<Level>, Option<Level>, Option<Level>);
 
         fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.write_str("a JSON object")
@@ -138,31 +181,42 @@ fn json_level(body: &str) -> Option<Option<Severity>> {
             self,
             mut map: A,
         ) -> Result<Self::Value, A::Error> {
-            let (mut level, mut severity) = (None, None);
+            let (mut level, mut lvl, mut severity) = (None, None, None);
             while let Some(key) = map.next_key::<std::borrow::Cow<str>>()? {
                 if key.eq_ignore_ascii_case("level") {
                     level = Some(map.next_value()?);
+                } else if key.eq_ignore_ascii_case("lvl") {
+                    lvl = Some(map.next_value()?);
                 } else if key.eq_ignore_ascii_case("severity") {
                     severity = Some(map.next_value()?);
                 } else {
                     map.next_value::<serde::de::IgnoredAny>()?;
                 }
             }
-            Ok((level, severity))
+            Ok((level, lvl, severity))
         }
     }
     let body = body.trim_start();
     if !body.starts_with('{') {
-        return None;
+        return JsonLevel::NotJson;
     }
     let mut deserializer = serde_json::Deserializer::from_str(body);
-    let (level, severity) = (&mut deserializer).deserialize_map(Levels).ok()?;
-    deserializer.end().ok()?;
-    Some(level.or(severity).and_then(|level| level.0))
+    let Ok((level, lvl, severity)) = (&mut deserializer).deserialize_map(Levels) else {
+        return JsonLevel::NotJson;
+    };
+    if deserializer.end().is_err() {
+        return JsonLevel::TrailingText;
+    }
+    JsonLevel::Object(
+        level
+            .and_then(|l| l.0)
+            .or_else(|| lvl.and_then(|l| l.0))
+            .or_else(|| severity.and_then(|l| l.0)),
+    )
 }
 
-/// A `level` or `severity` value. Only a string or a whole number is a level;
-/// any other value is skipped without being built.
+/// A `level`, `lvl`, or `severity` value. Only a string or a whole number is a
+/// level; any other value is skipped without being built.
 struct Level(Option<Severity>);
 
 impl<'de> serde::Deserialize<'de> for Level {
@@ -176,7 +230,7 @@ impl<'de> serde::Deserialize<'de> for Level {
             }
 
             fn visit_str<E>(self, level: &str) -> Result<Level, E> {
-                Ok(Level(Some(parse_level(&level.to_ascii_lowercase()))))
+                Ok(Level(Some(parse_level(level))))
             }
 
             fn visit_u64<E>(self, level: u64) -> Result<Level, E> {
@@ -592,5 +646,56 @@ mod tests {
         let m = LogMatcher::new("\u{212A}elvin");
         assert!(m.matches("temperature in kelvin"));
         assert!(m.matches("Temperature in KELVIN"));
+    }
+
+    #[test]
+    fn severity_handles_lvl_truncated_pino_and_leftmost_case_insensitive_markers() {
+        assert_eq!(severity(r#"{"lvl":40,"msg":"slow"}"#), Severity::Warning);
+        assert_eq!(severity(r#"{"lvl":50,"msg":"boom"}"#), Severity::Error);
+        assert_eq!(severity(r#"{"lvl":60,"msg":"fatal"}"#), Severity::Error);
+        assert_eq!(
+            severity(r#"{"lvl":"WARN","msg":"slow"}"#),
+            Severity::Warning
+        );
+        assert_eq!(
+            severity(r#"app: {"level":50,"msg":"truncated"#),
+            Severity::Error
+        );
+        assert_eq!(
+            severity(r#"app: {"level":40,"msg":"truncated"#),
+            Severity::Warning
+        );
+        // Truncated or prefixed pino INFO (30) must not fall through to text
+        // scanning and misclassify "error" in the message body.
+        assert_eq!(
+            severity(r#"{"level":30,"msg":"request error: truncated"#),
+            Severity::Other
+        );
+        assert_eq!(
+            severity(r#"app: {"level":30,"msg":"request error: ok"}"#),
+            Severity::Other
+        );
+        // Unusable `level` (null) must not shadow a valid `severity` / `lvl`.
+        assert_eq!(
+            severity(r#"{"level":null,"severity":"ERROR","msg":"ok"}"#),
+            Severity::Error
+        );
+        assert_eq!(
+            severity(r#"{"level":null,"lvl":40,"msg":"ok"}"#),
+            Severity::Warning
+        );
+        assert_eq!(severity(r#"app: {"level":500,"msg":"ok"#), Severity::Other);
+        assert_eq!(
+            severity("2026-01-01T00:00:00Z WARN retrying after ERROR"),
+            Severity::Warning
+        );
+        assert_eq!(
+            severity("2026-01-01T00:00:00Z level=ERROR after warn"),
+            Severity::Error
+        );
+        assert_eq!(
+            severity("2026-01-01T00:00:00Z DEBUG tracing error path"),
+            Severity::Debug
+        );
     }
 }

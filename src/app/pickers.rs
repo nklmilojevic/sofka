@@ -607,7 +607,20 @@ impl App {
 
     pub(super) fn apply_namespace_selection(&mut self, sel: String) {
         self.save_history_filter();
+        if self.sort_origin == SortOrigin::Configured {
+            self.reset_sort();
+        }
+        let sort_header = (self.sort_origin == SortOrigin::Unset)
+            .then(|| {
+                self.sort_column
+                    .and_then(|i| self.display_headers().get(i).cloned())
+            })
+            .flatten();
         self.namespace = sel.clone();
+        if let Some(header) = sort_header {
+            self.sort_column = self.display_headers().iter().position(|h| *h == header);
+            self.sort_desc = self.sort_column.is_some() && self.sort_desc;
+        }
         self.drop_owner_scope();
         self.note_recent_namespace(&sel);
         self.remember_namespace();

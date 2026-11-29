@@ -1356,11 +1356,12 @@ pub fn sort_value(obj: &DynamicObject, col: &UserColumn, now: i64) -> SortValue 
 fn number_of(v: &Value) -> Option<f64> {
     v.as_f64()
         .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+        .filter(|n| n.is_finite())
 }
 
 fn quantity_of(v: &Value) -> Option<f64> {
     match v {
-        Value::Number(n) => n.as_f64(),
+        Value::Number(n) => n.as_f64().filter(|n| n.is_finite()),
         Value::String(s) => parse_quantity(s),
         _ => None,
     }
@@ -1370,6 +1371,9 @@ fn quantity_of(v: &Value) -> Option<f64> {
 /// 2000) into its base-unit value.
 pub fn parse_quantity(s: &str) -> Option<f64> {
     let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
     // Two-char binary suffixes must be tried before the one-char decimal ones
     // (`1Gi` would otherwise strip a bogus trailing `i`).
     const SUFFIXES: &[(&str, f64)] = &[
@@ -1391,10 +1395,18 @@ pub fn parse_quantity(s: &str) -> Option<f64> {
     ];
     for (suf, mult) in SUFFIXES {
         if let Some(num) = s.strip_suffix(suf) {
-            return num.trim().parse::<f64>().ok().map(|n| n * mult);
+            if num.ends_with(char::is_whitespace) || num.contains(['e', 'E']) {
+                return None;
+            }
+            return num
+                .parse::<f64>()
+                .ok()
+                .filter(|n| n.is_finite())
+                .map(|n| n * mult)
+                .filter(|n| n.is_finite());
         }
     }
-    s.parse::<f64>().ok()
+    s.parse::<f64>().ok().filter(|n| n.is_finite())
 }
 
 /// Build a view from CRD printer columns for resources without a user view.
@@ -2992,6 +3004,18 @@ mod tests {
         let nanos = parse_quantity("100n").unwrap();
         assert!((nanos - 1e-7).abs() < 1e-12);
         assert_eq!(parse_quantity("nope"), None);
+    }
+
+    #[test]
+    fn number_and_quantity_reject_non_finite_and_malformed_values() {
+        for bad in [
+            "NaN", "nan", "inf", "-inf", "infinity", "NaNKi", "infm", "1e309", "1e308Ki", "500 m",
+            "1e3Ki", "",
+        ] {
+            assert_eq!(parse_quantity(bad), None, "parse_quantity({bad:?})");
+            assert_eq!(number_of(&json!(bad)), None, "number_of({bad:?})");
+        }
+        assert_eq!(number_of(&json!("42.5")), Some(42.5));
     }
 
     fn num(sv: SortValue) -> f64 {

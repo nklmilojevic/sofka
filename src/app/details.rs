@@ -372,8 +372,15 @@ impl App {
 
             while let Some(event) = stream.next().await {
                 match event {
-                    Ok(watcher::Event::Init) => items.clear(),
-                    Ok(watcher::Event::Apply(obj)) | Ok(watcher::Event::InitApply(obj)) => {
+                    Ok(watcher::Event::Init) => {
+                        items.clear();
+                        continue;
+                    }
+                    Ok(watcher::Event::InitApply(obj)) => {
+                        items.insert(row_key(&obj), obj);
+                        continue;
+                    }
+                    Ok(watcher::Event::Apply(obj)) => {
                         items.insert(row_key(&obj), obj);
                     }
                     Ok(watcher::Event::Delete(obj)) => {

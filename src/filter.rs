@@ -426,11 +426,17 @@ fn parse_tokens(tokens: &[String], depth: usize) -> Structured {
             continue;
         }
         if let Some(sel) = attached_selector(tok, "-l") {
-            labels.push(sel.to_string());
+            match sel {
+                Ok(sel) => labels.push(sel.to_string()),
+                Err(e) => fail(&mut error, e),
+            }
             continue;
         }
         if let Some(sel) = attached_selector(tok, "-f") {
-            fields.push(sel.to_string());
+            match sel {
+                Ok(sel) => fields.push(sel.to_string()),
+                Err(e) => fail(&mut error, e),
+            }
             continue;
         }
         if let Some((key, op, value)) = split_cmp(tok) {
@@ -499,6 +505,10 @@ fn is_structured(input: &str) -> bool {
             || tok == "-f"
             || attached_selector(tok, "-l").is_some()
             || attached_selector(tok, "-f").is_some()
+            || tok.starts_with("-l\"")
+            || tok.starts_with("-l'")
+            || tok.starts_with("-f\"")
+            || tok.starts_with("-f'")
             || tok.starts_with('!')
             || tok.starts_with('(')
             || text.starts_with('"')
@@ -746,10 +756,24 @@ fn is_regex(tok: &str) -> bool {
     tok.len() >= 2 && tok.starts_with('/') && tok.ends_with('/')
 }
 
-/// The selector of an attached `-l`/`-f` form (`-lapp=api`). Requires an `=`
-/// so ordinary text starting with those letters isn't swallowed.
-fn attached_selector<'a>(tok: &'a str, flag: &str) -> Option<&'a str> {
-    tok.strip_prefix(flag).filter(|rest| rest.contains('='))
+/// The selector of an attached `-l`/`-f` form (`-lapp=api`, `-l"app=api"`).
+/// Unquoted forms require an `=` so ordinary text starting with those letters
+/// isn't swallowed. Quoted forms are unquoted and validated with the same rules
+/// as `-l <sel>` / `-f <sel>`.
+fn attached_selector<'a>(tok: &'a str, flag: &str) -> Option<Result<&'a str, String>> {
+    let rest = tok.strip_prefix(flag)?;
+    if rest.is_empty() {
+        return None;
+    }
+    let unquoted = unquote(rest);
+    let was_quoted = unquoted.len() != rest.len();
+    if !was_quoted && !rest.contains('=') {
+        return None;
+    }
+    if unquoted.is_empty() || (flag == "-f" && !unquoted.contains('=')) {
+        return Some(Err(format!("invalid selector after {flag}")));
+    }
+    Some(Ok(unquoted))
 }
 
 /// Split `key<op>value` at the operator following a valid key. `None` when
@@ -857,24 +881,13 @@ pub fn cell_number(cell: &str) -> Option<f64> {
 /// Unlike [`crate::columns::parse_cpu_milli`] this rejects garbage instead of
 /// defaulting to 0, so a typo can be reported.
 fn parse_cpu(s: &str) -> Option<i64> {
-    let s = s.trim();
-    let (num, scale) = match s.chars().last()? {
-        'n' => (&s[..s.len() - 1], 1.0 / 1_000_000.0),
-        'u' => (&s[..s.len() - 1], 1.0 / 1_000.0),
-        'm' => (&s[..s.len() - 1], 1.0),
-        _ => (s, 1000.0),
-    };
-    let v: f64 = num.parse().ok()?;
-    (v >= 0.0 && (v * scale).is_finite() && v * scale < i64::MAX as f64)
-        .then(|| (v * scale).round() as i64)
+    crate::columns::parse_cpu_quantity(s)
 }
 
 /// Memory quantity → bytes: `1Gi`, `512Mi`, `2000000`. Validating twin of
 /// [`crate::columns::parse_mem_bytes`].
 fn parse_mem(s: &str) -> Option<i64> {
-    crate::views::parse_quantity(s)
-        .filter(|n| n.is_finite() && *n >= 0.0 && n.ceil() < i64::MAX as f64)
-        .map(|n| n.ceil() as i64)
+    crate::columns::parse_memory_quantity(s)
 }
 
 /// Duration → seconds: `90s`, `2h`, `1d2h`, `1h30m`, bare `300` (seconds).
@@ -1690,5 +1703,31 @@ mod tests {
             parse("-f spec.nodeName=n1").fields(),
             Some("spec.nodeName=n1")
         );
+    }
+
+    #[test]
+    fn attached_quoted_selectors_strip_outer_quotes_and_validate() {
+        let s = parse(r#"-l"app=api,env=prod" -f'spec.nodeName=n1'"#);
+        assert_eq!(s.error(), None);
+        assert_eq!(s.labels(), Some("app=api,env=prod"));
+        assert_eq!(s.fields(), Some("spec.nodeName=n1"));
+
+        let s = parse("-l'app in (api, worker)'");
+        assert_eq!(s.error(), None);
+        assert_eq!(s.labels(), Some("app in (api, worker)"));
+
+        assert!(parse(r#"-l"""#).error().is_some());
+        assert!(parse(r#"-f"noequals""#).error().is_some());
+        assert!(parse(r#"-l"unclosed"#).error().is_some());
+        assert_eq!(parse("-longname").terms, [literal("-longname")]);
+    }
+
+    #[test]
+    fn cpu_filter_uses_unified_k8s_quantity_parser() {
+        assert_eq!(parse_cpu("1k"), Some(1_000_000));
+        assert_eq!(parse_cpu("1500u"), Some(2));
+        assert_eq!(parse_cpu("NaN"), None);
+        assert_eq!(parse_cpu("inf"), None);
+        assert_eq!(parse("cpu>=1k").error(), None);
     }
 }
