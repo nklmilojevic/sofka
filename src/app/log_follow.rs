@@ -7,7 +7,7 @@
 //! creates join the view and the pods it deletes leave it.
 
 use super::*;
-use futures_util::{AsyncBufReadExt, TryStreamExt};
+use futures_util::AsyncBufReadExt;
 use k8s_openapi::api::core::v1::ContainerStatus;
 use k8s_openapi::jiff::Timestamp;
 use std::time::Instant;
@@ -518,11 +518,12 @@ impl LogStream {
     /// new lines it delivered.
     async fn pump(
         &mut self,
-        stream: impl futures_util::AsyncBufRead + Unpin,
+        mut stream: impl futures_util::AsyncBufRead + Unpin,
         resume: &mut LogResume,
     ) -> (Pumped, usize) {
-        let mut lines = stream.lines();
+        let mut reader = BoundedLineReader::default();
         let mut batch = Vec::with_capacity(LOG_BATCH_LINES);
+        let mut batch_bytes = 0usize;
         let mut delivered = 0;
         let mut flush = tokio::time::interval(Duration::from_millis(LOG_BATCH_MS));
         flush.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -532,17 +533,20 @@ impl LogStream {
                 break Pumped::Stale;
             }
             tokio::select! {
-                next = lines.try_next() => match next {
+                next = reader.next_line(&mut stream, logs::MAX_LOG_LINE_BYTES) => match next {
                     Ok(Some(line)) => {
                         if !resume.admit(&line) {
                             continue;
                         }
                         delivered += 1;
-                        batch.push(format!("{}{line}", self.prefix));
-                        if batch.len() >= LOG_BATCH_LINES
-                            && !send_log_batch(&self.tx, self.generation, &mut batch).await
-                        {
-                            break Pumped::Stale;
+                        let line = format!("{}{line}", self.prefix);
+                        batch_bytes = batch_bytes.saturating_add(line.len());
+                        batch.push(line);
+                        if batch.len() >= LOG_BATCH_LINES || batch_bytes >= logs::MAX_LOG_BATCH_BYTES {
+                            if !send_log_batch(&self.tx, self.generation, &mut batch).await {
+                                break Pumped::Stale;
+                            }
+                            batch_bytes = 0;
                         }
                     }
                     // Errors mid-stream resume like a clean end. Any gap is
@@ -553,6 +557,7 @@ impl LogStream {
                     if !send_log_batch(&self.tx, self.generation, &mut batch).await {
                         break Pumped::Stale;
                     }
+                    batch_bytes = 0;
                 }
                 Ok(()) = self.wake.changed() => break Pumped::Woke,
             }
@@ -565,6 +570,124 @@ impl LogStream {
         }
         (pumped, delivered)
     }
+}
+
+/// Cancel-safe bounded line reader: holds in-progress line bytes outside
+/// `tokio::select!` so timer flushes never drop a partially-read line, while
+/// capping allocation per line at `max_bytes`.
+#[derive(Default)]
+pub(super) struct BoundedLineReader {
+    buf: Vec<u8>,
+    saw_any: bool,
+    truncated: bool,
+}
+
+impl BoundedLineReader {
+    pub(super) async fn next_line(
+        &mut self,
+        stream: &mut (impl futures_util::AsyncBufRead + Unpin),
+        max_bytes: usize,
+    ) -> std::io::Result<Option<String>> {
+        // Allow one extra byte while reading so a CRLF line whose content is
+        // exactly `max_bytes` does not get falsely truncated by its trailing `\r`.
+        let cap = max_bytes.saturating_add(1);
+        loop {
+            let chunk = stream.fill_buf().await?;
+            if chunk.is_empty() {
+                break;
+            }
+            self.saw_any = true;
+            let (slice, consumed, done) = match chunk.iter().position(|&b| b == b'\n') {
+                Some(nl) => (&chunk[..nl], nl + 1, true),
+                None => (chunk, chunk.len(), false),
+            };
+            if !self.truncated {
+                let remaining = cap.saturating_sub(self.buf.len());
+                if slice.len() <= remaining {
+                    self.buf.extend_from_slice(slice);
+                } else {
+                    self.buf.extend_from_slice(&slice[..remaining]);
+                    self.truncated = true;
+                }
+            }
+            stream.consume_unpin(consumed);
+            if done {
+                break;
+            }
+        }
+        if !self.saw_any {
+            return Ok(None);
+        }
+        let mut buf = std::mem::take(&mut self.buf);
+        let mut truncated = std::mem::take(&mut self.truncated);
+        self.saw_any = false;
+        if !truncated && buf.ends_with(b"\r") {
+            buf.pop();
+        }
+        if buf.len() > max_bytes {
+            buf.truncate(max_bytes);
+            truncated = true;
+        }
+        if truncated {
+            trim_incomplete_utf8_tail(&mut buf);
+        }
+        let mut line = String::from_utf8(buf)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+        if truncated {
+            let keep = max_bytes.saturating_sub(logs::TRUNCATED_SUFFIX.len());
+            let end = logs::floor_char_boundary(&line, keep);
+            line.truncate(end);
+            if max_bytes >= logs::TRUNCATED_SUFFIX.len() {
+                line.push_str(logs::TRUNCATED_SUFFIX);
+            }
+        }
+        Ok(Some(line))
+    }
+}
+
+fn trim_incomplete_utf8_tail(buf: &mut Vec<u8>) {
+    let start = buf.len().saturating_sub(4);
+    for i in (start..buf.len()).rev() {
+        let b = buf[i];
+        if b & 0b1100_0000 != 0b1000_0000 {
+            let expected = if b < 0x80 {
+                1
+            } else if b & 0b1110_0000 == 0b1100_0000 {
+                2
+            } else if b & 0b1111_0000 == 0b1110_0000 {
+                3
+            } else if b & 0b1111_1000 == 0b1111_0000 {
+                4
+            } else {
+                1
+            };
+            if buf.len() - i < expected {
+                buf.truncate(i);
+            }
+            break;
+        }
+    }
+}
+
+/// Containers to stream for a pod in selector logs: application containers
+/// plus Kubernetes native sidecar `initContainers` (`restartPolicy: Always`).
+pub(super) fn selector_container_names(pod: &Pod) -> Vec<String> {
+    pod.spec
+        .as_ref()
+        .map(|s| {
+            let sidecars = s
+                .init_containers
+                .iter()
+                .flatten()
+                .filter(|c| c.restart_policy.as_deref() == Some("Always"))
+                .map(|c| c.name.clone());
+            s.containers
+                .iter()
+                .map(|c| c.name.clone())
+                .chain(sidecars)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// A pod instance: its UID, or its name where the API left the UID out.
@@ -780,11 +903,7 @@ impl SelectorLogs {
             .namespace
             .clone()
             .unwrap_or_else(|| self.ns.clone());
-        let containers: Vec<String> = pod
-            .spec
-            .as_ref()
-            .map(|s| s.containers.iter().map(|c| c.name.clone()).collect())
-            .unwrap_or_default();
+        let containers = selector_container_names(pod);
         let multi = containers.len() > 1;
         let mut handles = Vec::with_capacity(containers.len());
         for container in containers {

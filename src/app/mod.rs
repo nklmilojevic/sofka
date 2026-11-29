@@ -1482,6 +1482,8 @@ pub struct LogsView {
     pub timestamps: bool,
     pub json: logs::JsonView,
     json_budget: usize,
+    raw_bytes: usize,
+    byte_cap: usize,
     record_time: logs::RecordTime,
     pub stopped: bool,
     /// Fullscreen (`F`, k9s): the pane takes the whole frame with no header,
@@ -1532,6 +1534,8 @@ impl Default for LogsView {
             timestamps: false,
             json: logs::JsonView::Raw,
             json_budget: logs::JSON_CACHE_LIMIT,
+            raw_bytes: 0,
+            byte_cap: logs::MAX_LOG_BUFFER_BYTES,
             record_time: logs::RecordTime::default(),
             stopped: false,
             fullscreen: false,
@@ -1588,6 +1592,7 @@ impl LogsView {
         self.view.clear_lines();
         self.line_meta.clear();
         self.json_budget = logs::JSON_CACHE_LIMIT;
+        self.raw_bytes = 0;
         self.markers.clear();
         self.line_offset = 0;
         self.viewport_rows = 0;
@@ -1598,6 +1603,7 @@ impl LogsView {
         if count == 0 {
             return;
         }
+        let count = count.min(self.view.lines.len());
         self.line_offset += count;
         self.clamp_selection();
         let removed_markers = self.markers.partition_point(|&pos| pos < self.line_offset);
@@ -1613,6 +1619,8 @@ impl LogsView {
                 .sum();
             self.view.scroll = self.view.scroll.saturating_sub(rows + removed_markers);
         }
+        let drained_bytes: usize = self.view.lines.iter().take(count).map(String::len).sum();
+        self.raw_bytes = self.raw_bytes.saturating_sub(drained_bytes);
         self.markers.drain(..removed_markers);
         for meta in self.line_meta.drain(..count.min(self.line_meta.len())) {
             self.json_budget = (self.json_budget + meta.json_charge).min(logs::JSON_CACHE_LIMIT);
@@ -1634,11 +1642,30 @@ impl LogsView {
         self.reset_index();
     }
 
+    fn is_warning_or_error_line(
+        json: logs::JsonView,
+        line: &str,
+        meta: Option<&logs::LogLineMeta>,
+    ) -> bool {
+        let sev = if json == logs::JsonView::Record
+            && let Some(meta) = meta
+            && let Some(sev) = meta.record_level_severity()
+        {
+            sev
+        } else {
+            crate::logfilter::severity(line)
+        };
+        matches!(
+            sev,
+            crate::logfilter::Severity::Warning | crate::logfilter::Severity::Error
+        )
+    }
+
     /// Whether the line passes both active filters.
     fn matches(&self, line: &str, meta: Option<&logs::LogLineMeta>) -> bool {
         self.matcher
             .matches_shown(line, meta.and_then(|meta| meta.display(self.json)))
-            && (!self.warnings_only || crate::logfilter::is_warning_or_error(line))
+            && (!self.warnings_only || Self::is_warning_or_error_line(self.json, line, meta))
     }
 
     /// The index as it stands. Call [`Self::refresh_index`] first — this does
@@ -1692,18 +1719,16 @@ impl LogsView {
             let Some(line) = view.lines.get(i) else {
                 break;
             };
-            let shown = line_meta.get(i).and_then(|m| m.display(*json));
+            let meta = line_meta.get(i);
+            let shown = meta.and_then(|m| m.display(*json));
             if !matcher.matches_shown(line, shown)
-                || (*warnings_only && !crate::logfilter::is_warning_or_error(line))
+                || (*warnings_only && !Self::is_warning_or_error_line(*json, line, meta))
             {
                 continue;
             }
             index.lines.push(index.shown.len() as u32);
             index.shown.push(Some(i as u32));
-            let display = line_meta
-                .get(i)
-                .and_then(|m| m.display(*json))
-                .unwrap_or(line);
+            let display = shown.unwrap_or(line);
             index.total_rows += logs::display_height(display, wrap_width);
             index.ends.push(index.total_rows as u32);
         }
@@ -1747,7 +1772,10 @@ impl SortKey {
     fn cmp_to(&self, other: &Self) -> std::cmp::Ordering {
         use std::cmp::Ordering;
         match (self, other) {
-            (SortKey::Num(a), SortKey::Num(b)) => a.partial_cmp(b).unwrap_or(Ordering::Equal),
+            (SortKey::Num(a), SortKey::Num(b)) => {
+                let norm = |x: f64| if x == 0.0 { 0.0 } else { x };
+                norm(*a).total_cmp(&norm(*b))
+            }
             (SortKey::Text(a), SortKey::Text(b)) => natural_cmp(a, b),
             // Mixed kinds shouldn't occur within one column; keep it stable.
             (SortKey::Num(_), SortKey::Text(_)) => Ordering::Less,
@@ -1955,9 +1983,12 @@ struct RowsCache {
     filter_second: i64,
     time_sensitive: bool,
     dirty: bool,
+    rows_rev: u64,
     keys: Vec<RowKey>,
     cells: crate::store::FastMap<RowKey, CellCacheEntry>,
     column_widths: Option<TableWidthCache>,
+    /// Keys updated since the last width measurement (`None` = unknown/bulk).
+    dirty_width_keys: Option<Vec<String>>,
     /// Computed primary sort keys, valid per (sort header, resourceVersion) —
     /// a rebuild touches every object, but only changed rows re-extract.
     sort_keys: crate::store::FastMap<RowKey, SortKeyEntry>,
@@ -1969,6 +2000,12 @@ struct RowsCache {
 
 struct TableWidthCache {
     headers: Rc<[String]>,
+    filter: String,
+    faults_only: bool,
+    rows_rev: u64,
+    offset: usize,
+    visible_rows: usize,
+    full_scan: bool,
     needed: Vec<u16>,
 }
 
@@ -2265,6 +2302,9 @@ pub struct App {
     /// Bumped on every view-spec rebuild, so caches derived from the spec can
     /// tell that it moved.
     spec_rev: u64,
+    /// Namespace in effect during the last view-spec rebuild, so namespace
+    /// switches (including `0` all-namespaces) reset configured view sorts.
+    spec_namespace: String,
     /// Server-side selectors (`-l`/`-f` filter terms) the running watch was
     /// started with. Compared against the parsed filter to know when a
     /// restart is needed and to mark the filter as server-side in the UI.
@@ -2921,6 +2961,7 @@ impl App {
             header_cache: RefCell::new(None),
             picker_memos: RefCell::new(PickerMemos::default()),
             spec_rev: 0,
+            spec_namespace: String::new(),
             applied_filter_labels: None,
             applied_filter_fields: None,
             pending_resource_query: None,
@@ -3190,9 +3231,11 @@ impl App {
                 filter_second: 0,
                 time_sensitive: false,
                 dirty: true,
+                rows_rev: 0,
                 keys: Vec::new(),
                 cells: crate::store::FastMap::default(),
                 column_widths: None,
+                dirty_width_keys: None,
                 sort_keys: crate::store::FastMap::default(),
                 helm_latest: None,
             }),

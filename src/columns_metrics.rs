@@ -5,7 +5,7 @@ use kube::core::DynamicObject;
 use serde_json::Value;
 
 use crate::columns::{
-    fmt_cpu_sample, fmt_mem_sample, fmt_pct, parse_cpu_milli, parse_mem_bytes, usage_pct,
+    fmt_cpu_sample, fmt_mem_sample, fmt_pct, parse_cpu_quantity, parse_memory_quantity, usage_pct,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -189,9 +189,12 @@ fn intern(name: &str) -> &'static str {
 /// share the scale, so only their ratio matters.
 /// `i128` keeps petabyte-scale memory from saturating once scaled and summed.
 fn quantity_milli(s: &str) -> Option<i128> {
-    crate::views::parse_quantity(s)
-        .filter(|n| n.is_finite() && *n >= 0.0)
-        .map(|n| (n * 1000.0).round() as i128)
+    let value = crate::views::parse_quantity(s)?;
+    if value < 0.0 {
+        return None;
+    }
+    let milli = (value * 1000.0).round();
+    (milli.is_finite() && milli < i128::MAX as f64).then_some(milli as i128)
 }
 
 fn allocatable(obj: &DynamicObject, resource: &str) -> Option<i128> {
@@ -407,11 +410,17 @@ fn pod_resource(obj: &DynamicObject, cpu: bool, limit: bool) -> Option<i64> {
     let resource = if cpu { "cpu" } else { "memory" };
     let section = if limit { "limits" } else { "requests" };
     let parse = if cpu {
-        parse_cpu_milli
+        parse_cpu_quantity
     } else {
-        parse_mem_bytes
+        parse_memory_quantity
     };
-    let read = |resources: &Value| resources.get(section)?.get(resource)?.as_str().map(parse);
+    let read = |resources: &Value| {
+        resources
+            .get(section)?
+            .get(resource)?
+            .as_str()
+            .and_then(parse)
+    };
     if let Some(value) = obj.data.pointer("/spec/resources").and_then(read) {
         return Some(value);
     }

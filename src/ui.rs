@@ -1715,8 +1715,10 @@ fn draw_table(frame: &mut Frame, app: &mut App, area: Rect) {
     let selected = app.table_state.selected();
 
     let mut needed = app.table_column_widths();
-    if let Some(i) = sort_col {
-        needed[i] = needed[i].max(cell_width(&headers[i]).saturating_add(2));
+    if let Some(i) = sort_col
+        && let (Some(width), Some(header)) = (needed.get_mut(i), headers.get(i))
+    {
+        *width = (*width).max(cell_width(header).saturating_add(2));
     }
     let status_width = if app.kind_plural == "nodes" { 27 } else { 26 };
     // Reserve space for the "● " port-forward marker on the NAME column when

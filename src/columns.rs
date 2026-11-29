@@ -1086,11 +1086,27 @@ fn is_numeric_header(group: &str, plural: &str, header: &str) -> bool {
 
 /// Parse the leading number of a cell (`"3"`, `"1/2"` → 1, `"<none>"` → 0).
 pub(crate) fn parse_leading_num(s: &str) -> f64 {
-    let t = s.trim_start_matches(|c: char| !c.is_ascii_digit() && c != '-');
-    let end = t
-        .find(|c: char| !c.is_ascii_digit() && c != '-')
-        .unwrap_or(t.len());
-    t[..end].parse::<f64>().unwrap_or(0.0)
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let neg = bytes[i] == b'-' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit);
+        if neg || bytes[i].is_ascii_digit() {
+            let start = i;
+            if neg {
+                i += 1;
+            }
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            return s[start..i]
+                .parse::<f64>()
+                .ok()
+                .filter(|n| n.is_finite())
+                .unwrap_or(0.0);
+        }
+        i += 1;
+    }
+    0.0
 }
 
 /// Cells whose display value changes with wall time even when the Kubernetes
@@ -3101,17 +3117,21 @@ fn hpa_metric_value(metric: &Value) -> String {
 
 // ----- metrics quantity parsing/formatting -------------------------------
 
+/// Parse a nonnegative Kubernetes CPU quantity (e.g. `250m`, `1`, `140736419n`,
+/// `1k`) into millicores.
+pub(crate) fn parse_cpu_quantity(s: &str) -> Option<i64> {
+    let cores = crate::views::parse_quantity(s)?;
+    if cores < 0.0 {
+        return None;
+    }
+    let milli = (cores * 1000.0).round();
+    (milli.is_finite() && milli < i64::MAX as f64).then_some(milli as i64)
+}
+
 /// Parse a Kubernetes CPU quantity (e.g. `250m`, `1`, `140736419n`) into
 /// millicores.
 pub fn parse_cpu_milli(s: &str) -> i64 {
-    let s = s.trim();
-    let (num, scale) = match s.chars().last() {
-        Some('n') => (&s[..s.len() - 1], 1.0 / 1_000_000.0),
-        Some('u') => (&s[..s.len() - 1], 1.0 / 1_000.0),
-        Some('m') => (&s[..s.len() - 1], 1.0),
-        _ => (s, 1000.0),
-    };
-    (num.parse::<f64>().unwrap_or(0.0) * scale).round() as i64
+    parse_cpu_quantity(s).unwrap_or(0)
 }
 
 /// Parse a Kubernetes memory quantity (e.g. `512Mi`, `1Gi`, `2000000`) into bytes.
@@ -3121,9 +3141,12 @@ pub fn parse_mem_bytes(s: &str) -> i64 {
 
 /// Parse a nonnegative memory quantity with the same units as view columns.
 pub(crate) fn parse_memory_quantity(s: &str) -> Option<i64> {
-    crate::views::parse_quantity(s)
-        .filter(|n| n.is_finite() && *n >= 0.0)
-        .map(|n| n.ceil() as i64)
+    let bytes = crate::views::parse_quantity(s)?;
+    if bytes < 0.0 {
+        return None;
+    }
+    let rounded = bytes.ceil();
+    (rounded.is_finite() && rounded < i64::MAX as f64).then_some(rounded as i64)
 }
 
 /// A node's allocatable CPU (millicores) and memory (bytes) from
@@ -3181,11 +3204,21 @@ pub fn fmt_mem(bytes: i64) -> String {
     if bytes <= 0 {
         return "-".into();
     }
-    let mi = bytes as f64 / (1024.0 * 1024.0);
+    let ki = bytes as f64 / 1024.0;
+    let mi = ki / 1024.0;
     if mi.round() >= 1024.0 {
-        format!("{:.1}Gi", mi / 1024.0)
-    } else {
+        let gi = mi / 1024.0;
+        if (gi * 10.0).round() >= 10240.0 {
+            format!("{:.1}Ti", gi / 1024.0)
+        } else {
+            format!("{:.1}Gi", gi)
+        }
+    } else if ki.round() >= 1024.0 {
         format!("{:.0}Mi", mi)
+    } else if bytes >= 1024 {
+        format!("{:.0}Ki", ki)
+    } else {
+        "0Mi".into()
     }
 }
 
@@ -3261,6 +3294,59 @@ mod tests {
         assert_eq!(fmt_mem(1024 * 1024 * 1024 - 1), "1.0Gi");
         assert_eq!(fmt_mem(1_073_293_248), "1.0Gi");
         assert_eq!(fmt_mem(1_073_217_535), "1023Mi");
+    }
+
+    #[test]
+    fn fmt_mem_formats_kibibytes_and_promotes_to_tebibytes() {
+        const KI: i64 = 1024;
+        const GI: i64 = 1024 * 1024 * 1024;
+        const TI: i64 = 1024 * GI;
+        assert_eq!(fmt_mem(0), "-");
+        assert_eq!(fmt_mem(-5), "-");
+        assert_eq!(fmt_mem(1), "0Mi");
+        assert_eq!(fmt_mem(KI), "1Ki");
+        assert_eq!(fmt_mem(256 * KI), "256Ki");
+        assert_eq!(fmt_mem(511 * KI), "511Ki");
+        assert_eq!(fmt_mem(512 * KI), "512Ki");
+        assert_eq!(fmt_mem(1023 * KI), "1023Ki");
+        assert_eq!(fmt_mem(1024 * KI - 513), "1023Ki");
+        assert_eq!(fmt_mem(1024 * KI - 512), "1Mi");
+        assert_eq!(fmt_mem(1024 * KI), "1Mi");
+        assert_eq!(fmt_mem(1023 * GI), "1023.0Gi");
+        assert_eq!(fmt_mem(TI - 1), "1.0Ti");
+        assert_eq!(fmt_mem(TI), "1.0Ti");
+        assert_eq!(fmt_mem(2 * TI + 512 * GI), "2.5Ti");
+    }
+
+    #[test]
+    fn parse_leading_num_handles_hyphens_ranges_and_overflow() {
+        assert_eq!(parse_leading_num("3"), 3.0);
+        assert_eq!(parse_leading_num("1/2"), 1.0);
+        assert_eq!(parse_leading_num("<none>"), 0.0);
+        assert_eq!(parse_leading_num("10-20"), 10.0);
+        assert_eq!(parse_leading_num("foo-bar 5"), 5.0);
+        assert_eq!(parse_leading_num("-5"), -5.0);
+        assert_eq!(parse_leading_num("-5-10"), -5.0);
+        assert_eq!(parse_leading_num("--5"), -5.0);
+        assert_eq!(parse_leading_num("-"), 0.0);
+        assert_eq!(parse_leading_num(&"9".repeat(400)), 0.0);
+    }
+
+    #[test]
+    fn unified_quantity_parsers_handle_all_k8s_suffixes_and_reject_invalid() {
+        assert_eq!(parse_cpu_milli("1k"), 1_000_000);
+        assert_eq!(parse_cpu_quantity("1500u"), Some(2));
+        assert_eq!(parse_cpu_quantity("NaN"), None);
+        assert_eq!(parse_cpu_quantity("inf"), None);
+        assert_eq!(parse_cpu_quantity("-1m"), None);
+        assert_eq!(parse_cpu_quantity("1e30"), None);
+        assert_eq!(
+            parse_memory_quantity("1Ti"),
+            Some(1024 * 1024 * 1024 * 1024)
+        );
+        assert_eq!(parse_memory_quantity("8Ei"), None);
+        assert_eq!(parse_memory_quantity("NaN"), None);
+        assert_eq!(parse_memory_quantity("inf"), None);
     }
 
     #[test]
