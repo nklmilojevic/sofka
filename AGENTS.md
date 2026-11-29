@@ -74,12 +74,124 @@ update. Regenerate the lockfile with Cargo and commit it with the manifest chang
 - Every user-visible behaviour change gets a test that drives it through
   `handle_key`, not by calling the internal method directly.
 - Things that must stay in sync:
-  - the `enter` match in `src/app/navigation.rs` and `views::BUILTIN_DRILLS`
-  - a new key or built-in command and its rows in `docs/keys.md`, the `?` help
-    text in `src/ui/help.rs`, and `docs/features.md`
+  - the `enter` match in `src/app/navigation.rs`, `views::BUILTIN_DRILLS`, and
+    `views::builtin_drill_group`
+  - a new key or built-in command and its rows in `docs/keys.md`,
+    `docs/keybindings.md`, the `?` help text in `src/ui/help.rs`, and
+    `docs/features.md` (enforced by drift tests in `src/app/tests.rs`)
   - a new config field and `docs/configuration.md`
 - Do not edit `Cargo.lock` by hand. Renovate owns dependency bumps.
 - Do not add comments or doc comments to code you are not otherwise changing.
+
+## Engineering invariants
+
+Rules distilled from security and reliability audits. Preserve them on every
+change.
+
+### Safety, guardrails, and context switches
+
+- Route every mutating action — including shell/attach, YAML and decoded-secret
+  edits, Helm, Argo CD, PVC writes/shells/transfers, node drain, and mutating
+  plugins — through `deny_readonly()`, `guard()`, `begin_guarded()`, and action
+  journaling. Never execute a mutation directly from a secondary picker, menu,
+  or palette command.
+- Re-evaluate `guard()` whenever an action escalates (such as delete to
+  force-delete) or changes target.
+- Stamp `ConfirmAction`, `PromptKind`, and context-scoped async queries with
+  `context_epoch`; cancel pending modal and mutation state (confirms, prompts,
+  drain, dir preview, pickers, plugin forms) via `cancel_pending_modals()` when
+  starting a context switch and inside `apply_context_switch`; and re-verify
+  both `context_epoch` and `deny_readonly()` before executing in both
+  `run_confirm_action` and `key_prompt`.
+
+### Configuration layering
+
+- Validate every config layer incrementally before committing merged or overlay
+  state so a broken override or context file can never silently weaken earlier
+  safety controls (`readonly`, `guardrails`, views, or keybindings).
+- Apply runtime config changes only through `App::apply_config`; never duplicate
+  partial config updates across startup, reload, context switch, or in-app
+  editor save paths.
+
+### Untrusted data, bounds, and rendering
+
+- Treat cluster JSON, logs, YAML, annotations, and remote responses as
+  untrusted. Never slice strings at raw byte offsets without checking UTF-8
+  boundaries, never call `.partial_cmp(...).unwrap()` on floats (use
+  `f64::total_cmp`), never assume fields like `status` are JSON objects, and
+  guard graph traversals (`ownerReferences`, xray) with visited sets against
+  cycles.
+- Enforce explicit byte, entry, depth, and cache bounds on log streams, HTTP
+  bodies, directory walks (sorted deterministically with a truncation warning),
+  xray trees, and timeline/history maps. Avoid O(N) full-store scans on every
+  watch event or `InitApply` batch.
+- Keep `ansi_runs`, `strip_ansi`, `wrap_line`, and `wrapped_height` in
+  `src/ui/ansi.rs` backed by the single ECMA-48 parser and grapheme-cluster
+  wrapping so rendered lines and scroll heights stay identical.
+
+### Security boundaries and persistence
+
+- Avoid verify-then-reopen TOCTOU in plugin installs and downloads: hash and
+  extract from the exact same verified handle or buffer.
+- Reject symlinks (`symlink_metadata` / `O_NOFOLLOW`), path traversal, and raw
+  backslash entries (`entry.path_bytes().contains(&b'\\')` before
+  `entry.path()`, since Windows splits `\`) when reading archives, manifests, or
+  imports.
+- Never pass cluster- or user-controlled values through a shell, pass `--`
+  before untrusted positional arguments, reject dangerous flag injection in
+  spawned tools/editors, and never fall back to predictable shared `/tmp` paths.
+- Enforce owner-only permissions (`0o600` on Unix) on private or sensitive
+  files: use `atomicfile::write_private` / `write_private_bytes` for atomic
+  state files (`nsmem`, `sortmem`), `secret_edit::create_private`
+  (`create_new` + `0o600`) for exports, incident bundles, and editor temp files,
+  and `mode(0o600)` (`applog::Writer`) for append-only logs and journals. Never
+  weaken redaction/anonymization or terminal sanitization
+  (`diagnostics::printable`) on CLI output, update notices, or incident bundles.
+
+### Kubernetes client, proxy, and providers
+
+- Run kubeconfig exec auth plugins asynchronously once (never synchronously on
+  Tokio worker threads), and keep process-group isolation explicit
+  (`k8s::keep_exec_plugins_in_process_group()` only in already-detached
+  completion workers).
+- Keep HTTPS proxy TLS verification on OS roots; never reuse cluster CAs or
+  `accept_invalid_certs` for proxy connections.
+- Never mutate process-wide environment variables (`set_var` / `remove_var`) in
+  library code or parallel tests.
+- Bound API discovery concurrency and timeouts, reset watch state cleanly on
+  expired resource versions, fail closed on ambiguous cross-namespace provider
+  autodiscovery, never forward `Authorization` or credential headers to
+  autodiscovered services, and reject redirects outside the allowed release
+  hosts or custom catalog origin on catalog and artifact fetches.
+
+### Terminal, async, and overlay lifecycle
+
+- Never block the UI thread on subprocesses, network I/O, or filesystem walks.
+- Drop and synchronize crossterm's `EventStream` before suspending the terminal
+  for external commands or `Ctrl-Z`; restore the terminal and panic hook before
+  async shutdown, and skip terminal restore writes when exiting while
+  backgrounded.
+- Classify every `Mode` explicitly in exhaustive `Mode::is_overlay()` (never add
+  a wildcard arm). Resolve host screens through `overlay_host_mode()`, run
+  `reconcile_overlays()` after transitions, and manage dialogs via
+  `arm_confirm`/`arm_prompt` and `clear_confirm_state`/`clear_prompt_state` so
+  stacked or abandoned overlays never tear down an active host (such as PVC
+  Explorer) or leak pending actions.
+
+### Cross-platform parity, tests, and CI
+
+- `windows-latest` runs `cargo test --locked` in CI. Never hold a file handle
+  open across `fs::rename`, never call `File::lock()` on an `append(true)`-only
+  handle (Windows `LockFileEx` requires write access), normalize CRLF and path
+  separators when tests assert on files or paths, avoid `:` in PVC test
+  `local_path` values, and gate genuinely Unix-only shell/PTY tests with
+  `#[cfg(unix)]`.
+- Keep tests parallel-safe and deterministic: serialize global theme mutations
+  with `theme::test_guard()`, avoid timing races against OS schedulers or fast
+  filesystems by injecting deterministic futures/stubs, and never depend on a
+  live cluster.
+- Never mount release signing keys in networked CI containers, pin third-party
+  actions safely, and keep workflow changes clean under `zizmor`.
 
 ## Git
 
