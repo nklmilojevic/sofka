@@ -30,28 +30,41 @@ const TEMP_ATTEMPTS: u32 = 16;
 /// a `cat`, this process on its next launch — sees either the whole previous
 /// file or the whole new one, never a tear.
 pub fn write(path: &Path, contents: &str) -> Result<(), String> {
-    write_with(path, contents, temp_path)
+    write_bytes(path, contents.as_bytes()).map_err(|e| e.to_string())
+}
+
+/// Write raw `contents` to `path` atomically via a sibling temp file.
+pub fn write_bytes(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    write_bytes_with(path, contents, temp_path)
 }
 
 /// [`write`], with the temp-name sequence injectable so the collision path can
 /// be driven from a test — the real names mix in a clock reading and cannot be
 /// predicted from outside.
+#[cfg(test)]
 fn write_with(
     path: &Path,
     contents: &str,
-    mut candidate: impl FnMut(&Path) -> PathBuf,
+    candidate: impl FnMut(&Path) -> PathBuf,
 ) -> Result<(), String> {
+    write_bytes_with(path, contents.as_bytes(), candidate).map_err(|e| e.to_string())
+}
+
+fn write_bytes_with(
+    path: &Path,
+    contents: &[u8],
+    mut candidate: impl FnMut(&Path) -> PathBuf,
+) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(dir)?;
     }
-    let (file, temp) = create_temp(path, &mut candidate).map_err(|e| e.to_string())?;
-    write_then_rename(file, &temp, path, contents).map_err(|e| {
+    let (file, temp) = create_temp(path, &mut candidate)?;
+    write_then_rename(file, &temp, path, contents).inspect_err(|_| {
         // A failed attempt must not litter the state directory with a
         // `sort.toml.tmp…` nobody will ever clean up. Only ever this
         // process's own temp file: `create_new` below refused every name that
         // already existed, so nothing here can delete a file we did not make.
         let _ = std::fs::remove_file(&temp);
-        e.to_string()
     })
 }
 
@@ -96,9 +109,9 @@ fn write_then_rename(
     mut file: std::fs::File,
     temp: &Path,
     path: &Path,
-    contents: &str,
+    contents: &[u8],
 ) -> std::io::Result<()> {
-    file.write_all(contents.as_bytes())?;
+    file.write_all(contents)?;
     // Without this the rename can reach disk before the bytes it publishes,
     // so a power loss leaves the target pointing at a zero-filled file —
     // exactly the tear the rename is here to prevent. The directory entry is

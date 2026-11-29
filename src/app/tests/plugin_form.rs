@@ -308,3 +308,75 @@ fn plugin_prompt_accepts_missing_or_always() {
     let warnings = crate::config::plugin_warnings(std::slice::from_ref(&plugin));
     assert!(warnings[0].contains("unknown prompt"), "{warnings:?}");
 }
+
+#[tokio::test]
+async fn cancelling_plugin_confirmation_keeps_running_plugin_and_redacts_credential_inputs() {
+    let (mut app, _rx) = app_with_pod();
+
+    let mut background = named_plugin("sleep", &["10"]);
+    background.name = "Background".into();
+    background.palette = Some("bg-plugin".into());
+    background.output = Some("background".into());
+    background.mutating = Some(false);
+
+    let mut confirmed = named_plugin("echo", &["--token", "${input.api_token}", "${input.port}"]);
+    confirmed.name = "Confirmed".into();
+    confirmed.palette = Some("confirm-plugin".into());
+    confirmed.confirm = true;
+    confirmed.inputs = toml::from_str(
+        r#"
+        [api_token]
+        type = "string"
+        [port]
+        type = "integer"
+        default = "8080"
+        "#,
+    )
+    .unwrap();
+
+    app.plugins = vec![background, confirmed];
+
+    // Start the background plugin via the command palette (`handle_key`).
+    plugin_command(&mut app, "bg-plugin");
+    assert!(app.plugin_task.is_some(), "background plugin should start");
+    let run_before = app.plugin_run;
+
+    // Trigger a confirmed plugin carrying a credential-named input via `handle_key`.
+    plugin_command(
+        &mut app,
+        "confirm-plugin api_token=super-secret-value port=9090",
+    );
+    assert_eq!(app.mode, Mode::Confirm);
+    assert!(
+        app.plugin_task.is_some(),
+        "opening confirmation must not kill an already-running background plugin"
+    );
+    assert_eq!(app.plugin_run, run_before);
+    assert!(
+        !app.confirm_label.contains("super-secret-value"),
+        "credential input leaked in confirmation dialog: {}",
+        app.confirm_label
+    );
+    assert!(
+        app.confirm_label
+            .contains(&format!("api_token={}", crate::redact::REDACTED)),
+        "expected redacted credential preview: {}",
+        app.confirm_label
+    );
+    assert!(
+        app.confirm_label.contains("port=9090"),
+        "non-credential input should stay visible: {}",
+        app.confirm_label
+    );
+
+    // Cancelling the confirmation dialog leaves the background plugin running.
+    app.handle_key(press(KeyCode::Char('n'))).unwrap();
+    assert_eq!(app.mode, Mode::Table);
+    assert!(
+        app.plugin_task.is_some(),
+        "cancelling confirmation must not stop the running background plugin"
+    );
+    assert_eq!(app.plugin_run, run_before);
+
+    app.stop_plugins();
+}
