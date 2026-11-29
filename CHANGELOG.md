@@ -1,5 +1,41 @@
 # Changelog
 
+## v0.41.0 - 2026-11-30
+
+sofka 0.40.0 adds new config locations and safer Argo CD syncs. It also fixes safety checks, panics, redaction gaps, and cluster connection problems.
+
+### New features
+
+- Argo CD refuses a sync when the Application has an operation in progress. The sync no longer replaces the pending operation. The operation shows `sofka` as the initiator.
+- sofka reads drop-in config files from `$XDG_DATA_DIRS/sofka/conf.d` and `$XDG_CONFIG_DIRS/sofka/conf.d`. This lets you share config across a system.
+- sofka reads read-only plugin packages from `$XDG_DATA_DIRS/sofka/plugins`.
+- The `SOFKA_CONFIG_DIR` variable sets the sofka config directory. It does not change `XDG_CONFIG_HOME` for child processes.
+- `sofka info` and the `:config` view show the loaded XDG drop-in files.
+
+### Fixes
+
+- Readonly mode and guardrails now apply to more actions. This includes Helm uninstall and rollback, `kubectl edit`, `kubectl attach`, and container shell actions.
+- A context switch now cancels open dialogs.
+- Force delete checks run again when you toggle force in the delete dialog.
+- An invalid config file no longer disables the other config files. Only the invalid file is skipped.
+- `:reload` removes aliases that you deleted.
+- Table sorting keeps the active column when you switch between all namespaces and one namespace.
+- Sorting no longer panics on NaN values.
+- The log view no longer panics when you toggle timestamps.
+- Exec auth plugins run once for each cluster connection.
+- HTTPS proxies no longer receive cluster TLS overrides.
+- Provider autodiscovery fails when matching services exist in more than one namespace. Credentials no longer go to autodiscovered services.
+- Aggregated API discovery no longer stalls for minutes when a server returns 503.
+- Watches recover after HTTP 410 errors.
+- Redaction catches PEM private keys, YAML block scalars, JSON-escaped credentials, and CLI credential flags.
+- Incident bundles scan more fields for secrets.
+- Node drain retries transient errors.
+- A suspended command no longer loses keyboard input to sofka.
+
+### Other changes
+
+- The help screen and docs list all keys and palette commands. CI checks this.
+
 ## v0.40.0 - 2026-11-27
 
 This release adds actions and selective sync to the Argo CD view. It also fixes a crash in tables with very wide cells.
