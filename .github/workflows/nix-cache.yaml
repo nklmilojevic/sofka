@@ -33,7 +33,7 @@ jobs:
           persist-credentials: false
 
       - name: Setup Nix
-        uses: ./.github/actions/setup-nix # zizmor: ignore[self-repository]
+        uses: $/.github/actions/setup-nix
 
       - name: Build and cache
         run: nix build .#sofka --print-build-logs

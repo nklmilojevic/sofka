@@ -1,8 +1,10 @@
 import hashlib
-import json
-import shutil
 import importlib.util
+import json
 from pathlib import Path
+import re
+import shutil
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -224,6 +226,167 @@ class UploadTest(unittest.TestCase):
         self.assertEqual(deleted, [])
         self.assertNotIn("delete", [call[1] for call in calls])
         self.assertEqual(manifest, {"sofka.asc": None, "rpm/x86_64/old.rpm": self.NOW})
+
+
+class ContainerIsolationTest(unittest.TestCase):
+    PACKAGE_MANAGER_RE = re.compile(r"\b(?:apt-get|dnf|apk)\b")
+
+    @staticmethod
+    def volumes(args):
+        return [str(args[i + 1]) for i, arg in enumerate(args) if arg == "--volume"]
+
+    @staticmethod
+    def flag_value(args, flag):
+        return str(args[args.index(flag) + 1])
+
+    def test_build_isolates_signing_keys_from_networked_package_installs(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            packages = release_fixture(root / "packages", "0.31.0")
+            keys = root / "keys"
+            keys.mkdir()
+            tree = root / "tree"
+            with patch.object(repos, "run") as mock_run, patch.object(repos, "check_tree"):
+                repos.build(packages, keys, tree)
+
+        build_calls = []
+        run_calls = []
+        rm_calls = []
+        for call in mock_run.call_args_list:
+            args = [str(a) for a in call.args]
+            self.assertEqual(args[0], "docker")
+            if args[1] == "build":
+                build_calls.append((args, call.kwargs))
+            elif args[1] == "run":
+                run_calls.append((args, call.kwargs))
+            elif args[1:3] == ["image", "rm"]:
+                rm_calls.append(args)
+            else:
+                self.fail(f"Unexpected docker command: {args}")
+
+        # Phase 1: build tool images with no /keys mount and no host build context.
+        built_tags = []
+        for args, kwargs in build_calls:
+            self.assertEqual(args[-1], "-")
+            self.assertEqual(self.volumes(args), [])
+            self.assertNotIn("--mount", args)
+            self.assertFalse(any("/keys" in arg for arg in args))
+            dockerfile = kwargs["input"]
+            self.assertNotIn("/keys", dockerfile)
+            built_tags.append(self.flag_value(args, "--tag"))
+
+        self.assertEqual(len(built_tags), 3)
+        self.assertEqual(sorted(tag.split(":")[0] for tag in built_tags),
+                         ["sofka-repo-tools-alpine", "sofka-repo-tools-deb", "sofka-repo-tools-rpm"])
+
+        # Every ephemeral tool image must be cleaned up.
+        removed_tags = [args[-1] for args in rm_calls]
+        self.assertEqual(removed_tags, built_tags)
+
+        # Phase 2: every signing container mounting /keys runs offline without package managers.
+        keys_runs = 0
+        alpine_prepare_runs = 0
+        for args, _ in run_calls:
+            vols = self.volumes(args)
+            script = args[-1]
+            self.assertEqual(self.flag_value(args, "--network"), "none")
+            self.assertEqual(self.flag_value(args, "--cap-drop"), "ALL")
+            self.assertIn("no-new-privileges:true", args)
+            key_mounts = [vol for vol in vols if vol.endswith(":/keys:ro") or vol.endswith(":/keys:rw")]
+            if key_mounts:
+                keys_runs += 1
+                self.assertTrue(all(vol.endswith(":/keys:ro") for vol in key_mounts))
+                self.assertIsNone(self.PACKAGE_MANAGER_RE.search(script),
+                                  f"Container mounting /keys must not invoke package managers: {script}")
+            else:
+                # Alpine index generation runs offline with /repo only and without /keys.
+                self.assertFalse(any("/keys" in vol for vol in vols))
+                self.assertIn("apk index", script)
+                alpine_prepare_runs += 1
+
+        self.assertEqual(keys_runs, len(repos.CONTAINERS))
+        self.assertEqual(alpine_prepare_runs, 1)
+
+        # Arch signing runs emulated on linux/amd64.
+        arch_runs = [args for args, _ in run_calls if "archlinux:base" in args]
+        self.assertEqual(len(arch_runs), 1)
+        self.assertEqual(self.flag_value(arch_runs[0], "--platform"), "linux/amd64")
+
+    def test_tool_image_is_removed_even_when_signing_fails(self):
+        calls = []
+
+        def fake_run(*args, **kwargs):
+            argv = [str(a) for a in args]
+            calls.append(argv)
+            if argv[:2] == ["docker", "run"]:
+                raise subprocess.CalledProcessError(1, argv)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            packages = release_fixture(root / "packages", "0.31.0")
+            keys = root / "keys"
+            keys.mkdir()
+            with patch.object(repos, "run", side_effect=fake_run):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    repos.build(packages, keys, root / "tree")
+
+        build_args = [argv for argv in calls if argv[:2] == ["docker", "build"]]
+        rm_args = [argv for argv in calls if argv[:3] == ["docker", "image", "rm"]]
+        self.assertEqual(len(build_args), 1)
+        self.assertEqual(len(rm_args), 1)
+        self.assertEqual(rm_args[0][-1], self.flag_value(build_args[0], "--tag"))
+
+    def test_keygen_isolates_key_generation_from_package_installs(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            out = Path(temporary) / "keys"
+            with patch.object(repos, "run") as mock_run:
+                repos.keygen(out)
+
+        calls = [[str(a) for a in call.args] for call in mock_run.call_args_list]
+        self.assertEqual([argv[:2] for argv in calls], [["docker", "build"], ["docker", "run"], ["docker", "image"]])
+        build_args, run_args, rm_args = calls
+        self.assertEqual(build_args[-1], "-")
+        self.assertFalse(any("/keys" in arg for arg in build_args))
+        self.assertEqual(self.flag_value(run_args, "--network"), "none")
+        self.assertEqual(self.flag_value(run_args, "--cap-drop"), "ALL")
+        self.assertTrue(any(vol.endswith(":/keys:rw") for vol in self.volumes(run_args)))
+        self.assertIsNone(self.PACKAGE_MANAGER_RE.search(run_args[-1]))
+        self.assertEqual(rm_args[-1], self.flag_value(build_args, "--tag"))
+
+    def test_container_rejects_networked_keys_mount(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            with patch.object(repos, "run") as mock_run:
+                with self.assertRaisesRegex(ValueError, "--network none"):
+                    repos.container("debian:stable", "true", (Path(temporary), "/keys", "ro"), network="host")
+                mock_run.assert_not_called()
+
+    def test_container_scripts_have_valid_shell_syntax(self):
+        for name, spec in {**repos.CONTAINERS, "keygen": repos.KEYGEN}.items():
+            for phase, script in (("install", spec.install), ("prepare", spec.prepare), ("sign", spec.sign)):
+                if script:
+                    with self.subTest(container=name, phase=phase):
+                        subprocess.run(["sh", "-n"], input=script, text=True, check=True)
+
+
+class OpensuseGuardTest(unittest.TestCase):
+    def test_builds_guard_script_when_x86_64_rpm_exists(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            tree = Path(temporary)
+            rpm = tree / "rpm/x86_64/sofka-1.2.3-1.x86_64.rpm"
+            rpm.parent.mkdir(parents=True)
+            rpm.write_bytes(b"rpm")
+            snippet = repos.opensuse_guard(tree, "1.2.3", "http://127.0.0.1:8000/repo")
+        self.assertIn("http://127.0.0.1:8000/repo/rpm/$(uname -m)/sofka-1.2.3-1.$(uname -m).rpm", snippet)
+        self.assertIn("Skipping zypper: sofka 1.2.3", snippet)
+
+    def test_raises_clear_value_error_when_x86_64_rpm_is_missing(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            tree = Path(temporary)
+            with self.assertRaisesRegex(ValueError, "Missing x86_64 RPM for sofka 1.2.3"):
+                repos.opensuse_guard(tree, "1.2.3", "http://127.0.0.1:8000/repo")
+            (tree / "rpm/x86_64").mkdir(parents=True)
+            with self.assertRaisesRegex(ValueError, "Missing x86_64 RPM for sofka 1.2.3"):
+                repos.opensuse_guard(tree, "1.2.3", "http://127.0.0.1:8000/repo")
 
 
 class DocumentationTest(unittest.TestCase):
