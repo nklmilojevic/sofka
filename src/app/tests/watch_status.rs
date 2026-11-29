@@ -111,9 +111,17 @@ async fn watch_status_recovers_after_start_and_body_failures() {
                     "\"metadata\":{\"resourceVersion\":\"10\",\"annotations\":",
                     "{\"k8s.io/initial-events-end\":\"true\"}}}}\n"
                 );
+                let resumed_bookmark = concat!(
+                    "{\"type\":\"BOOKMARK\",\"object\":{\"apiVersion\":\"v1\",\"kind\":\"Pod\",",
+                    "\"metadata\":{\"resourceVersion\":\"10\"}}}\n"
+                );
                 let mut frames = Vec::new();
                 if attempt == Some(0) || (fail_start && attempt == Some(1)) {
                     frames.push(Ok(Frame::data(Bytes::from_static(bookmark.as_bytes()))));
+                } else if !fail_start && attempt == Some(1) {
+                    frames.push(Ok(Frame::data(Bytes::from_static(
+                        resumed_bookmark.as_bytes(),
+                    ))));
                 }
                 let frames = if !fail_start && attempt == Some(0) {
                     frames.push(Err(disconnected()));
@@ -160,7 +168,7 @@ async fn watch_status_recovers_after_start_and_body_failures() {
 async fn a_forbidden_watch_polls_the_view_and_says_so() {
     let (url, seen) = mock_pods_api().await;
     let (mut app, mut rx) = test_app();
-    app.cluster.client = mock_cluster(&url).client;
+    app.cluster.client = mock_cluster(&url).await.client;
     type_resource_query(&mut app, "pods");
     tokio::time::timeout(Duration::from_secs(5), async {
         let mut listed_a = false;

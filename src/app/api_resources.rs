@@ -192,8 +192,8 @@ impl App {
             return;
         }
         self.store.synced = false;
-        self.rediscovery_request += 1;
-        let request = self.rediscovery_request;
+        self.api_resources_request += 1;
+        let request = self.api_resources_request;
         let claim = self.claim_status("refreshing API resources…");
         let client = self.cluster.client.clone();
         let tx = self.tx.clone();

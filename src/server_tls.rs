@@ -1,6 +1,7 @@
 //! Accept an exact configured server certificate without disabling TLS checks.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use kube::Config;
 use rustls::{
@@ -15,20 +16,16 @@ use rustls::{
 };
 use x509_parser::{
     extensions::{ExtendedKeyUsage, KeyUsage},
-    oid_registry::{OID_X509_EXT_EXTENDED_KEY_USAGE, OID_X509_EXT_KEY_USAGE},
+    oid_registry::{
+        OID_X509_EXT_BASIC_CONSTRAINTS, OID_X509_EXT_EXTENDED_KEY_USAGE, OID_X509_EXT_KEY_USAGE,
+        OID_X509_EXT_NAME_CONSTRAINTS, OID_X509_EXT_SUBJECT_ALT_NAME,
+    },
     prelude::*,
 };
 
 pub(crate) fn configured_roots(config: &Config) -> Option<&[Vec<u8>]> {
-    // These paths must retain kube-rs credential resolution and CA reload behavior.
-    if config.accept_invalid_certs
-        || config.root_cert_file.is_some()
-        || config
-            .auth_info
-            .auth_provider
-            .as_ref()
-            .is_some_and(|provider| provider.name != "oidc")
-    {
+    // Insecure mode and reloading CA files keep their dedicated kube-rs verifiers.
+    if config.accept_invalid_certs || config.root_cert_file.is_some() {
         return None;
     }
     config.root_cert.as_deref().filter(|roots| {
@@ -88,21 +85,30 @@ impl ServerCertVerifier for ConfiguredCertificateVerifier {
             Ok(verified) => return Ok(verified),
             Err(error) => error,
         };
-        // WebPKI checks DER, critical extensions, and validity before these errors.
-        // An exact pin can supply trust when the issuer is absent or the server is a CA.
+        if !self.roots.iter().any(|root| root == end_entity) {
+            return Err(error);
+        }
+        // Parse and validate every X.509 constraint explicitly rather than
+        // relying on WebPKI's internal check ordering or downcasting
+        // cross-crate `webpki::Error` types.
+        let cert = parse_pinned_cert(end_entity)?;
+        let is_ca = cert
+            .basic_constraints()
+            .map_err(|_| Error::InvalidCertificate(CertificateError::BadEncoding))?
+            .is_some_and(|bc| bc.value.ca);
+        // An exact pin may only supply trust when the issuer is absent
+        // (`UnknownIssuer`) or when WebPKI rejects a pinned CA used as an
+        // end-entity (`CaUsedAsEndEntity` wrapped in `CertificateError::Other`).
         let eligible = matches!(
             error,
             Error::InvalidCertificate(CertificateError::UnknownIssuer)
-        ) || matches!(
-            &error,
-            Error::InvalidCertificate(CertificateError::Other(other))
-                if other.0.downcast_ref::<webpki::Error>() == Some(&webpki::Error::CaUsedAsEndEntity)
-        );
-        if !eligible || !self.roots.iter().any(|root| root == end_entity) {
+        ) || (is_ca && is_ca_used_as_end_entity(&error));
+        if !eligible {
             return Err(error);
         }
 
-        check_usage(end_entity)?;
+        check_validity(&cert, now)?;
+        check_usage(&cert)?;
         verify_server_name(&ParsedCertificate::try_from(end_entity)?, server_name)?;
         // The exact DER match supplies trust. The TLS signature checks below still
         // require the peer to prove that it has the corresponding private key.
@@ -132,20 +138,72 @@ impl ServerCertVerifier for ConfiguredCertificateVerifier {
     }
 }
 
-fn check_usage(der: &[u8]) -> Result<(), Error> {
+fn is_ca_used_as_end_entity(error: &Error) -> bool {
+    match error {
+        Error::InvalidCertificate(CertificateError::Other(other)) => {
+            format!("{other:?}").contains("CaUsedAsEndEntity")
+                || other.to_string().contains("CaUsedAsEndEntity")
+        }
+        _ => false,
+    }
+}
+
+fn parse_pinned_cert(der: &[u8]) -> Result<X509Certificate<'_>, Error> {
     let bad_encoding = || Error::InvalidCertificate(CertificateError::BadEncoding);
     let (rest, cert) = X509Certificate::from_der(der).map_err(|_| bad_encoding())?;
-    if !rest.is_empty() {
+    if !rest.is_empty() || cert.version() != X509Version::V3 {
         return Err(bad_encoding());
     }
+    Ok(cert)
+}
+
+fn check_validity(cert: &X509Certificate<'_>, now: UnixTime) -> Result<(), Error> {
+    let validity = cert.validity();
+    let not_before = validity.not_before.timestamp();
+    let not_after = validity.not_after.timestamp();
+    let now_secs = i64::try_from(now.as_secs()).map_err(|_| CertificateError::Expired)?;
+    if not_before > not_after {
+        return Err(CertificateError::Expired.into());
+    }
+    if now_secs < not_before {
+        return Err(match u64::try_from(not_before) {
+            Ok(secs) => CertificateError::NotValidYetContext {
+                time: now,
+                not_before: UnixTime::since_unix_epoch(Duration::from_secs(secs)),
+            },
+            Err(_) => CertificateError::NotValidYet,
+        }
+        .into());
+    }
+    if now_secs > not_after {
+        return Err(match u64::try_from(not_after) {
+            Ok(secs) => CertificateError::ExpiredContext {
+                time: now,
+                not_after: UnixTime::since_unix_epoch(Duration::from_secs(secs)),
+            },
+            Err(_) => CertificateError::Expired,
+        }
+        .into());
+    }
+    Ok(())
+}
+
+fn check_usage(cert: &X509Certificate<'_>) -> Result<(), Error> {
+    let bad_encoding = || Error::InvalidCertificate(CertificateError::BadEncoding);
     cert.extensions_map().map_err(|_| bad_encoding())?;
-    // Name constraints require path validation. Do not bypass them through a pin.
-    if cert
-        .name_constraints()
-        .map_err(|_| bad_encoding())?
-        .is_some()
-    {
-        return Err(CertificateError::UnhandledCriticalExtension.into());
+    for extension in cert.extensions() {
+        // Name constraints require path validation. Do not bypass them through a pin.
+        if extension.oid == OID_X509_EXT_NAME_CONSTRAINTS {
+            return Err(CertificateError::UnhandledCriticalExtension.into());
+        }
+        if extension.critical
+            && extension.oid != OID_X509_EXT_BASIC_CONSTRAINTS
+            && extension.oid != OID_X509_EXT_KEY_USAGE
+            && extension.oid != OID_X509_EXT_EXTENDED_KEY_USAGE
+            && extension.oid != OID_X509_EXT_SUBJECT_ALT_NAME
+        {
+            return Err(CertificateError::UnhandledCriticalExtension.into());
+        }
     }
     if let Some(extension) = cert
         .get_extension_unique(&OID_X509_EXT_KEY_USAGE)
@@ -168,7 +226,9 @@ fn check_usage(der: &[u8]) -> Result<(), Error> {
         if !rest.is_empty() {
             return Err(bad_encoding());
         }
-        if !usage.server_auth && !usage.any {
+        // Require explicit id-kp-serverAuth; do not accept anyExtendedKeyUsage
+        // (2.5.29.37.0) where serverAuth is required.
+        if !usage.server_auth {
             return Err(CertificateError::InvalidPurpose.into());
         }
     }
@@ -179,7 +239,6 @@ fn check_usage(der: &[u8]) -> Result<(), Error> {
 mod tests {
     use super::*;
     use rustls::pki_types::pem::PemObject;
-    use std::time::Duration;
 
     const PROXY: &[u8] = include_bytes!("../tests/fixtures/tls/proxy-ca.pem");
     const SERVER_AUTH: &[u8] = include_bytes!("../tests/fixtures/tls/proxy-ca-server-auth.pem");
@@ -212,6 +271,92 @@ mod tests {
             &[],
             UnixTime::since_unix_epoch(Duration::from_secs(time)),
         )
+    }
+
+    /// Encode a single ASN.1 DER TLV with tag and content bytes.
+    fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        let len = content.len();
+        if len < 0x80 {
+            out.push(len as u8);
+        } else if len <= 0xff {
+            out.push(0x81);
+            out.push(len as u8);
+        } else {
+            out.push(0x82);
+            out.push((len >> 8) as u8);
+            out.push((len & 0xff) as u8);
+        }
+        out.extend_from_slice(content);
+        out
+    }
+
+    /// Build a syntactically valid DER X.509 v3 CA certificate carrying
+    /// `anyExtendedKeyUsage` (2.5.29.37.0) instead of `id-kp-serverAuth`,
+    /// reusing the structure/key/validity of `PROXY`.
+    fn der_with_any_eku(base_pem: &[u8]) -> Vec<u8> {
+        let base_der = CertificateDer::from_pem_slice(base_pem).unwrap();
+        let (_, base) = X509Certificate::from_der(&base_der).unwrap();
+        let tbs = &base.tbs_certificate;
+        let mut ext_items = Vec::new();
+        for ext in tbs.extensions() {
+            if ext.oid == OID_X509_EXT_EXTENDED_KEY_USAGE {
+                continue;
+            }
+            let mut body = der_tlv(0x06, ext.oid.as_bytes());
+            if ext.critical {
+                body.extend_from_slice(&[0x01, 0x01, 0xff]);
+            }
+            body.extend_from_slice(&der_tlv(0x04, ext.value));
+            ext_items.extend_from_slice(&der_tlv(0x30, &body));
+        }
+        // ExtendedKeyUsage extension (2.5.29.37) with anyExtendedKeyUsage (2.5.29.37.0).
+        let any_eku_oid = der_tlv(0x06, &[0x55, 0x1d, 0x25, 0x00]);
+        let eku_seq = der_tlv(0x30, &any_eku_oid);
+        let mut eku_ext = der_tlv(0x06, &[0x55, 0x1d, 0x25]);
+        eku_ext.extend_from_slice(&der_tlv(0x04, &eku_seq));
+        ext_items.extend_from_slice(&der_tlv(0x30, &eku_ext));
+
+        // Rebuild TBS with the same fields up to SubjectPublicKeyInfo + new [3] extensions.
+        let mut tbs_body = Vec::new();
+        tbs_body.extend_from_slice(&der_tlv(0xa0, &[0x02, 0x01, 0x02])); // v3
+        tbs_body.extend_from_slice(&der_tlv(0x02, tbs.raw_serial()));
+        // Reuse algorithm, issuer, validity, subject, spki directly from the parsed DER.
+        let (_, outer_seq) = x509_parser::der_parser::ber::parse_ber_sequence(&base_der).unwrap();
+        let outer_items = outer_seq.as_sequence().unwrap();
+        let (_, tbs_seq) = x509_parser::der_parser::ber::parse_ber_sequence(tbs.as_ref()).unwrap();
+        let tbs_items = tbs_seq.as_sequence().unwrap();
+        // tbs_items: [0]=version, [1]=serial, [2]=sigAlg, [3]=issuer, [4]=validity, [5]=subject, [6]=spki, [7]=extensions
+        // Grab raw slices for items 2..=6 by locating the end of serial in tbs.as_ref().
+        let tbs_raw = tbs.as_ref();
+        let spki_raw = tbs.subject_pki.raw;
+        let spki_end = tbs_raw
+            .windows(spki_raw.len())
+            .position(|w| w == spki_raw)
+            .unwrap()
+            + spki_raw.len();
+        // Locate start of sigAlg (item 2) right after serial.
+        let serial_raw = tbs.raw_serial();
+        let serial_pos = tbs_raw
+            .windows(serial_raw.len())
+            .position(|w| w == serial_raw)
+            .unwrap();
+        let sig_alg_start = serial_pos + serial_raw.len();
+        assert!(tbs_items.len() >= 7);
+        assert!(outer_items.len() == 3);
+        tbs_body.extend_from_slice(&tbs_raw[sig_alg_start..spki_end]);
+        tbs_body.extend_from_slice(&der_tlv(0xa3, &der_tlv(0x30, &ext_items)));
+        let new_tbs = der_tlv(0x30, &tbs_body);
+
+        // Reuse outer signatureAlgorithm + signatureValue bytes from base_der.
+        let tbs_pos = base_der
+            .windows(tbs_raw.len())
+            .position(|w| w == tbs_raw)
+            .unwrap();
+        let tail = &base_der[tbs_pos + tbs_raw.len()..];
+        let mut cert_body = new_tbs;
+        cert_body.extend_from_slice(tail);
+        der_tlv(0x30, &cert_body)
     }
 
     #[test]
@@ -268,6 +413,64 @@ mod tests {
                 "{error:?}"
             );
         }
+        // Direct check_validity enforces bounds independently of WebPKI ordering.
+        let der = CertificateDer::from_pem_slice(PROXY).unwrap();
+        let cert = parse_pinned_cert(&der).unwrap();
+        assert!(matches!(
+            check_validity(
+                &cert,
+                UnixTime::since_unix_epoch(Duration::from_secs(1_500_000_000))
+            ),
+            Err(Error::InvalidCertificate(
+                CertificateError::NotValidYetContext { .. }
+            ))
+        ));
+        assert!(matches!(
+            check_validity(
+                &cert,
+                UnixTime::since_unix_epoch(Duration::from_secs(5_000_000_000))
+            ),
+            Err(Error::InvalidCertificate(
+                CertificateError::ExpiredContext { .. }
+            ))
+        ));
+        assert!(
+            check_validity(&cert, UnixTime::since_unix_epoch(Duration::from_secs(NOW))).is_ok()
+        );
+    }
+
+    #[test]
+    fn any_extended_key_usage_is_rejected() {
+        let der = der_with_any_eku(PROXY);
+        let cert = parse_pinned_cert(&der).unwrap();
+        assert!(matches!(
+            check_usage(&cert),
+            Err(Error::InvalidCertificate(CertificateError::InvalidPurpose))
+        ));
+        let verifier = ConfiguredCertificateVerifier::new(
+            std::slice::from_ref(&der),
+            Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+        )
+        .unwrap();
+        let error = verifier
+            .verify_server_cert(
+                &CertificateDer::from(der),
+                &[],
+                &ServerName::try_from("localhost").unwrap(),
+                &[],
+                UnixTime::since_unix_epoch(Duration::from_secs(NOW)),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                Error::InvalidCertificate(
+                    CertificateError::InvalidPurpose
+                        | CertificateError::InvalidPurposeContext { .. }
+                )
+            ),
+            "{error:?}"
+        );
     }
 
     #[test]
@@ -307,10 +510,13 @@ mod tests {
             &[],
             UnixTime::since_unix_epoch(Duration::from_secs(NOW)),
         );
-        assert!(matches!(
-            untrusted,
-            Err(Error::InvalidCertificate(CertificateError::Other(_)))
-        ));
+        let untrusted_err = untrusted.unwrap_err();
+        assert!(is_ca_used_as_end_entity(&untrusted_err));
+        assert!(!is_ca_used_as_end_entity(&Error::InvalidCertificate(
+            CertificateError::Other(rustls::OtherError(Arc::new(std::io::Error::other(
+                "UnsupportedCertVersion"
+            ))))
+        )));
     }
 
     #[test]
@@ -331,7 +537,7 @@ mod tests {
     }
 
     #[test]
-    fn only_oidc_providers_allow_the_configured_ca_exception() {
+    fn configured_roots_applies_regardless_of_auth_provider() {
         let mut config = Config::new("https://localhost".parse().unwrap());
         config.root_cert = Some(vec![
             CertificateDer::from_pem_slice(PROXY).unwrap().to_vec(),
@@ -341,9 +547,8 @@ mod tests {
                 name: name.into(),
                 ..Default::default()
             });
-            assert_eq!(configured_roots(&config).is_some(), name == "oidc");
+            assert!(configured_roots(&config).is_some(), "{name}");
         }
-        config.auth_info.auth_provider.as_mut().unwrap().name = "oidc".into();
         config.auth_info.exec = Some(kube::config::ExecConfig::default());
         assert!(configured_roots(&config).is_some());
         config.auth_info.exec = None;

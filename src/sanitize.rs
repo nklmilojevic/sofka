@@ -458,23 +458,9 @@ async fn client_for(
     allow_v1_client_cert: bool,
     no_tls_resumption: bool,
 ) -> Result<Client> {
-    let config = match context {
-        Some(name) => {
-            let options = kube::config::KubeConfigOptions {
-                context: Some(name.to_string()),
-                cluster: None,
-                user: None,
-            };
-            let kubeconfig = kube::config::Kubeconfig::read().context("reading kubeconfig")?;
-            crate::k8s::kubeconfig::from_custom(kubeconfig, &options)
-                .await
-                .with_context(|| format!("building config for context '{name}'"))?
-        }
-        None => crate::k8s::kubeconfig::infer()
-            .await
-            .context("loading kubeconfig")?,
-    };
-    crate::k8s::build_client(config, allow_v1_client_cert, no_tls_resumption)
+    let loaded = crate::k8s::kubeconfig::load(context)?;
+    crate::k8s::build_client(loaded.config, allow_v1_client_cert, no_tls_resumption)
+        .await
         .context("building a Kubernetes client")
 }
 

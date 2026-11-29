@@ -6,6 +6,9 @@ use super::*;
 
 /// Wait at least this long between miss-triggered discovery runs.
 pub(super) const REDISCOVERY_THROTTLE: Duration = Duration::from_secs(5);
+/// Bound each miss-triggered API discovery run so a stalled endpoint surfaces
+/// an error instead of hanging the lookup indefinitely.
+const REDISCOVERY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The lookup to run again once discovery finishes.
 pub(super) enum Retry {
@@ -50,10 +53,17 @@ impl App {
         let epoch = self.context_epoch;
         let request = self.rediscovery_request;
         tokio::spawn(async move {
-            let result = crate::k8s::rediscover(&client)
-                .await
-                .map(Box::new)
-                .map_err(|e| format!("{e:#}"));
+            let result =
+                match tokio::time::timeout(REDISCOVERY_TIMEOUT, crate::k8s::rediscover(&client))
+                    .await
+                {
+                    Ok(Ok(discovery)) => Ok(Box::new(discovery)),
+                    Ok(Err(e)) => Err(format!("{e:#}")),
+                    Err(_) => Err(format!(
+                        "API discovery timed out after {}s",
+                        REDISCOVERY_TIMEOUT.as_secs()
+                    )),
+                };
             let _ = tx
                 .send(Msg::Rediscovered {
                     epoch,
@@ -69,6 +79,7 @@ impl App {
     /// waiting lookup again if the user is still where they made it.
     pub(super) fn apply_rediscovery(&mut self, result: Result<Box<crate::k8s::Discovery>, String>) {
         let pending = self.pending_rediscovery.take();
+        let mut rediscovery_err = None;
         match result {
             Ok(discovery) => {
                 self.cluster.apply_discovery(*discovery);
@@ -86,11 +97,14 @@ impl App {
                     self.update_suggestions();
                 }
             }
-            Err(e) => crate::log_error!(
-                "cluster.rediscover.failed",
-                context = self.cluster.context,
-                error = e
-            ),
+            Err(e) => {
+                crate::log_error!(
+                    "cluster.rediscover.failed",
+                    context = self.cluster.context,
+                    error = e
+                );
+                rediscovery_err = Some(e);
+            }
         }
         // Restart the throttle so a retry that still misses reports the miss
         // instead of starting another discovery.
@@ -106,9 +120,13 @@ impl App {
             Retry::Kind { input, ns } => self.switch_kind_ns(&input, ns.as_deref()),
             Retry::Query(query) => self.apply_resource_query(query),
         }
-        // The kind may live in an API group discovery could not read; say so
-        // next to the miss rather than leave it unexplained.
-        if self.cluster.resolve(&resource).is_none()
+        if let Some(error) = rediscovery_err {
+            if self.flash.is_empty() {
+                self.flash_warn(&format!("API discovery failed: {error}"));
+            } else {
+                self.flash_warn(&format!("{}; API discovery failed: {error}", self.flash));
+            }
+        } else if self.cluster.resolve(&resource).is_none()
             && let Some(warning) = self.discovery_warning()
         {
             self.flash_warn(&format!("{}; {warning}", self.flash));

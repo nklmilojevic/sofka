@@ -88,12 +88,15 @@ async fn a_lookup_that_still_misses_shows_the_usual_error() {
     assert!(app.flash_err);
     assert_eq!(app.flash, "No resource matches 'gadgets'");
 
-    // A failed discovery reports the miss as well.
+    // A failed discovery reports the miss and surfaces the discovery error.
     app.last_rediscovery = None;
     palette(&mut app, "gadgets");
     deliver(&mut app, Err("connection refused".into()));
     assert!(app.flash_err);
-    assert_eq!(app.flash, "No resource matches 'gadgets'");
+    assert_eq!(
+        app.flash,
+        "No resource matches 'gadgets'; API discovery failed: connection refused"
+    );
 }
 
 #[tokio::test]

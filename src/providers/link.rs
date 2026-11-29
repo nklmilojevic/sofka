@@ -178,7 +178,9 @@ fn gcp_url(target: &LinkTarget, lookback_secs: i64) -> Result<String, String> {
                     if target.selector.is_empty() {
                         return Err(format!("{resource}/{} has no pod selector", target.name));
                     }
-                    query.extend(target.selector.iter().map(gcp_label_term));
+                    for requirement in &target.selector {
+                        query.push(gcp_label_term(requirement)?);
+                    }
                 }
                 _ => {
                     return Err(
@@ -199,8 +201,13 @@ fn gcp_url(target: &LinkTarget, lookback_secs: i64) -> Result<String, String> {
 
 /// A pod-selector requirement as a Cloud Logging filter term. GKE records pod
 /// label `a.b/c` as log label `k8s-pod/a_b/c`.
-fn gcp_label_term(requirement: &Requirement) -> String {
-    let field = |key: &str| format!(r#"labels."k8s-pod/{}""#, key.replace('.', "_"));
+fn gcp_label_term(requirement: &Requirement) -> Result<String, String> {
+    let field = |key: &str| {
+        format!(
+            "labels.{}",
+            quote(&format!("k8s-pod/{}", key.replace('.', "_")))
+        )
+    };
     let any = |key: &str, values: &[String]| {
         values
             .iter()
@@ -209,16 +216,36 @@ fn gcp_label_term(requirement: &Requirement) -> String {
             .join(" OR ")
     };
     match requirement {
-        Requirement::In(key, values) if values.len() == 1 => any(key, values),
-        Requirement::In(key, values) => format!("({})", any(key, values)),
-        Requirement::NotIn(key, values) => format!("NOT ({})", any(key, values)),
-        Requirement::Exists(key) => format!("{}:*", field(key)),
-        Requirement::DoesNotExist(key) => format!("NOT {}:*", field(key)),
+        Requirement::In(key, values) if values.is_empty() => Err(format!(
+            "invalid label selector: 'In' requirement for {key:?} has no values"
+        )),
+        Requirement::NotIn(key, values) if values.is_empty() => Err(format!(
+            "invalid label selector: 'NotIn' requirement for {key:?} has no values"
+        )),
+        Requirement::In(key, values) if values.len() == 1 => Ok(any(key, values)),
+        Requirement::In(key, values) => Ok(format!("({})", any(key, values))),
+        Requirement::NotIn(key, values) => Ok(format!("NOT ({})", any(key, values))),
+        Requirement::Exists(key) => Ok(format!("{}:*", field(key))),
+        Requirement::DoesNotExist(key) => Ok(format!("NOT {}:*", field(key))),
     }
 }
 
 fn quote(value: &str) -> String {
-    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// An ISO 8601 duration in the largest whole unit, e.g. `PT1H`, `P2D`.
@@ -447,6 +474,34 @@ mod tests {
             query.ends_with(r#"resource.labels.pod_name="a\"b\\c""#),
             "{query}"
         );
+    }
+
+    #[test]
+    fn gcp_label_term_escapes_keys_and_newlines_and_rejects_empty_sets() {
+        let term = gcp_label_term(&Requirement::In(
+            "bad\"key\\\nnext".into(),
+            vec!["val\nOR true\r\t\"\\".into()],
+        ))
+        .unwrap();
+        assert_eq!(
+            term,
+            r#"labels."k8s-pod/bad\"key\\\nnext"="val\nOR true\r\t\"\\""#
+        );
+        assert!(!term.contains('\n'));
+        assert!(!term.contains('\r'));
+
+        let link = LogLink::Gcp {
+            lookback_secs: 3600,
+        };
+        for req in [
+            Requirement::In("tier".into(), vec![]),
+            Requirement::NotIn("tier".into(), vec![]),
+        ] {
+            assert!(gcp_label_term(&req).is_err(), "{req:?}");
+            let mut target = gke("deployments", "web", "api");
+            target.selector = vec![req];
+            assert!(link.url(&target).is_err());
+        }
     }
 
     #[test]

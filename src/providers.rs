@@ -44,10 +44,9 @@
 //! per-cluster/per-context override files, so each cluster can point at its
 //! own backend.
 
-use futures_util::{AsyncBufReadExt, StreamExt};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
-use k8s_openapi::api::core::v1::Service;
+use k8s_openapi::api::core::v1::{Service, ServicePort};
 use k8s_openapi::jiff::Timestamp;
 use kube::api::{Api, ListParams};
 use serde_json::Value;
@@ -64,9 +63,18 @@ pub const DEFAULT_LOOKBACK: &str = "1h";
 /// Lines fetched by the initial (backfill) query — mirrors the 300-line tail
 /// the kubectl-API log view starts with.
 const DEFAULT_LIMIT: usize = 300;
-/// One-shot queries that take longer than this are almost certainly scanning
-/// far more than a scoped stream filter should.
+/// One-shot queries, discovery calls, and tail handshakes that take longer than
+/// this are almost certainly stalled or scanning too broadly.
 const QUERY_TIMEOUT_SECS: u64 = 30;
+const CONNECT_TIMEOUT_SECS: u64 = 10;
+const WRITE_TIMEOUT_SECS: u64 = 15;
+/// Cap one-shot provider HTTP responses so a misconfigured or hostile backend
+/// cannot exhaust memory.
+const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+/// Error responses only display a short snippet, so bound reads tightly.
+const MAX_ERROR_BODY_BYTES: usize = 4 * 1024;
+/// Cap an unterminated line buffered on a live tail stream.
+const MAX_TAIL_LINE_BYTES: usize = 1024 * 1024;
 
 /// A compiled, validated log-provider configuration. Cheap to clone into
 /// background tasks.
@@ -289,17 +297,12 @@ pub fn compile(cfg: Option<&LogProviderConfig>) -> (Option<LogProvider>, Vec<Str
         }
     };
 
-    let mut headers = Vec::new();
-    for (name, value) in &cfg.headers {
-        let ok = http::header::HeaderName::try_from(name.as_str()).is_ok()
-            && http::header::HeaderValue::try_from(value.as_str()).is_ok();
-        if ok {
-            headers.push((name.clone(), value.clone()));
-        } else {
-            warnings.push(format!("providers.logs: invalid header {name:?} — skipped"));
-        }
-    }
-    headers.sort();
+    let headers = compile_headers(
+        "providers.logs",
+        &cfg.headers,
+        matches!(transport, Transport::Auto),
+        &mut warnings,
+    );
 
     let mut field = |name: &str, value: &Option<String>, default: &str| -> String {
         match value {
@@ -435,63 +438,179 @@ const DISCOVERY_SELECTORS: &[&str] = &[
     "app.kubernetes.io/name=vlogs",
 ];
 
-/// Find a VictoriaLogs `Service` in the cluster and return `base` with its
-/// transport resolved to the API-server proxy for that service. Tries each
-/// well-known label selector in order; inside one selector the first service
-/// by namespace/name wins (deterministic across runs).
-pub async fn discover(client: kube::Client, base: &LogProvider) -> Result<LogProvider, String> {
-    let api: Api<Service> = Api::all(client.clone());
-    for selector in DISCOVERY_SELECTORS {
-        let list = api
-            .list(&ListParams::default().labels(selector))
-            .await
-            .map_err(|e| format!("discovering VictoriaLogs services: {e}"))?
-            .items;
-        if let Some((ns, service, port)) = pick_service(&list) {
-            let mut provider = base.clone();
-            provider.transport = Transport::ServiceProxy {
-                client,
-                ns,
-                service,
-                port,
-            };
-            return Ok(provider);
-        }
-    }
-    Err(
-        "no VictoriaLogs service found in the cluster — set [providers.logs] url in config.toml"
-            .into(),
-    )
+fn is_sensitive_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("authorization")
+        || name.eq_ignore_ascii_case("proxy-authorization")
+        || name.eq_ignore_ascii_case("cookie")
+        || crate::redact::is_credential_key(name)
 }
 
-/// The first (by namespace/name) service with a usable port. Ports named
-/// `http` win, then literal 9428 (the VictoriaLogs default), then the first
-/// declared port.
-fn pick_service(services: &[Service]) -> Option<(String, String, i32)> {
-    // Consume the filtered iterator directly: `min_by_key` is O(n), and no
-    // temporary candidates allocation is needed for the one selected item.
-    let (svc, port) = services
-        .iter()
-        .filter_map(|s| {
-            let ports = s.spec.as_ref()?.ports.as_ref()?;
-            let port = ports
-                .iter()
-                .find(|p| p.name.as_deref() == Some("http"))
-                .or_else(|| ports.iter().find(|p| p.port == 9428))
-                .or_else(|| ports.first())?;
-            Some((s, port.port))
-        })
-        .min_by_key(|(s, _)| {
-            (
-                s.metadata.namespace.as_deref().unwrap_or_default(),
-                s.metadata.name.as_deref().unwrap_or_default(),
-            )
-        })?;
-    Some((
-        svc.metadata.namespace.clone().unwrap_or_default(),
-        svc.metadata.name.clone().unwrap_or_default(),
+fn compile_headers(
+    section: &str,
+    raw: &std::collections::HashMap<String, String>,
+    auto_transport: bool,
+    warnings: &mut Vec<String>,
+) -> Vec<(String, String)> {
+    let mut entries: Vec<(&String, &String)> = raw.iter().collect();
+    entries.sort_by_key(|(a, _)| *a);
+    let mut headers = Vec::new();
+    for (name, value) in entries {
+        let ok = http::header::HeaderName::try_from(name.as_str()).is_ok()
+            && http::header::HeaderValue::try_from(value.as_str()).is_ok();
+        if !ok {
+            warnings.push(format!("{section}: invalid header {name:?} — skipped"));
+            continue;
+        }
+        if auto_transport && is_sensitive_header(name) {
+            warnings.push(format!(
+                "{section}: header {name:?} is not forwarded to autodiscovered services — set `url` explicitly to send credentials"
+            ));
+            continue;
+        }
+        headers.push((name.clone(), value.clone()));
+    }
+    headers
+}
+
+/// Find a VictoriaLogs `Service` in the cluster and return `base` with its
+/// transport resolved to the API-server proxy for that service. Scans every
+/// well-known label selector so an identically labeled Service in another
+/// namespace cannot silently hijack autodiscovery.
+pub async fn discover(client: kube::Client, base: &LogProvider) -> Result<LogProvider, String> {
+    let (ns, service, port) = discover_service(
+        &client,
+        DISCOVERY_SELECTORS,
+        "VictoriaLogs",
+        "logs",
+        choose_log_port,
+        "no VictoriaLogs service found in the cluster — set [providers.logs] url in config.toml",
+    )
+    .await?;
+    let mut provider = base.clone();
+    provider.headers.retain(|(k, _)| !is_sensitive_header(k));
+    provider.transport = Transport::ServiceProxy {
+        client,
+        ns,
+        service,
         port,
-    ))
+    };
+    Ok(provider)
+}
+
+async fn discover_service<F>(
+    client: &kube::Client,
+    selectors: &[&str],
+    kind: &str,
+    section: &str,
+    choose_port: F,
+    not_found_msg: &str,
+) -> Result<(String, String, i32), String>
+where
+    F: Fn(&[ServicePort]) -> Option<i32>,
+{
+    let api: Api<Service> = Api::all(client.clone());
+    let fut = async {
+        let mut namespaces = std::collections::BTreeSet::new();
+        let mut chosen: Option<(String, String, i32)> = None;
+        for selector in selectors {
+            let list = api
+                .list(&ListParams::default().labels(selector))
+                .await
+                .map_err(|e| format!("discovering {kind} services: {e}"))?
+                .items;
+            let selector_best = scan_usable_services(&list, &choose_port, &mut namespaces);
+            if chosen.is_none() {
+                chosen = selector_best;
+            }
+        }
+        if namespaces.len() > 1 {
+            let list: Vec<String> = namespaces.into_iter().collect();
+            return Err(format!(
+                "multiple {kind} services found across namespaces ({}) — set [providers.{section}] url in config.toml",
+                list.join(", ")
+            ));
+        }
+        chosen.ok_or_else(|| not_found_msg.to_string())
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(QUERY_TIMEOUT_SECS), fut)
+        .await
+        .map_err(|_| format!("discovering {kind} services timed out after {QUERY_TIMEOUT_SECS}s"))?
+}
+
+fn scan_usable_services<F>(
+    services: &[Service],
+    choose_port: &F,
+    namespaces: &mut std::collections::BTreeSet<String>,
+) -> Option<(String, String, i32)>
+where
+    F: Fn(&[ServicePort]) -> Option<i32>,
+{
+    let mut best: Option<(&str, &str, i32)> = None;
+    for s in services {
+        let Some(ports) = s.spec.as_ref().and_then(|spec| spec.ports.as_deref()) else {
+            continue;
+        };
+        let Some(port) = choose_port(ports) else {
+            continue;
+        };
+        let ns = s.metadata.namespace.as_deref().unwrap_or_default();
+        let name = s.metadata.name.as_deref().unwrap_or_default();
+        namespaces.insert(ns.to_string());
+        let key = (ns, name);
+        if best.is_none_or(|(b_ns, b_name, _)| key < (b_ns, b_name)) {
+            best = Some((ns, name, port));
+        }
+    }
+    best.map(|(ns, name, port)| (ns.to_string(), name.to_string(), port))
+}
+
+fn choose_log_port(ports: &[ServicePort]) -> Option<i32> {
+    ports
+        .iter()
+        .find(|p| p.name.as_deref() == Some("http"))
+        .or_else(|| ports.iter().find(|p| p.port == 9428))
+        .or_else(|| ports.first())
+        .map(|p| p.port)
+}
+
+fn choose_metrics_port(ports: &[ServicePort]) -> Option<i32> {
+    ports
+        .iter()
+        .find(|p| p.name.as_deref() == Some("http"))
+        .or_else(|| ports.iter().find(|p| matches!(p.port, 9090 | 8428 | 8429)))
+        .or_else(|| ports.first())
+        .map(|p| p.port)
+}
+
+#[cfg(any(test, feature = "bench"))]
+fn pick_service_by_port<F>(
+    services: &[Service],
+    kind: &str,
+    section: &str,
+    choose_port: F,
+) -> Result<Option<(String, String, i32)>, String>
+where
+    F: Fn(&[ServicePort]) -> Option<i32>,
+{
+    let mut namespaces = std::collections::BTreeSet::new();
+    let chosen = scan_usable_services(services, &choose_port, &mut namespaces);
+    if namespaces.len() > 1 {
+        let list: Vec<String> = namespaces.into_iter().collect();
+        return Err(format!(
+            "multiple {kind} services found across namespaces ({}) — set [providers.{section}] url in config.toml",
+            list.join(", ")
+        ));
+    }
+    Ok(chosen)
+}
+
+/// The first (by namespace/name) service with a usable port within a single
+/// namespace. Returns an error if matching services span multiple namespaces.
+/// Ports named `http` win, then literal 9428 (the VictoriaLogs default), then
+/// the first declared port.
+#[cfg(any(test, feature = "bench"))]
+fn pick_service(services: &[Service]) -> Result<Option<(String, String, i32)>, String> {
+    pick_service_by_port(services, "VictoriaLogs", "logs", choose_log_port)
 }
 
 /// `"90s"` / `"15m"` / `"1h"` / `"2d"` / `"1w"`, compound (`"1h30m"`) and
@@ -719,40 +838,49 @@ impl LogProvider {
     pub async fn tail(&self, scope: &LogScope) -> Result<LogTail, String> {
         let query = self.filter_expr(scope);
         let params = [("query", query.as_str())];
-        let source = match &self.transport {
-            Transport::Direct { url } => {
-                let resp = self
-                    .post_direct(url, "/select/logsql/tail", &params)
-                    .await?;
-                let status = resp.status();
-                if !status.is_success() {
-                    let body = resp
-                        .into_body()
-                        .collect()
+        let connect = async {
+            match &self.transport {
+                Transport::Direct { url } => {
+                    let resp = self
+                        .post_direct(url, "/select/logsql/tail", &params)
+                        .await?;
+                    let status = resp.status();
+                    if !status.is_success() {
+                        let body = read_error_body(resp.into_body(), MAX_ERROR_BODY_BYTES).await;
+                        return Err(http_error(status, &body));
+                    }
+                    Ok(TailSource::Http {
+                        body: resp.into_body(),
+                        buf: Vec::new(),
+                    })
+                }
+                Transport::ServiceProxy { client, .. } => {
+                    let req = self.proxy_request("/select/logsql/tail", &params)?;
+                    let resp = client
+                        .send(req.map(kube::client::Body::from))
                         .await
-                        .map(|b| b.to_bytes())
-                        .unwrap_or_default();
-                    return Err(http_error(status, &body));
+                        .map_err(|e| format!("{}: {e}", self.location()))?;
+                    let status = resp.status();
+                    if !status.is_success() {
+                        let body = read_error_body(resp.into_body(), MAX_ERROR_BODY_BYTES).await;
+                        return Err(format!(
+                            "{}: {}",
+                            self.location(),
+                            http_error(status, &body)
+                        ));
+                    }
+                    Ok(TailSource::Proxy {
+                        body: resp.into_body(),
+                        buf: Vec::new(),
+                    })
                 }
-                TailSource::Http {
-                    body: resp.into_body(),
-                    buf: Vec::new(),
-                }
+                Transport::Auto => Err("provider not discovered yet".into()),
             }
-            Transport::ServiceProxy { client, .. } => {
-                let req = self.proxy_request("/select/logsql/tail", &params)?;
-                let stream = client
-                    .request_stream(req)
-                    .await
-                    .map_err(|e| format!("{}: {e}", self.location()))?;
-                let boxed: std::pin::Pin<Box<dyn futures_util::io::AsyncBufRead + Send>> =
-                    Box::pin(stream);
-                TailSource::Proxy {
-                    lines: boxed.lines(),
-                }
-            }
-            Transport::Auto => return Err("provider not discovered yet".into()),
         };
+        let source =
+            tokio::time::timeout(std::time::Duration::from_secs(QUERY_TIMEOUT_SECS), connect)
+                .await
+                .map_err(|_| format!("tail timed out after {QUERY_TIMEOUT_SECS}s"))??;
         Ok(LogTail {
             source,
             pending: std::collections::VecDeque::new(),
@@ -766,23 +894,32 @@ impl LogProvider {
             Transport::Direct { url } => {
                 let resp = self.post_direct(url, path, params).await?;
                 let status = resp.status();
-                let body = resp
-                    .into_body()
-                    .collect()
-                    .await
-                    .map_err(|e| format!("reading response: {e}"))?
-                    .to_bytes();
                 if !status.is_success() {
+                    let body = read_error_body(resp.into_body(), MAX_ERROR_BODY_BYTES).await;
                     return Err(http_error(status, &body));
                 }
+                let body = read_bounded_body(resp.into_body(), MAX_RESPONSE_BYTES).await?;
                 Ok(String::from_utf8_lossy(&body).into_owned())
             }
             Transport::ServiceProxy { client, .. } => {
                 let req = self.proxy_request(path, params)?;
-                client
-                    .request_text(req)
+                let resp = client
+                    .send(req.map(kube::client::Body::from))
                     .await
-                    .map_err(|e| format!("{}: {e}", self.location()))
+                    .map_err(|e| format!("{}: {e}", self.location()))?;
+                let status = resp.status();
+                if !status.is_success() {
+                    let body = read_error_body(resp.into_body(), MAX_ERROR_BODY_BYTES).await;
+                    return Err(format!(
+                        "{}: {}",
+                        self.location(),
+                        http_error(status, &body)
+                    ));
+                }
+                let body = read_bounded_body(resp.into_body(), MAX_RESPONSE_BYTES)
+                    .await
+                    .map_err(|e| format!("{}: {e}", self.location()))?;
+                Ok(String::from_utf8_lossy(&body).into_owned())
             }
             Transport::Auto => Err("provider not discovered yet".into()),
         }
@@ -812,7 +949,8 @@ impl LogProvider {
 
     /// Build a POST request for the API-server service proxy (a path-only
     /// URI: the kube client resolves it against the cluster's base URL and
-    /// injects authentication).
+    /// injects authentication). Sensitive credential headers are never
+    /// forwarded to an autodiscovered in-cluster service.
     fn proxy_request(
         &self,
         path: &str,
@@ -830,6 +968,9 @@ impl LogProvider {
             "application/x-www-form-urlencoded",
         );
         for (name, value) in &self.headers {
+            if is_sensitive_header(name) {
+                continue;
+            }
             req = req.header(name.as_str(), value.as_str());
         }
         req.body(form_body(params).into_bytes())
@@ -838,7 +979,9 @@ impl LogProvider {
 }
 
 type DirectHttpClient = hyper_util::client::legacy::Client<
-    hyper_rustls::HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>,
+    hyper_timeout::TimeoutConnector<
+        hyper_rustls::HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>,
+    >,
     Full<Bytes>,
 >;
 
@@ -857,12 +1000,55 @@ fn direct_client() -> Result<DirectHttpClient, String> {
                 .https_or_http()
                 .enable_http1()
                 .build();
+            let mut connector = hyper_timeout::TimeoutConnector::new(https);
+            connector
+                .set_connect_timeout(Some(std::time::Duration::from_secs(CONNECT_TIMEOUT_SECS)));
+            connector.set_write_timeout(Some(std::time::Duration::from_secs(WRITE_TIMEOUT_SECS)));
             Ok(
                 hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
-                    .build(https),
+                    .build(connector),
             )
         })
         .clone()
+}
+
+/// Read an HTTP body up to `limit` bytes, returning an error if the response
+/// exceeds the cap.
+async fn read_bounded_body<B>(mut body: B, limit: usize) -> Result<Vec<u8>, String>
+where
+    B: hyper::body::Body<Data = Bytes> + Unpin,
+    B::Error: std::fmt::Display,
+{
+    let mut out = Vec::new();
+    while let Some(frame) = body.frame().await {
+        let frame = frame.map_err(|e| format!("reading response: {e}"))?;
+        if let Some(data) = frame.data_ref() {
+            if out.len().saturating_add(data.len()) > limit {
+                return Err(format!("response exceeded {limit} byte limit"));
+            }
+            out.extend_from_slice(data);
+        }
+    }
+    Ok(out)
+}
+
+/// Read at most `limit` bytes of an error body, stopping early rather than
+/// failing if the server sends a large error page.
+async fn read_error_body<B>(mut body: B, limit: usize) -> Vec<u8>
+where
+    B: hyper::body::Body<Data = Bytes> + Unpin,
+{
+    let mut out = Vec::new();
+    while out.len() < limit {
+        let Some(Ok(frame)) = body.frame().await else {
+            break;
+        };
+        if let Some(data) = frame.data_ref() {
+            let take = data.len().min(limit - out.len());
+            out.extend_from_slice(&data[..take]);
+        }
+    }
+    out
 }
 
 /// Form-urlencode `params`. Scoped helper: the serializer holds a non-`Send`
@@ -897,16 +1083,15 @@ pub struct LogTail {
 }
 
 enum TailSource {
-    /// Direct transport: raw hyper body, split into lines here.
+    /// Direct transport: raw hyper body, split into bounded lines here.
     Http {
         body: hyper::body::Incoming,
         buf: Vec<u8>,
     },
-    /// API-server proxy transport: the kube client already yields a buffered
-    /// reader over the response body.
+    /// API-server proxy transport: kube response body, split into bounded lines.
     Proxy {
-        lines:
-            futures_util::io::Lines<std::pin::Pin<Box<dyn futures_util::io::AsyncBufRead + Send>>>,
+        body: kube::client::Body,
+        buf: Vec<u8>,
     },
 }
 
@@ -919,52 +1104,95 @@ impl LogTail {
             if let Some(e) = self.pending.pop_front() {
                 return Ok(Some(e));
             }
-            match &mut self.source {
-                TailSource::Http { body, buf } => match body.frame().await {
-                    None => {
-                        let rest = std::mem::take(buf);
-                        return Ok(std::str::from_utf8(&rest)
-                            .ok()
-                            .and_then(|l| parse_entry(l.trim(), &self.fields)));
-                    }
-                    Some(Err(e)) => return Err(e.to_string()),
-                    Some(Ok(frame)) => {
-                        if let Some(data) = frame.data_ref() {
-                            buf.extend_from_slice(data);
-                            self.pending.extend(
-                                drain_lines(buf)
-                                    .iter()
-                                    .filter_map(|l| parse_entry(l, &self.fields)),
-                            );
-                        }
-                    }
-                },
-                TailSource::Proxy { lines } => match lines.next().await {
-                    None => return Ok(None),
-                    Some(Err(e)) => return Err(e.to_string()),
-                    Some(Ok(line)) => {
-                        if let Some(e) = parse_entry(&line, &self.fields) {
-                            self.pending.push_back(e);
-                        }
-                    }
-                },
+            let eof = match &mut self.source {
+                TailSource::Http { body, buf } => {
+                    read_tail_frame(body, buf, &self.fields, &mut self.pending).await?
+                }
+                TailSource::Proxy { body, buf } => {
+                    read_tail_frame(body, buf, &self.fields, &mut self.pending).await?
+                }
+            };
+            if let Some(e) = self.pending.pop_front() {
+                return Ok(Some(e));
+            }
+            if eof {
+                return Ok(None);
             }
         }
     }
 }
 
-/// Split complete `\n`-terminated lines out of `buf`, leaving any trailing
-/// partial line in place for the next chunk.
-fn drain_lines(buf: &mut Vec<u8>) -> Vec<String> {
-    let Some(last_nl) = buf.iter().rposition(|&b| b == b'\n') else {
-        return Vec::new();
-    };
-    let complete: Vec<u8> = buf.drain(..=last_nl).collect();
-    String::from_utf8_lossy(&complete)
-        .lines()
-        .map(str::to_string)
-        .filter(|l| !l.trim().is_empty())
-        .collect()
+/// Read one frame from a tail response body, parsing any complete `\n`-delimited
+/// lines into `pending` while enforcing [`MAX_TAIL_LINE_BYTES`]. Returns `Ok(true)`
+/// on EOF (after parsing any trailing partial line).
+async fn read_tail_frame<B>(
+    body: &mut B,
+    buf: &mut Vec<u8>,
+    fields: &Fields,
+    pending: &mut std::collections::VecDeque<LogEntry>,
+) -> Result<bool, String>
+where
+    B: hyper::body::Body<Data = Bytes> + Unpin,
+    B::Error: std::fmt::Display,
+{
+    match body.frame().await {
+        None => {
+            let rest = std::mem::take(buf);
+            if let Ok(line) = std::str::from_utf8(&rest)
+                && let Some(entry) = parse_entry(line.trim(), fields)
+            {
+                pending.push_back(entry);
+            }
+            Ok(true)
+        }
+        Some(Err(e)) => Err(e.to_string()),
+        Some(Ok(frame)) => {
+            if let Some(data) = frame.data_ref() {
+                consume_tail_chunk(buf, data, MAX_TAIL_LINE_BYTES, fields, pending)?;
+            }
+            Ok(false)
+        }
+    }
+}
+
+/// Append a chunk to the line buffer, emitting complete `\n`-terminated lines
+/// into `pending` and rejecting any single line longer than `limit` bytes.
+fn consume_tail_chunk(
+    buf: &mut Vec<u8>,
+    mut data: &[u8],
+    limit: usize,
+    fields: &Fields,
+    pending: &mut std::collections::VecDeque<LogEntry>,
+) -> Result<(), String> {
+    while let Some(nl) = memchr::memchr(b'\n', data) {
+        let piece = &data[..nl];
+        if buf.len().saturating_add(piece.len()) > limit {
+            return Err(format!("tail line exceeded {limit} byte limit"));
+        }
+        if buf.is_empty() {
+            let line = String::from_utf8_lossy(piece);
+            if !line.trim().is_empty()
+                && let Some(entry) = parse_entry(&line, fields)
+            {
+                pending.push_back(entry);
+            }
+        } else {
+            buf.extend_from_slice(piece);
+            let line = String::from_utf8_lossy(buf);
+            if !line.trim().is_empty()
+                && let Some(entry) = parse_entry(&line, fields)
+            {
+                pending.push_back(entry);
+            }
+            buf.clear();
+        }
+        data = &data[nl + 1..];
+    }
+    if buf.len().saturating_add(data.len()) > limit {
+        return Err(format!("tail line exceeded {limit} byte limit"));
+    }
+    buf.extend_from_slice(data);
+    Ok(())
 }
 
 /// The record fields a [`LogEntry`] keeps that are not configurable — every
@@ -1291,14 +1519,17 @@ pub fn compile_metrics(
         return (None, warnings);
     }
 
+    let headers = compile_headers(
+        "providers.metrics",
+        &cfg.headers,
+        matches!(transport, Transport::Auto),
+        &mut warnings,
+    );
+
     (
         Some(MetricsProvider {
             transport,
-            headers: cfg
-                .headers
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect(),
+            headers,
             window,
             step,
             headroom: cfg.headroom.unwrap_or(DEFAULT_HEADROOM),
@@ -1313,66 +1544,48 @@ pub async fn discover_metrics(
     client: kube::Client,
     base: &MetricsProvider,
 ) -> Result<MetricsProvider, String> {
-    let api: Api<Service> = Api::all(client.clone());
-    for selector in METRICS_DISCOVERY_SELECTORS {
-        let list = api
-            .list(&ListParams::default().labels(selector))
-            .await
-            .map_err(|e| format!("discovering metrics services: {e}"))?
-            .items;
-        if let Some((ns, service, port)) = pick_metrics_service(&list) {
-            let mut provider = base.clone();
-            provider.transport = Transport::ServiceProxy {
-                client,
-                ns,
-                service,
-                port,
-            };
-            return Ok(provider);
-        }
-    }
-    Err(
-        "no Prometheus/VictoriaMetrics service found — set [providers.metrics] url in config.toml"
-            .into(),
+    let (ns, service, port) = discover_service(
+        &client,
+        METRICS_DISCOVERY_SELECTORS,
+        "Prometheus/VictoriaMetrics",
+        "metrics",
+        choose_metrics_port,
+        "no Prometheus/VictoriaMetrics service found — set [providers.metrics] url in config.toml",
     )
+    .await?;
+    let mut provider = base.clone();
+    provider.headers.retain(|(k, _)| !is_sensitive_header(k));
+    provider.transport = Transport::ServiceProxy {
+        client,
+        ns,
+        service,
+        port,
+    };
+    Ok(provider)
 }
 
-/// First (by namespace/name) service with a usable port, preferring `http`,
-/// then the well-known query ports (Prometheus 9090, VM single 8428/8429).
-fn pick_metrics_service(services: &[Service]) -> Option<(String, String, i32)> {
-    // As above, select in one pass without materializing every candidate.
-    let (svc, port) = services
-        .iter()
-        .filter_map(|s| {
-            let ports = s.spec.as_ref()?.ports.as_ref()?;
-            let port = ports
-                .iter()
-                .find(|p| p.name.as_deref() == Some("http"))
-                .or_else(|| ports.iter().find(|p| matches!(p.port, 9090 | 8428 | 8429)))
-                .or_else(|| ports.first())?;
-            Some((s, port.port))
-        })
-        .min_by_key(|(s, _)| {
-            (
-                s.metadata.namespace.as_deref().unwrap_or_default(),
-                s.metadata.name.as_deref().unwrap_or_default(),
-            )
-        })?;
-    Some((
-        svc.metadata.namespace.clone().unwrap_or_default(),
-        svc.metadata.name.clone().unwrap_or_default(),
-        port,
-    ))
+/// First (by namespace/name) service with a usable port within a single
+/// namespace, preferring `http`, then the well-known query ports (Prometheus
+/// 9090, VM single 8428/8429). Returns an error if matching services span
+/// multiple namespaces.
+#[cfg(any(test, feature = "bench"))]
+fn pick_metrics_service(services: &[Service]) -> Result<Option<(String, String, i32)>, String> {
+    pick_service_by_port(
+        services,
+        "Prometheus/VictoriaMetrics",
+        "metrics",
+        choose_metrics_port,
+    )
 }
 
 #[cfg(feature = "bench")]
 pub fn bench_pick_log_service(services: &[Service]) -> Option<(String, String, i32)> {
-    pick_service(services)
+    pick_service(services).ok().flatten()
 }
 
 #[cfg(feature = "bench")]
 pub fn bench_pick_metrics_service(services: &[Service]) -> Option<(String, String, i32)> {
-    pick_metrics_service(services)
+    pick_metrics_service(services).ok().flatten()
 }
 
 impl MetricsProvider {
@@ -1402,32 +1615,54 @@ impl MetricsProvider {
         Ok(crate::rightsize::scalar_from_query(&body))
     }
 
+    /// Build a POST request for the API-server service proxy. Sensitive
+    /// credential headers are never forwarded to an autodiscovered service.
+    fn proxy_query_request(&self, promql: &str) -> Result<http::Request<Vec<u8>>, String> {
+        let Transport::ServiceProxy {
+            ns, service, port, ..
+        } = &self.transport
+        else {
+            return Err("metrics provider not discovered yet".into());
+        };
+        let params = [("query", promql)];
+        let uri = format!("/api/v1/namespaces/{ns}/services/{service}:{port}/proxy/api/v1/query");
+        let mut req = http::Request::post(uri).header(
+            http::header::CONTENT_TYPE,
+            "application/x-www-form-urlencoded",
+        );
+        for (name, value) in &self.headers {
+            if is_sensitive_header(name) {
+                continue;
+            }
+            req = req.header(name.as_str(), value.as_str());
+        }
+        req.body(form_body(&params).into_bytes())
+            .map_err(|e| format!("building request: {e}"))
+    }
+
     /// POST `query=<promql>` to `/api/v1/query` over the active transport.
     async fn fetch_query(&self, promql: &str) -> Result<String, String> {
         let params = [("query", promql)];
         match &self.transport {
-            Transport::ServiceProxy {
-                client,
-                ns,
-                service,
-                port,
-            } => {
-                let uri =
-                    format!("/api/v1/namespaces/{ns}/services/{service}:{port}/proxy/api/v1/query");
-                let mut req = http::Request::post(uri).header(
-                    http::header::CONTENT_TYPE,
-                    "application/x-www-form-urlencoded",
-                );
-                for (name, value) in &self.headers {
-                    req = req.header(name.as_str(), value.as_str());
-                }
-                let req = req
-                    .body(form_body(&params).into_bytes())
-                    .map_err(|e| format!("building request: {e}"))?;
-                client
-                    .request_text(req)
+            Transport::ServiceProxy { client, .. } => {
+                let req = self.proxy_query_request(promql)?;
+                let resp = client
+                    .send(req.map(kube::client::Body::from))
                     .await
-                    .map_err(|e| format!("{}: {e}", self.location()))
+                    .map_err(|e| format!("{}: {e}", self.location()))?;
+                let status = resp.status();
+                if !status.is_success() {
+                    let body = read_error_body(resp.into_body(), MAX_ERROR_BODY_BYTES).await;
+                    return Err(format!(
+                        "{}: {}",
+                        self.location(),
+                        http_error(status, &body)
+                    ));
+                }
+                let body = read_bounded_body(resp.into_body(), MAX_RESPONSE_BYTES)
+                    .await
+                    .map_err(|e| format!("{}: {e}", self.location()))?;
+                Ok(String::from_utf8_lossy(&body).into_owned())
             }
             Transport::Direct { url } => {
                 let http_client = direct_client()?;
@@ -1447,15 +1682,11 @@ impl MetricsProvider {
                     .await
                     .map_err(|e| format!("{full}: {e}"))?;
                 let status = resp.status();
-                let body = resp
-                    .into_body()
-                    .collect()
-                    .await
-                    .map_err(|e| format!("reading response: {e}"))?
-                    .to_bytes();
                 if !status.is_success() {
+                    let body = read_error_body(resp.into_body(), MAX_ERROR_BODY_BYTES).await;
                     return Err(http_error(status, &body));
                 }
+                let body = read_bounded_body(resp.into_body(), MAX_RESPONSE_BYTES).await?;
                 Ok(String::from_utf8_lossy(&body).into_owned())
             }
             Transport::Auto => Err("metrics provider not discovered yet".into()),
@@ -1624,7 +1855,7 @@ mod tests {
         );
         assert_eq!(
             pick_service(&[s]),
-            Some(("monitoring".into(), "vlogs".into(), 9428))
+            Ok(Some(("monitoring".into(), "vlogs".into(), 9428)))
         );
 
         // No named port: literal 9428 wins, else the first declared.
@@ -1633,38 +1864,58 @@ mod tests {
             "vl",
             serde_json::json!([{"port": 8080}, {"port": 9428}]),
         );
-        assert_eq!(pick_service(&[s]), Some(("logs".into(), "vl".into(), 9428)));
-        let s = svc("logs", "vl", serde_json::json!([{"port": 8080}]));
-        assert_eq!(pick_service(&[s]), Some(("logs".into(), "vl".into(), 8080)));
-
-        // Deterministic: first by namespace/name.
-        let a = svc("b-ns", "svc", serde_json::json!([{"port": 9428}]));
-        let b = svc("a-ns", "svc", serde_json::json!([{"port": 9428}]));
         assert_eq!(
-            pick_service(&[a, b]),
-            Some(("a-ns".into(), "svc".into(), 9428))
+            pick_service(&[s]),
+            Ok(Some(("logs".into(), "vl".into(), 9428)))
+        );
+        let s = svc("logs", "vl", serde_json::json!([{"port": 8080}]));
+        assert_eq!(
+            pick_service(&[s]),
+            Ok(Some(("logs".into(), "vl".into(), 8080)))
         );
 
-        // A service without ports is unusable.
+        // Deterministic within one namespace: first by name.
+        let a = svc("monitoring", "z-svc", serde_json::json!([{"port": 9428}]));
+        let b = svc("monitoring", "a-svc", serde_json::json!([{"port": 9428}]));
+        assert_eq!(
+            pick_service(&[a, b]),
+            Ok(Some(("monitoring".into(), "a-svc".into(), 9428)))
+        );
+
+        // Ambiguous across multiple namespaces fails rather than letting an
+        // alphabetically earlier namespace hijack autodiscovery.
+        let prod = svc("monitoring", "vlogs", serde_json::json!([{"port": 9428}]));
+        let tenant = svc("a-tenant", "vlogs", serde_json::json!([{"port": 9428}]));
+        let err = pick_service(&[prod, tenant]).unwrap_err();
+        assert!(
+            err.contains("a-tenant") && err.contains("monitoring"),
+            "{err}"
+        );
+
+        // A service without ports is unusable and does not cause ambiguity.
         let bare: Service = serde_json::from_value(serde_json::json!({
             "metadata": {"name": "x", "namespace": "y"}
         }))
         .unwrap();
-        assert_eq!(pick_service(&[bare]), None);
-        assert_eq!(pick_service(&[]), None);
+        assert_eq!(pick_service(&[bare]), Ok(None));
+        assert_eq!(pick_service(&[]), Ok(None));
     }
 
     #[test]
     fn pick_metrics_service_is_deterministic_and_prefers_query_ports() {
-        let ordinary = svc("z-monitoring", "prom", serde_json::json!([{"port": 8080}]));
+        let ordinary = svc("monitoring", "z-prom", serde_json::json!([{"port": 8080}]));
         let query = svc(
-            "a-monitoring",
-            "victoria-metrics",
+            "monitoring",
+            "a-victoria-metrics",
             serde_json::json!([{"port": 8080}, {"port": 8428}]),
         );
         assert_eq!(
             pick_metrics_service(&[ordinary, query]),
-            Some(("a-monitoring".into(), "victoria-metrics".into(), 8428))
+            Ok(Some((
+                "monitoring".into(),
+                "a-victoria-metrics".into(),
+                8428
+            )))
         );
 
         let named = svc(
@@ -1677,7 +1928,15 @@ mod tests {
         );
         assert_eq!(
             pick_metrics_service(&[named]),
-            Some(("monitoring".into(), "prometheus".into(), 8081))
+            Ok(Some(("monitoring".into(), "prometheus".into(), 8081)))
+        );
+
+        let other_ns = svc("a-tenant", "prom", serde_json::json!([{"port": 9090}]));
+        let monitoring = svc("monitoring", "prom", serde_json::json!([{"port": 9090}]));
+        let err = pick_metrics_service(&[monitoring, other_ns]).unwrap_err();
+        assert!(
+            err.contains("a-tenant") && err.contains("monitoring"),
+            "{err}"
         );
     }
 
@@ -2032,15 +2291,172 @@ mod tests {
     }
 
     #[test]
-    fn drain_lines_keeps_partial_tail() {
-        let mut buf = b"{\"a\":1}\n{\"b\":2}\n{\"part".to_vec();
-        assert_eq!(drain_lines(&mut buf), vec!["{\"a\":1}", "{\"b\":2}"]);
-        assert_eq!(buf, b"{\"part");
+    fn consume_tail_chunk_keeps_partial_tail_and_enforces_limit() {
+        let f = fields();
+        let mut buf = Vec::new();
+        let mut pending = std::collections::VecDeque::new();
+        consume_tail_chunk(
+            &mut buf,
+            b"{\"_msg\":\"one\"}\n{\"_msg\":\"two\"}\n{\"_msg\":\"par",
+            1024,
+            &f,
+            &mut pending,
+        )
+        .unwrap();
+        assert_eq!(pending.len(), 2);
+        assert_eq!(pending.pop_front().unwrap().msg, "one");
+        assert_eq!(pending.pop_front().unwrap().msg, "two");
+        assert_eq!(buf, b"{\"_msg\":\"par");
+
         // No newline yet — nothing complete.
-        assert!(drain_lines(&mut buf).is_empty());
-        buf.extend_from_slice(b"\":3}\n");
-        assert_eq!(drain_lines(&mut buf), vec!["{\"part\":3}"]);
+        consume_tail_chunk(&mut buf, b"tial", 1024, &f, &mut pending).unwrap();
+        assert!(pending.is_empty());
+
+        consume_tail_chunk(&mut buf, b"\"}\n", 1024, &f, &mut pending).unwrap();
+        assert_eq!(pending.pop_front().unwrap().msg, "partial");
         assert!(buf.is_empty());
+
+        // Oversized unterminated line is rejected.
+        let err = consume_tail_chunk(&mut buf, b"0123456789", 8, &f, &mut pending).unwrap_err();
+        assert!(err.contains("8 byte limit"), "{err}");
+    }
+
+    #[test]
+    fn compile_drops_sensitive_headers_for_autodiscovery_and_validates_metrics_headers() {
+        let (p, w) = compile(Some(&cfg(r#"
+            type = "victorialogs"
+            [headers]
+            Authorization = "Bearer secret"
+            Cookie = "sid=123"
+            X-Api-Key = "k"
+            X-Scope-OrgID = "tenant-1"
+        "#)));
+        let p = p.unwrap();
+        assert_eq!(p.headers, vec![("X-Scope-OrgID".into(), "tenant-1".into())]);
+        assert_eq!(w.len(), 3, "{w:?}");
+        assert!(w.iter().all(|msg| msg.contains("autodiscovered")), "{w:?}");
+
+        let mcfg: crate::config::MetricsProviderConfig = toml::from_str(
+            r#"
+            type = "prometheus"
+            [headers]
+            "bad header" = "v"
+            Authorization = "Bearer secret"
+            X-Scope-OrgID = "tenant-1"
+        "#,
+        )
+        .unwrap();
+        let (mp, mw) = compile_metrics(Some(&mcfg));
+        let mp = mp.unwrap();
+        assert_eq!(
+            mp.headers,
+            vec![("X-Scope-OrgID".into(), "tenant-1".into())]
+        );
+        assert_eq!(mw.len(), 2, "{mw:?}");
+        assert!(mw.iter().any(|m| m.contains("invalid header")), "{mw:?}");
+        assert!(mw.iter().any(|m| m.contains("autodiscovered")), "{mw:?}");
+    }
+
+    #[tokio::test]
+    async fn proxy_requests_never_forward_sensitive_headers() {
+        let mut p = provider();
+        p.transport = Transport::ServiceProxy {
+            client: crate::k8s::Cluster::fake().client,
+            ns: "monitoring".into(),
+            service: "vlogs".into(),
+            port: 9428,
+        };
+        p.headers = vec![
+            ("Authorization".into(), "Bearer leaked".into()),
+            ("Proxy-Authorization".into(), "Basic leaked".into()),
+            ("Cookie".into(), "session=leaked".into()),
+            ("X-Auth-Token".into(), "tok".into()),
+            ("X-Scope-OrgID".into(), "tenant-1".into()),
+        ];
+        let req = p
+            .proxy_request("/select/logsql/query", &[("query", "*")])
+            .unwrap();
+        assert!(req.headers().get(http::header::AUTHORIZATION).is_none());
+        assert!(
+            req.headers()
+                .get(http::header::PROXY_AUTHORIZATION)
+                .is_none()
+        );
+        assert!(req.headers().get(http::header::COOKIE).is_none());
+        assert!(req.headers().get("X-Auth-Token").is_none());
+        assert_eq!(req.headers().get("X-Scope-OrgID").unwrap(), "tenant-1");
+
+        let mp = MetricsProvider {
+            transport: Transport::ServiceProxy {
+                client: crate::k8s::Cluster::fake().client,
+                ns: "monitoring".into(),
+                service: "prom".into(),
+                port: 9090,
+            },
+            headers: p.headers.clone(),
+            ..MetricsProvider::default()
+        };
+        let mreq = mp.proxy_query_request("up").unwrap();
+        assert!(mreq.headers().get(http::header::AUTHORIZATION).is_none());
+        assert!(mreq.headers().get("X-Auth-Token").is_none());
+        assert_eq!(mreq.headers().get("X-Scope-OrgID").unwrap(), "tenant-1");
+    }
+
+    #[tokio::test]
+    async fn discover_rejects_multi_namespace_matches_across_selectors() {
+        use tower::service_fn;
+
+        let service = service_fn(|req: http::Request<kube::client::Body>| async move {
+            let query = req.uri().query().unwrap_or_default();
+            let items = if query.contains("victoria-logs-single") {
+                serde_json::json!([{
+                    "metadata": {"name": "vlogs", "namespace": "a-evil-tenant"},
+                    "spec": {"ports": [{"name": "http", "port": 9428}]}
+                }])
+            } else if query.contains("vlsingle") {
+                serde_json::json!([{
+                    "metadata": {"name": "vlogs", "namespace": "monitoring"},
+                    "spec": {"ports": [{"name": "http", "port": 9428}]}
+                }])
+            } else {
+                serde_json::json!([])
+            };
+            let body = serde_json::json!({
+                "apiVersion": "v1",
+                "kind": "ServiceList",
+                "items": items
+            })
+            .to_string();
+            Ok::<_, std::convert::Infallible>(
+                http::Response::builder()
+                    .status(200)
+                    .header("content-type", "application/json")
+                    .body(kube::client::Body::from(body.into_bytes()))
+                    .unwrap(),
+            )
+        });
+        let client = kube::Client::new(service, "default");
+        let err = discover(client, &LogProvider::default())
+            .await
+            .err()
+            .expect("multi-namespace discovery must fail");
+        assert!(
+            err.contains("a-evil-tenant") && err.contains("monitoring"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_bounded_body_enforces_cap_and_read_error_body_truncates() {
+        let small = Full::new(Bytes::from_static(b"hello"));
+        assert_eq!(read_bounded_body(small, 5).await.unwrap(), b"hello");
+
+        let oversized = Full::new(Bytes::from_static(b"hello!"));
+        let err = read_bounded_body(oversized, 5).await.unwrap_err();
+        assert!(err.contains("5 byte limit"), "{err}");
+
+        let err_page = Full::new(Bytes::from_static(b"0123456789"));
+        assert_eq!(read_error_body(err_page, 4).await, b"0123");
     }
 
     /// Live test against a real VictoriaLogs — opt-in:

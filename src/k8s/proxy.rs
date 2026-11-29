@@ -1,38 +1,31 @@
 use std::net::IpAddr;
 
 use http::Uri;
-use kube::{Config, config::Kubeconfig};
+use kube::{Config, config::KubeconfigError};
 
-/// kube-rs parses `NO_PROXY` while it loads a kubeconfig and refuses the
-/// whole config over one entry it cannot read, such as the empty entry a
-/// trailing comma leaves. Rewrite each variable to the entries kube-rs
-/// accepts, and return a warning for each variable that lost a non-empty entry.
+/// Inspect `NO_PROXY` / `no_proxy` without mutating the process environment
+/// and return a warning for each active variable that contains non-empty
+/// entries we cannot match as a host, IP address, or CIDR range.
 ///
-/// # Safety
-///
-/// Modifies the process environment, so no other thread may be running.
-pub(super) unsafe fn sanitize_env() -> Vec<String> {
+/// Empty entries (such as a trailing comma) are silently ignored when matching
+/// and do not warn.
+pub(super) fn check_env() -> Vec<String> {
+    check_env_with(|name| std::env::var(name).ok())
+}
+
+fn check_env_with(env: impl Fn(&str) -> Option<String>) -> Vec<String> {
     let mut warnings = Vec::new();
     for name in ["NO_PROXY", "no_proxy"] {
-        let Ok(value) = std::env::var(name) else {
+        let Some(value) = env(name) else {
             continue;
         };
-        let Some((clean, dropped)) = sanitize(&value) else {
-            continue;
-        };
+        let dropped = count_unrecognized(&value);
         if dropped > 0 {
             warnings.push(dropped_warning(name, dropped));
         }
-        let unset = clean.is_none();
-        // SAFETY: the caller guarantees no other thread is running.
-        match clean {
-            Some(clean) => unsafe { std::env::set_var(name, clean) },
-            None => unsafe { std::env::remove_var(name) },
-        }
-        // A non-blank NO_PROXY hides no_proxy. When none of its entries are
-        // usable, unset both, so no_proxy does not start to apply.
-        if name == "NO_PROXY" && unset && !value.trim().is_empty() {
-            unsafe { std::env::remove_var("no_proxy") };
+        // A non-blank NO_PROXY hides no_proxy, so do not also warn about an
+        // inactive lowercase value.
+        if name == "NO_PROXY" && !value.trim().is_empty() {
             break;
         }
     }
@@ -50,88 +43,74 @@ fn dropped_warning(name: &str, dropped: usize) -> String {
     format!("{name}: ignoring {dropped} {entries} that {are} not a host, IP address or CIDR range")
 }
 
-/// `None` when kube-rs accepts `value` as it is. Otherwise the replacement
-/// value (`None` inside to unset the variable) and how many non-empty
-/// entries were dropped.
-fn sanitize(value: &str) -> Option<(Option<String>, usize)> {
-    // kube-rs skips an empty variable and reads a lone `*` as a wildcard.
+fn count_unrecognized(value: &str) -> usize {
     if value.is_empty() || value.trim() == "*" {
-        return None;
+        return 0;
     }
-    if value.split(',').map(str::trim).all(kube_accepts) {
-        return None;
-    }
-    let mut kept = Vec::new();
-    let mut dropped = 0;
-    let mut wildcard = false;
-    for entry in value.split(',').map(str::trim) {
-        if entry == "*" {
-            wildcard = true;
-        } else if kube_accepts(entry) {
-            kept.push(entry);
-        } else if !entry.is_empty() {
-            dropped += 1;
-        }
-    }
-    // kube-rs only reads `*` as the whole value, and it excludes everything.
-    let clean = if wildcard {
-        Some("*".to_owned())
-    } else {
-        (!kept.is_empty()).then(|| kept.join(","))
-    };
-    Some((clean, dropped))
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty() && *entry != "*" && !is_valid_entry(entry))
+        .count()
 }
 
-/// The entries `kube::config` accepts: an IP network, an IP address, or
-/// anything that parses as a URI with a host.
-fn kube_accepts(entry: &str) -> bool {
-    !entry.is_empty()
-        && (entry.parse::<ipnet::IpNet>().is_ok()
-            || entry.parse::<IpAddr>().is_ok()
-            || entry.parse::<Uri>().is_ok_and(|uri| uri.host().is_some()))
+fn is_valid_entry(entry: &str) -> bool {
+    entry.parse::<ipnet::IpNet>().is_ok()
+        || entry.parse::<IpAddr>().is_ok()
+        || entry.parse::<Uri>().is_ok_and(|uri| uri.host().is_some())
 }
 
-pub(super) fn configure(config: &mut Config, kubeconfig: &Kubeconfig, context: Option<&str>) {
-    let context = context.or(kubeconfig.current_context.as_deref());
-    let cluster = kubeconfig
-        .contexts
-        .iter()
-        .find(|entry| Some(entry.name.as_str()) == context)
-        .and_then(|entry| entry.context.as_ref())
-        .and_then(|context| {
-            kubeconfig
-                .clusters
-                .iter()
-                .find(|entry| entry.name == context.cluster)
-        })
-        .and_then(|entry| entry.cluster.as_ref());
-    let Some(cluster) = cluster else { return };
-    // kube-rs applies NO_PROXY too, but matches it against the proxy instead
-    // of the API server, and lets it drop an explicit proxy-url. Choose the
-    // proxy the way kube-rs did before it read NO_PROXY, then match here.
-    let explicit = cluster.proxy_url.as_deref().filter(|url| !url.is_empty());
-    let proxy = explicit
-        .map(str::to_owned)
-        .or_else(|| env_nonempty("HTTPS_PROXY"))
-        .or_else(|| env_nonempty("https_proxy"));
-    if let Some(proxy) = proxy.and_then(|url| url.parse::<Uri>().ok()) {
-        config.proxy_url = Some(proxy);
-    }
+/// Resolve and install `config.proxy_url` from an explicit kubeconfig
+/// `proxy-url` or the process proxy environment variables (`HTTPS_PROXY`,
+/// `HTTP_PROXY`, `ALL_PROXY`, and their lowercase counterparts), honoring
+/// `NO_PROXY` / `no_proxy` for environment-derived proxies.
+pub(super) fn apply(
+    config: &mut Config,
+    explicit_proxy: Option<&str>,
+) -> Result<(), KubeconfigError> {
+    config.proxy_url = resolve_proxy(&config.cluster_url, explicit_proxy, |name| {
+        std::env::var(name).ok()
+    })?;
+    Ok(())
+}
+
+fn resolve_proxy(
+    server: &Uri,
+    explicit_proxy: Option<&str>,
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<Option<Uri>, KubeconfigError> {
     // An explicit kubeconfig proxy takes priority over environment exclusions.
-    if explicit.is_some() {
-        return;
+    if let Some(url) = explicit_proxy.map(str::trim).filter(|url| !url.is_empty()) {
+        return url
+            .parse::<Uri>()
+            .map(Some)
+            .map_err(KubeconfigError::ParseProxyUrl);
     }
-    let exclusions = first_nonempty(
-        std::env::var("NO_PROXY").ok(),
-        std::env::var("no_proxy").ok(),
-    );
-    if exclusions.is_some_and(|value| matches(&config.cluster_url, &value)) {
-        config.proxy_url = None;
-    }
-}
 
-fn env_nonempty(name: &str) -> Option<String> {
-    std::env::var(name).ok().filter(|value| !value.is_empty())
+    let env_nonempty = |name: &str| {
+        env(name)
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    };
+    let proxy = match server.scheme_str() {
+        Some("http") => env_nonempty("HTTP_PROXY").or_else(|| env_nonempty("http_proxy")),
+        _ => env_nonempty("HTTPS_PROXY").or_else(|| env_nonempty("https_proxy")),
+    }
+    .or_else(|| env_nonempty("ALL_PROXY"))
+    .or_else(|| env_nonempty("all_proxy"));
+
+    let Some(proxy) = proxy else {
+        return Ok(None);
+    };
+
+    let exclusions = first_nonempty(env("NO_PROXY"), env("no_proxy"));
+    if exclusions.is_some_and(|value| matches(server, &value)) {
+        return Ok(None);
+    }
+
+    // Ignore unparsable environment proxies to match kube-rs behavior; explicit
+    // kubeconfig proxy-url entries still fail fast above.
+    Ok(proxy.parse::<Uri>().ok())
 }
 
 fn first_nonempty(upper: Option<String>, lower: Option<String>) -> Option<String> {
@@ -144,11 +123,12 @@ fn matches(server: &Uri, exclusions: &str) -> bool {
     let Some(host) = server.host() else {
         return false;
     };
-    let host = host
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .to_ascii_lowercase();
-    let address = host.parse::<IpAddr>().ok();
+    let raw_host = host.trim_start_matches('[').trim_end_matches(']');
+    let address = raw_host.parse::<IpAddr>().ok();
+    let host = raw_host.trim_end_matches('.').to_ascii_lowercase();
+    if address.is_none() && host.is_empty() {
+        return false;
+    }
     let port = server.port_u16().or_else(|| match server.scheme_str() {
         Some("http") => Some(80),
         Some("https") => Some(443),
@@ -196,16 +176,18 @@ fn matches(server: &Uri, exclusions: &str) -> bool {
                 return false;
             }
             let entry_host = entry_host.to_ascii_lowercase();
-            let domain = if entry_host.starts_with("*.") {
-                &entry_host[1..]
-            } else {
-                &entry_host
-            };
-            if domain.is_empty() || domain == "." {
+            let leading_dot = entry_host.starts_with('.') || entry_host.starts_with("*.");
+            let domain = entry_host
+                .strip_prefix("*.")
+                .or_else(|| entry_host.strip_prefix('.'))
+                .unwrap_or(&entry_host)
+                .trim_end_matches('.');
+            if domain.is_empty() {
                 return false;
             }
-            if domain.starts_with('.') {
-                host.ends_with(domain)
+            if leading_dot {
+                host.strip_suffix(domain)
+                    .is_some_and(|prefix| prefix.ends_with('.'))
             } else {
                 host == domain
                     || host
@@ -218,9 +200,10 @@ fn matches(server: &Uri, exclusions: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
 
     #[test]
-    fn exclusions_match_hosts_addresses_networks_and_ports() {
+    fn exclusions_match_hosts_addresses_networks_ports_and_trailing_dots() {
         for (server, exclusions, expected) in [
             ("https://rke2-server:6443", "rke2-server", true),
             ("https://rke2-server:6443", " other, RKE2-SERVER , ", true),
@@ -236,6 +219,23 @@ mod tests {
             ("https://api.example.com", "*.example.com", true),
             ("https://example.com", "*.example.com", false),
             ("https://api.example.com", "*example.com", false),
+            // Trailing DNS dots on server host or NO_PROXY entries.
+            ("https://api.example.com.:6443", "example.com", true),
+            ("https://api.example.com:6443", "example.com.", true),
+            ("https://example.com.:6443", "example.com.", true),
+            ("https://api.example.com.:6443", ".example.com.", true),
+            ("https://example.com.:6443", ".example.com.", false),
+            ("https://api.example.com.:6443", "*.example.com.", true),
+            ("https://example.com.:6443", "*.example.com.", false),
+            (
+                "https://api.example.com.:6443",
+                "api.example.com.:6443",
+                true,
+            ),
+            ("https://api.example.com:6443", ".", false),
+            ("https://api.example.com:6443", "*.", false),
+            ("https://api.example.com:6443", "..", false),
+            ("https://notexample.com.", "example.com.", false),
             ("https://rke2-server:6443", "rke2-server:6443", true),
             ("https://rke2-server:6443", "rke2-server:443", false),
             ("https://rke2-server", "rke2-server:443", true),
@@ -272,44 +272,124 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_keeps_values_kube_accepts() {
-        for value in [
-            "",
-            "*",
-            " * ",
-            "localhost",
-            "localhost,127.0.0.1",
-            "localhost, 127.0.0.1 ,10.0.0.0/8",
-            "example.com,.example.com,*.example.com",
-            "rke2-server:6443,10.20.30.40:6443",
-            "2001:db8::1,[2001:db8::1],[2001:db8::1]:6443,2001:db8::/32",
-            "https://rke2-server",
-        ] {
-            assert_eq!(sanitize(value), None, "{value:?}");
+    fn resolve_proxy_supports_http_https_all_proxy_and_explicit_override() {
+        let env_map = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect()
+        };
+
+        // HTTP cluster uses HTTP_PROXY, ignoring HTTPS_PROXY.
+        let env = env_map(&[
+            ("HTTP_PROXY", "http://http-proxy:8080"),
+            ("HTTPS_PROXY", "http://https-proxy:8443"),
+        ]);
+        let got = resolve_proxy(&"http://api.local:8080".parse().unwrap(), None, |k| {
+            env.get(k).cloned()
+        })
+        .unwrap();
+        assert_eq!(got.unwrap().to_string(), "http://http-proxy:8080/");
+
+        // HTTPS cluster uses HTTPS_PROXY, ignoring HTTP_PROXY.
+        let got = resolve_proxy(&"https://api.local:6443".parse().unwrap(), None, |k| {
+            env.get(k).cloned()
+        })
+        .unwrap();
+        assert_eq!(got.unwrap().to_string(), "http://https-proxy:8443/");
+
+        // ALL_PROXY / all_proxy acts as fallback for both HTTP and HTTPS.
+        let env = env_map(&[("ALL_PROXY", "socks5h://user:pass@socks.local:1080")]);
+        for server in ["http://api.local:8080", "https://api.local:6443"] {
+            let got =
+                resolve_proxy(&server.parse().unwrap(), None, |k| env.get(k).cloned()).unwrap();
+            assert_eq!(
+                got.unwrap().to_string(),
+                "socks5h://user:pass@socks.local:1080/"
+            );
         }
+
+        // Lowercase all_proxy fallback when uppercase is empty.
+        let env = env_map(&[("ALL_PROXY", ""), ("all_proxy", "http://fallback:3128")]);
+        let got = resolve_proxy(&"https://api.local:6443".parse().unwrap(), None, |k| {
+            env.get(k).cloned()
+        })
+        .unwrap();
+        assert_eq!(got.unwrap().to_string(), "http://fallback:3128/");
+
+        // NO_PROXY with trailing dot suppresses ALL_PROXY.
+        let env = env_map(&[
+            ("ALL_PROXY", "http://fallback:3128"),
+            ("NO_PROXY", "api.local.,"),
+        ]);
+        let got = resolve_proxy(&"https://api.local:6443".parse().unwrap(), None, |k| {
+            env.get(k).cloned()
+        })
+        .unwrap();
+        assert!(got.is_none());
+
+        // Explicit kubeconfig proxy-url overrides both env proxies and NO_PROXY=*.
+        let env = env_map(&[("HTTPS_PROXY", "http://env:8080"), ("NO_PROXY", "*")]);
+        let got = resolve_proxy(
+            &"https://api.local:6443".parse().unwrap(),
+            Some("http://explicit:9090"),
+            |k| env.get(k).cloned(),
+        )
+        .unwrap();
+        assert_eq!(got.unwrap().to_string(), "http://explicit:9090/");
+
+        // Malformed env-derived proxies are ignored rather than aborting config loading.
+        for var in ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"] {
+            let env = env_map(&[(var, "http://[bad proxy")]);
+            let server = if var == "HTTP_PROXY" {
+                "http://api.local:8080"
+            } else {
+                "https://api.local:6443"
+            };
+            let got = resolve_proxy(&server.parse().unwrap(), None, |k| env.get(k).cloned())
+                .expect("malformed env proxy must be ignored");
+            assert!(got.is_none(), "{var}");
+        }
+
+        // Malformed explicit kubeconfig proxy-url still returns an error.
+        let err = resolve_proxy(
+            &"https://api.local:6443".parse().unwrap(),
+            Some("http://[bad proxy"),
+            |_| None,
+        );
+        assert!(matches!(err, Err(KubeconfigError::ParseProxyUrl(_))));
     }
 
     #[test]
-    fn sanitize_drops_entries_kube_rejects() {
-        for (value, clean, dropped) in [
-            ("localhost,127.0.0.1,", Some("localhost,127.0.0.1"), 0),
-            (",localhost", Some("localhost"), 0),
-            ("localhost,,10.0.0.0/8", Some("localhost,10.0.0.0/8"), 0),
-            ("<local>,localhost", Some("localhost"), 1),
-            ("localhost,a b,<local>", Some("localhost"), 2),
-            ("  ", None, 0),
-            (" , ,", None, 0),
-            ("<local>", None, 1),
-            ("localhost,*,", Some("*"), 0),
-            ("<local>,*", Some("*"), 1),
-            ("*,<local>", Some("*"), 1),
-        ] {
-            assert_eq!(
-                sanitize(value),
-                Some((clean.map(str::to_owned), dropped)),
-                "{value:?}"
-            );
-        }
+    fn check_env_warns_on_unrecognized_entries_without_mutating_env() {
+        let env_map = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect()
+        };
+
+        // Empty entries and trailing commas do not warn.
+        let env = env_map(&[("NO_PROXY", "localhost,127.0.0.1,")]);
+        assert!(check_env_with(|k| env.get(k).cloned()).is_empty());
+
+        // Unrecognized non-empty entries warn with count only, never quoting values.
+        let env = env_map(&[("NO_PROXY", "<local>,localhost,a b")]);
+        assert_eq!(
+            check_env_with(|k| env.get(k).cloned()),
+            vec!["NO_PROXY: ignoring 2 entries that are not a host, IP address or CIDR range"]
+        );
+
+        // Non-blank NO_PROXY hides no_proxy so no_proxy does not emit a second warning.
+        let env = env_map(&[("NO_PROXY", "localhost"), ("no_proxy", "<local>")]);
+        assert!(check_env_with(|k| env.get(k).cloned()).is_empty());
+
+        // Blank NO_PROXY falls through to no_proxy.
+        let env = env_map(&[("NO_PROXY", "  "), ("no_proxy", "<local>")]);
+        assert_eq!(
+            check_env_with(|k| env.get(k).cloned()),
+            vec!["no_proxy: ignoring 1 entry that is not a host, IP address or CIDR range"]
+        );
     }
 
     #[test]
@@ -322,18 +402,6 @@ mod tests {
             dropped_warning("no_proxy", 3),
             "no_proxy: ignoring 3 entries that are not a host, IP address or CIDR range"
         );
-    }
-
-    #[test]
-    fn sanitized_values_keep_their_exclusions() {
-        let (clean, _) = sanitize("<local>,rke2-server,,10.20.0.0/16,").unwrap();
-        let clean = clean.unwrap();
-        assert!(matches(
-            &"https://rke2-server:6443".parse().unwrap(),
-            &clean
-        ));
-        assert!(matches(&"https://10.20.30.40".parse().unwrap(), &clean));
-        assert!(!matches(&"https://other".parse().unwrap(), &clean));
     }
 
     #[test]

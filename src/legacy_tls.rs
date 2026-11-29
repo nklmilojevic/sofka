@@ -1,12 +1,14 @@
 //! Kubernetes TLS compatibility and the shared HTTP transport.
 
-use std::{sync::Arc, time::Duration};
+use std::{fmt, future::Future, pin::Pin, sync::Arc, task::Poll, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use http::{Request, Response, Uri};
+use http::{HeaderValue, Request, Response, Uri};
 use hyper::rt::{Read, Write};
-use hyper_rustls::{FixedServerNameResolver, HttpsConnector, HttpsConnectorBuilder};
+use hyper_rustls::{
+    ConfigBuilderExt, FixedServerNameResolver, HttpsConnector, HttpsConnectorBuilder,
+};
 use hyper_timeout::TimeoutConnector;
 use hyper_util::{
     client::legacy::connect::{
@@ -15,9 +17,11 @@ use hyper_util::{
     },
     rt::TokioExecutor,
 };
+use k8s_openapi::jiff::{SignedDuration, Timestamp};
 use kube::{
     Config,
     client::{Body, ClientBuilder, ConfigExt, DynBody, middleware::AuthLayer, retry::RetryPolicy},
+    config::{AuthInfo, ExecConfig},
 };
 use percent_encoding::percent_decode_str;
 use rustls::{
@@ -25,25 +29,382 @@ use rustls::{
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
     sign::{CertifiedKey, SingleCertAndKey},
 };
-use secrecy::{ExposeSecret, SecretSlice};
+use secrecy::{ExposeSecret, SecretSlice, SecretString};
+use serde::Deserialize;
 use tower::{BoxError, Service, ServiceBuilder, ServiceExt, retry::RetryLayer, util::BoxService};
 use tower_http::{ServiceExt as _, decompression::DecompressionLayer, trace::TraceLayer};
 use x509_parser::prelude::*;
 
 type Builder = ClientBuilder<BoxService<Request<Body>, Response<Box<DynBody>>, BoxError>>;
 
+/// Request extension opting an individual request out of kube's default
+/// server retry policy (used by legacy per-group discovery probes so a broken
+/// 503 aggregated API server fails fast instead of stalling for minutes).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NoRetry;
+
+#[derive(Clone)]
+struct ConditionalRetryPolicy(RetryPolicy);
+
+impl<B, E> tower::retry::Policy<Request<Body>, Response<B>, E> for ConditionalRetryPolicy
+where
+    RetryPolicy: tower::retry::Policy<Request<Body>, Response<B>, E>,
+{
+    type Future = <RetryPolicy as tower::retry::Policy<Request<Body>, Response<B>, E>>::Future;
+
+    fn retry(
+        &mut self,
+        req: &mut Request<Body>,
+        result: &mut Result<Response<B>, E>,
+    ) -> Option<Self::Future> {
+        if req.extensions().get::<NoRetry>().is_some() {
+            return None;
+        }
+        self.0.retry(req, result)
+    }
+
+    fn clone_request(&mut self, req: &Request<Body>) -> Option<Request<Body>> {
+        if req.extensions().get::<NoRetry>().is_some() {
+            return None;
+        }
+        self.0.clone_request(req)
+    }
+}
+
+/// Bound non-interactive exec auth plugin invocations so a stuck plugin cannot
+/// hang connection startup or token refresh indefinitely.
+const EXEC_PLUGIN_TIMEOUT: Duration = Duration::from_secs(30);
+/// Refresh exec bearer tokens this far ahead of their advertised expiry,
+/// matching kube-rs.
+const EXEC_TOKEN_REFRESH_MARGIN: SignedDuration = SignedDuration::from_secs(60);
+
+/// Error returned by the asynchronous detached exec auth plugin runner.
+#[derive(Debug)]
+pub(crate) enum ExecAuthError {
+    MissingCommand,
+    MissingClusterInfo,
+    Start(std::io::Error),
+    TimedOut(Duration),
+    Run {
+        status: std::process::ExitStatus,
+        stderr: Vec<u8>,
+    },
+    Parse(String),
+    EmptyStatus,
+    InvalidExpiration(String),
+    InvalidToken(String),
+}
+
+impl fmt::Display for ExecAuthError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingCommand => f.write_str("exec auth plugin has no command"),
+            Self::MissingClusterInfo => {
+                f.write_str("exec auth plugin requires cluster info, but none was loaded")
+            }
+            Self::Start(err) => write!(f, "starting exec auth plugin: {err}"),
+            Self::TimedOut(duration) => {
+                write!(
+                    f,
+                    "Authentication command timed out after {}s.",
+                    duration.as_secs()
+                )
+            }
+            Self::Run { status, .. } => write!(f, "exec auth plugin exited with {status}"),
+            Self::Parse(err) => write!(f, "parsing exec auth plugin output: {err}"),
+            Self::EmptyStatus => f.write_str(
+                "Authentication command failed. Log in with your credential provider, then retry.",
+            ),
+            Self::InvalidExpiration(err) => {
+                write!(f, "invalid exec credential expirationTimestamp: {err}")
+            }
+            Self::InvalidToken(err) => write!(f, "invalid bearer token from exec plugin: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for ExecAuthError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Start(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct ExecCredentialOutput {
+    status: Option<ExecCredentialStatusOutput>,
+}
+
+#[derive(Deserialize)]
+struct ExecCredentialStatusOutput {
+    #[serde(rename = "expirationTimestamp")]
+    expiration_timestamp: Option<String>,
+    token: Option<String>,
+    #[serde(rename = "clientCertificateData")]
+    client_certificate_data: Option<String>,
+    #[serde(rename = "clientKeyData")]
+    client_key_data: Option<String>,
+}
+
+struct ExecResult {
+    token: Option<SecretString>,
+    client_cert_pem: Option<String>,
+    client_key_pem: Option<SecretString>,
+    expiration: Option<Timestamp>,
+}
+
+async fn run_exec_plugin(exec: &ExecConfig) -> std::result::Result<ExecResult, ExecAuthError> {
+    let command = exec
+        .command
+        .as_deref()
+        .ok_or(ExecAuthError::MissingCommand)?;
+
+    let mut spec = serde_json::json!({ "interactive": false });
+    if exec.provide_cluster_info {
+        let cluster = exec
+            .cluster
+            .as_ref()
+            .ok_or(ExecAuthError::MissingClusterInfo)?;
+        spec["cluster"] =
+            serde_json::to_value(cluster).map_err(|e| ExecAuthError::Parse(e.to_string()))?;
+    }
+    let exec_info = serde_json::json!({
+        "apiVersion": exec.api_version,
+        "kind": "ExecCredential",
+        "spec": spec,
+    });
+
+    let mut cmd = tokio::process::Command::new(command);
+    cmd.args(exec.args.iter().flatten())
+        .envs(
+            exec.env
+                .iter()
+                .flatten()
+                .filter_map(|var| Some((var.get("name")?, var.get("value")?))),
+        )
+        .env("KUBERNETES_EXEC_INFO", exec_info.to_string())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    for name in exec.drop_env.iter().flatten() {
+        cmd.env_remove(name);
+    }
+
+    #[cfg(unix)]
+    {
+        // Detach from any controlling terminal so plugins attempting to open
+        // /dev/tty (e.g. AWS CLI MFA prompts) fail immediately instead of
+        // hanging behind the TUI.
+        // SAFETY: setsid() is async-signal-safe and has no preconditions.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if std::env::var("KUBE_RS_UNSTABLE_CREATE_NO_WINDOW").is_ok_and(|s| s == "1") {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+    }
+
+    let child = cmd.spawn().map_err(ExecAuthError::Start)?;
+    let out = tokio::time::timeout(EXEC_PLUGIN_TIMEOUT, child.wait_with_output())
+        .await
+        .map_err(|_| ExecAuthError::TimedOut(EXEC_PLUGIN_TIMEOUT))?
+        .map_err(ExecAuthError::Start)?;
+
+    if !out.status.success() {
+        return Err(ExecAuthError::Run {
+            status: out.status,
+            stderr: out.stderr,
+        });
+    }
+
+    let creds: ExecCredentialOutput = serde_json::from_slice(&out.stdout)
+        .or_else(|_| serde_yaml::from_slice(&out.stdout))
+        .map_err(|e| ExecAuthError::Parse(e.to_string()))?;
+    let status = creds.status.ok_or(ExecAuthError::EmptyStatus)?;
+    let expiration = status
+        .expiration_timestamp
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            s.parse::<Timestamp>()
+                .map_err(|e| ExecAuthError::InvalidExpiration(e.to_string()))
+        })
+        .transpose()?;
+
+    Ok(ExecResult {
+        token: status
+            .token
+            .filter(|t| !t.is_empty())
+            .map(SecretString::from),
+        client_cert_pem: status.client_certificate_data.filter(|c| !c.is_empty()),
+        client_key_pem: status
+            .client_key_data
+            .filter(|k| !k.is_empty())
+            .map(SecretString::from),
+        expiration,
+    })
+}
+
+fn bearer_header(token: &str) -> std::result::Result<HeaderValue, ExecAuthError> {
+    let mut value = HeaderValue::try_from(format!("Bearer {token}"))
+        .map_err(|e| ExecAuthError::InvalidToken(e.to_string()))?;
+    value.set_sensitive(true);
+    Ok(value)
+}
+
+#[derive(Clone)]
+enum ExecTokenAuth {
+    Static(HeaderValue),
+    Refreshable(Arc<tokio::sync::Mutex<ExecTokenState>>),
+}
+
+struct ExecTokenState {
+    header: HeaderValue,
+    expiration: Option<Timestamp>,
+    exec: ExecConfig,
+}
+
+impl ExecTokenAuth {
+    fn new(
+        token: SecretString,
+        expiration: Option<Timestamp>,
+        exec: ExecConfig,
+    ) -> std::result::Result<Self, ExecAuthError> {
+        let header = bearer_header(token.expose_secret())?;
+        Ok(match expiration {
+            None => Self::Static(header),
+            Some(expiry) => Self::Refreshable(Arc::new(tokio::sync::Mutex::new(ExecTokenState {
+                header,
+                expiration: Some(expiry),
+                exec,
+            }))),
+        })
+    }
+
+    async fn header(&self) -> std::result::Result<HeaderValue, ExecAuthError> {
+        match self {
+            Self::Static(header) => Ok(header.clone()),
+            Self::Refreshable(state) => {
+                let mut guard = state.lock().await;
+                if let Some(expiry) = guard.expiration
+                    && Timestamp::now() + EXEC_TOKEN_REFRESH_MARGIN >= expiry
+                {
+                    let exec = guard.exec.clone();
+                    let refreshed = run_exec_plugin(&exec).await?;
+                    let token = refreshed.token.ok_or(ExecAuthError::EmptyStatus)?;
+                    guard.header = bearer_header(token.expose_secret())?;
+                    guard.expiration = refreshed.expiration;
+                }
+                Ok(guard.header.clone())
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ExecTokenLayer {
+    auth: ExecTokenAuth,
+}
+
+impl<S> tower::Layer<S> for ExecTokenLayer {
+    type Service = ExecTokenService<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        ExecTokenService {
+            inner,
+            auth: self.auth.clone(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ExecTokenService<S> {
+    inner: S,
+    auth: ExecTokenAuth,
+}
+
+impl<S> Service<Request<Body>> for ExecTokenService<S>
+where
+    S: Service<Request<Body>> + Clone + Send + 'static,
+    S::Response: Send + 'static,
+    S::Error: Into<BoxError> + Send + 'static,
+    S::Future: Send + 'static,
+{
+    type Response = S::Response;
+    type Error = BoxError;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> Poll<std::result::Result<(), Self::Error>> {
+        self.inner.poll_ready(cx).map_err(Into::into)
+    }
+
+    fn call(&mut self, mut req: Request<Body>) -> Self::Future {
+        let auth = self.auth.clone();
+        let clone = self.inner.clone();
+        let mut inner = std::mem::replace(&mut self.inner, clone);
+        Box::pin(async move {
+            let header = auth.header().await.map_err(BoxError::from)?;
+            req.headers_mut()
+                .insert(http::header::AUTHORIZATION, header);
+            inner
+                .ready()
+                .await
+                .map_err(Into::into)?
+                .call(req)
+                .await
+                .map_err(Into::into)
+        })
+    }
+}
+
+fn has_non_exec_auth(auth: &AuthInfo) -> bool {
+    auth.auth_provider.is_some()
+        || (auth.username.is_some() && auth.password.is_some())
+        || auth
+            .token
+            .as_ref()
+            .is_some_and(|t| !t.expose_secret().is_empty())
+        || auth.token_file.is_some()
+}
+
+fn ensure_trailing_newline(bytes: &[u8]) -> Vec<u8> {
+    let mut out = bytes.to_vec();
+    if out.last().is_some_and(|&b| b != b'\n') {
+        out.push(b'\n');
+    }
+    out
+}
+
 #[cfg(test)]
-pub(crate) fn client_builder(
+pub(crate) async fn client_builder(
     config: Config,
     allow_v1: bool,
     no_tls_resumption: bool,
 ) -> Result<Builder> {
-    client_builder_with_certificate(config, allow_v1, no_tls_resumption).map(|(builder, _)| builder)
+    client_builder_with_certificate(config, allow_v1, no_tls_resumption)
+        .await
+        .map(|(builder, _)| builder)
 }
 
 /// The client builder, plus the DER leaf of the certificate an exec plugin
 /// issued for it, if any.
-pub(crate) fn client_builder_with_certificate(
+pub(crate) async fn client_builder_with_certificate(
     config: Config,
     allow_v1: bool,
     no_tls_resumption: bool,
@@ -54,62 +415,99 @@ pub(crate) fn client_builder_with_certificate(
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     }
     let roots = crate::server_tls::configured_roots(&config);
-    // Resolve auth before the TLS identity, as kube-rs does.
-    let auth = config.auth_layer()?;
-    let mut tls = match config.rustls_client_config() {
-        Ok(tls) => tls,
-        Err(error) => v1_config(&config, allow_v1, error)?,
+
+    let mut auth: Option<AuthLayer> = None;
+    let mut exec_token: Option<ExecTokenLayer> = None;
+    let mut expiration: Option<Timestamp> = None;
+    let mut certificate: Option<Vec<u8>> = None;
+
+    let mut tls = if !has_non_exec_auth(&config.auth_info)
+        && let Some(exec) = config.auth_info.exec.as_ref()
+    {
+        // Execute the kubeconfig exec plugin once asynchronously without a
+        // controlling terminal, instead of letting kube-rs spawn it
+        // synchronously multiple times across auth, TLS, and ClientBuilder.
+        let exec_result = run_exec_plugin(exec).await?;
+        if let (Some(cert_pem), Some(key_pem)) =
+            (exec_result.client_cert_pem, exec_result.client_key_pem)
+        {
+            let cert_bytes = ensure_trailing_newline(cert_pem.as_bytes());
+            let key_bytes = ensure_trailing_newline(key_pem.expose_secret().as_bytes());
+            let chain = CertificateDer::pem_slice_iter(&cert_bytes)
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .context("reading exec client certificate PEM")?;
+            let leaf = chain
+                .first()
+                .context("exec client certificate chain is empty")?;
+            let not_after: std::time::SystemTime = parse_certificate(leaf)?
+                .validity()
+                .not_after
+                .to_datetime()
+                .into();
+            let not_after: Timestamp = not_after.try_into()?;
+
+            let mut tls_config = config.clone();
+            tls_config.auth_info = AuthInfo::default();
+            tls_config.auth_info.client_certificate_data = Some(STANDARD.encode(&cert_bytes));
+            tls_config.auth_info.client_key_data = Some(STANDARD.encode(&key_bytes).into());
+            let tls = match tls_config.rustls_client_config() {
+                Ok(tls) => tls,
+                Err(error)
+                    if matches!(
+                        &error,
+                        kube::Error::RustlsTls(kube::client::RustlsTlsError::InvalidPrivateKey(
+                            rustls::Error::InvalidCertificate(_)
+                        ))
+                    ) =>
+                {
+                    return Err(error).context(
+                        "unsupported certificate version; --allow-v1-client-cert supports static kubeconfig client certificates only",
+                    );
+                }
+                Err(error) => return Err(error.into()),
+            };
+            expiration = Some(
+                exec_result
+                    .expiration
+                    .map_or(not_after, |expiry| expiry.min(not_after)),
+            );
+            certificate = Some(leaf.to_vec());
+            tls
+        } else if let Some(token) = exec_result.token {
+            exec_token = Some(ExecTokenLayer {
+                auth: ExecTokenAuth::new(token, exec_result.expiration, exec.clone())?,
+            });
+            // Strip `exec` so static client certificates (including v1 with
+            // consent) load cleanly without re-running the plugin or colliding
+            // with exec certificate tracking.
+            let mut tls_config = config.clone();
+            tls_config.auth_info.exec = None;
+            match tls_config.rustls_client_config() {
+                Ok(tls) => tls,
+                Err(error) => v1_config(&tls_config, allow_v1, error)?,
+            }
+        } else {
+            return Err(ExecAuthError::EmptyStatus.into());
+        }
+    } else {
+        let mut non_exec = config.clone();
+        non_exec.auth_info.exec = None;
+        auth = non_exec.auth_layer()?;
+        match non_exec.rustls_client_config() {
+            Ok(tls) => tls,
+            Err(error) => v1_config(&non_exec, allow_v1, error)?,
+        }
     };
+
     if let Some(roots) = roots {
         crate::server_tls::install(&mut tls, roots)?;
     }
     if no_tls_resumption {
         tls.resumption = rustls::client::Resumption::disabled();
     }
-    // The exec plugin runs once for auth and again for the TLS identity.
-    // When the first run issued a certificate, auth adds no layer; kube-rs
-    // swallows a failed second run, which would leave a client that sends no
-    // credentials and has no expiry to renew at.
-    if config.auth_info.exec.is_some()
-        && auth.is_none()
-        && !tls.client_auth_cert_resolver.has_certs()
-    {
-        bail!("Authentication command failed. Log in with your credential provider, then retry.");
-    }
-    let mut expiration = None;
-    let mut certificate = None;
-    if config.auth_info.exec.is_some() && tls.client_auth_cert_resolver.has_certs() {
-        // Kube-rs exposes exec expiry only through its standard client
-        // builder, and reports one only for an exec-issued certificate.
-        // Building it runs the exec plugin again, so skip it for tokens.
-        expiration = *ClientBuilder::try_from(config.clone())?
-            .build()
-            .valid_until();
-        // A later exec call can return a different identity. Never report an
-        // expiry after the certificate that this TLS client will send.
-        let schemes = tls
-            .crypto_provider()
-            .signature_verification_algorithms
-            .supported_schemes();
-        let identity = tls
-            .client_auth_cert_resolver
-            .resolve(&[], &schemes)
-            .context("cannot resolve the installed client certificate")?;
-        let leaf = identity
-            .cert
-            .first()
-            .context("client certificate chain is empty")?;
-        let not_after: std::time::SystemTime = parse_certificate(leaf)?
-            .validity()
-            .not_after
-            .to_datetime()
-            .into();
-        let not_after = not_after.try_into()?;
-        expiration = Some(expiration.map_or(not_after, |expiry| expiry.min(not_after)));
-        certificate = Some(leaf.to_vec());
-    }
+
     Ok((
-        connect(config, tls, auth)?.with_valid_until(expiration),
+        connect(config, tls, auth, exec_token, no_tls_resumption)?.with_valid_until(expiration),
         certificate,
     ))
 }
@@ -122,12 +520,6 @@ fn v1_config(config: &Config, allow_v1: bool, original_error: kube::Error) -> Re
         ))
     ) {
         return Err(original_error.into());
-    }
-    // Exec certificates take precedence over static credentials in kube-rs.
-    if config.auth_info.exec.is_some() {
-        return Err(original_error).context(
-            "unsupported certificate version; --allow-v1-client-cert supports static kubeconfig client certificates only",
-        );
     }
     let Some(chain) = certificate_chain(config)? else {
         return Err(original_error.into());
@@ -161,26 +553,62 @@ fn http_connector() -> HttpConnector {
     connector
 }
 
-fn connect(config: Config, tls: ClientConfig, auth: Option<AuthLayer>) -> Result<Builder> {
+fn https_proxy_connector(
+    connector: HttpConnector,
+    no_tls_resumption: bool,
+) -> Result<HttpsConnector<HttpConnector>> {
+    // Verify HTTPS proxies exclusively against the OS/platform trust store:
+    // never inherit cluster `accept_invalid_certs`, private cluster CAs,
+    // `tls_server_name`, or client certificates onto the proxy hop.
+    let mut proxy_tls = ClientConfig::builder()
+        .with_native_roots()
+        .context("loading system TLS roots for HTTPS proxy")?
+        .with_no_client_auth();
+    if no_tls_resumption {
+        proxy_tls.resumption = rustls::client::Resumption::disabled();
+    }
+    Ok(HttpsConnectorBuilder::new()
+        .with_tls_config(proxy_tls)
+        .https_only()
+        .enable_http1()
+        .wrap_connector(connector))
+}
+
+fn connect(
+    config: Config,
+    tls: ClientConfig,
+    auth: Option<AuthLayer>,
+    exec_token: Option<ExecTokenLayer>,
+    no_tls_resumption: bool,
+) -> Result<Builder> {
     let connector = http_connector();
     match config.proxy_url.as_ref() {
-        None => transport(connector, config, tls, auth),
-        Some(proxy) if proxy.scheme_str() == Some("socks5") => {
-            transport(SocksV5::new(proxy.clone(), connector), config, tls, auth)
+        None => transport(connector, config, tls, auth, exec_token),
+        Some(proxy)
+            if proxy.scheme_str().is_some_and(|s| {
+                s.eq_ignore_ascii_case("socks5") || s.eq_ignore_ascii_case("socks5h")
+            }) =>
+        {
+            let normalized = normalize_socks5_proxy(proxy)?;
+            let connector = socks5_auth(proxy, SocksV5::new(normalized, connector))?;
+            transport(connector, config, tls, auth, exec_token)
         }
-        Some(proxy) if proxy.scheme_str() == Some("http") => {
+        Some(proxy)
+            if proxy
+                .scheme_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("http")) =>
+        {
             let connector = proxy_auth(proxy, Tunnel::new(proxy.clone(), connector))?;
-            transport(connector, config, tls, auth)
+            transport(connector, config, tls, auth, exec_token)
         }
-        Some(proxy) if proxy.scheme_str() == Some("https") => {
-            // Use the configured trust settings for the proxy, without sending
-            // the cluster client certificate or overriding the proxy hostname.
-            let mut proxy_config = config.clone();
-            proxy_config.auth_info = Default::default();
-            proxy_config.tls_server_name = None;
-            let connector = proxy_config.rustls_https_connector_with_connector(connector)?;
+        Some(proxy)
+            if proxy
+                .scheme_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("https")) =>
+        {
+            let connector = https_proxy_connector(connector, no_tls_resumption)?;
             let connector = proxy_auth(proxy, Tunnel::new(proxy.clone(), connector))?;
-            transport(connector, config, tls, auth)
+            transport(connector, config, tls, auth, exec_token)
         }
         Some(proxy) => bail!("unsupported proxy protocol: {:?}", proxy.scheme_str()),
     }
@@ -229,6 +657,7 @@ fn without_identity(config: &Config) -> Config {
     config.auth_info.client_certificate_data = None;
     config.auth_info.client_key = None;
     config.auth_info.client_key_data = None;
+    config.auth_info.exec = None;
     config
 }
 
@@ -285,6 +714,58 @@ fn proxy_auth<C>(proxy: &Uri, connector: Tunnel<C>) -> Result<Tunnel<C>> {
     Ok(connector)
 }
 
+const SOCKS5_DEFAULT_PORT: u16 = 1080;
+
+fn normalize_socks5_proxy(proxy: &Uri) -> Result<Uri> {
+    let host = proxy
+        .host()
+        .filter(|h| !h.is_empty())
+        .context("SOCKS5 proxy URL is missing a host")?;
+    let port = proxy.port_u16().unwrap_or(SOCKS5_DEFAULT_PORT);
+    // `http::Uri::host()` keeps brackets on IPv6 literals (e.g. `[::1]`).
+    // Explicit `:1080` prevents `hyper-util`'s `HttpConnector` from defaulting
+    // non-https schemes to port 80, and userinfo is stripped because
+    // credentials are supplied separately via `SocksV5::with_auth`.
+    let authority = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let scheme = proxy.scheme_str().unwrap_or("socks5").to_ascii_lowercase();
+    format!("{scheme}://{authority}")
+        .parse::<Uri>()
+        .context("building normalized SOCKS5 proxy URL")
+}
+
+fn socks5_credentials(proxy: &Uri) -> Result<Option<(String, String)>> {
+    if let Some(authority) = proxy.authority()
+        && let Some((userinfo, _)) = authority.as_str().split_once('@')
+    {
+        let (raw_user, raw_pass) = userinfo.split_once(':').unwrap_or((userinfo, ""));
+        let user = percent_decode_str(raw_user)
+            .decode_utf8()
+            .context("SOCKS5 proxy username is not valid UTF-8")?
+            .into_owned();
+        let pass = percent_decode_str(raw_pass)
+            .decode_utf8()
+            .context("SOCKS5 proxy password is not valid UTF-8")?
+            .into_owned();
+        ensure!(
+            user.len() <= 255 && pass.len() <= 255,
+            "SOCKS5 proxy credentials exceed 255-byte RFC 1929 limit"
+        );
+        return Ok(Some((user, pass)));
+    }
+    Ok(None)
+}
+
+fn socks5_auth<C>(proxy: &Uri, connector: SocksV5<C>) -> Result<SocksV5<C>> {
+    if let Some((user, pass)) = socks5_credentials(proxy)? {
+        return Ok(connector.with_auth(user, pass));
+    }
+    Ok(connector)
+}
+
 fn https<H>(connector: H, config: &Config, tls: ClientConfig) -> Result<HttpsConnector<H>> {
     let mut builder = HttpsConnectorBuilder::new()
         .with_tls_config(tls)
@@ -302,6 +783,7 @@ fn transport<H>(
     config: Config,
     tls: ClientConfig,
     auth: Option<AuthLayer>,
+    exec_token: Option<ExecTokenLayer>,
 ) -> Result<Builder>
 where
     H: 'static + Clone + Send + Sync + Service<Uri>,
@@ -326,9 +808,12 @@ where
         .option_layer(
             config
                 .default_retry
-                .then_some(RetryLayer::new(RetryPolicy::server_retry())),
+                .then_some(RetryLayer::new(ConditionalRetryPolicy(
+                    RetryPolicy::server_retry(),
+                ))),
         )
         .option_layer(auth)
+        .option_layer(exec_token)
         .layer(config.extra_headers_layer()?)
         .layer(TraceLayer::new_for_http())
         .map_err(BoxError::from)
@@ -396,8 +881,9 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        let client =
-            crate::k8s::build_client(Config::new(url.parse().unwrap()), false, false).unwrap();
+        let client = crate::k8s::build_client(Config::new(url.parse().unwrap()), false, false)
+            .await
+            .unwrap();
         let request = tokio::spawn(async move { client.apiserver_version().await });
         let (_stream, peer) = listener.accept().await.unwrap();
         let fd = socket_bound_to(peer.port());
@@ -429,13 +915,14 @@ mod tests {
             let mut config = config();
             config.accept_invalid_certs = insecure;
             let error = client_builder(config, false, false)
+                .await
                 .err()
                 .unwrap()
                 .to_string();
             assert!(error.contains("client certificate is X.509 v1"), "{error}");
             assert!(error.contains("--allow-v1-client-cert"), "{error}");
         }
-        assert!(client_builder(config(), true, false).is_ok());
+        assert!(client_builder(config(), true, false).await.is_ok());
     }
 
     #[tokio::test]
@@ -443,11 +930,12 @@ mod tests {
         for key in [SERVER_KEY, b"invalid key"] {
             let mut config = config();
             config.auth_info.client_key_data = Some(STANDARD.encode(key).into());
-            assert!(client_builder(config, true, false).is_err());
+            assert!(client_builder(config, true, false).await.is_err());
         }
         let mut config = config();
         config.auth_info.client_key_data = Some(STANDARD.encode(SERVER_KEY).into());
         let error = client_builder(config, true, false)
+            .await
             .err()
             .unwrap()
             .to_string();
@@ -459,9 +947,9 @@ mod tests {
         for allow in [false, true] {
             let mut config = config();
             config.auth_info.client_certificate_data = Some(STANDARD.encode(CLIENT_V3));
-            assert!(client_builder(config.clone(), allow, false).is_ok());
+            assert!(client_builder(config.clone(), allow, false).await.is_ok());
             config.auth_info.client_key_data = Some(STANDARD.encode(SERVER_KEY).into());
-            assert!(client_builder(config, allow, false).is_err());
+            assert!(client_builder(config, allow, false).await.is_err());
         }
     }
 
@@ -473,9 +961,13 @@ mod tests {
                 config.accept_invalid_certs = insecure;
                 config.auth_info.client_certificate_data = Some(STANDARD.encode(CLIENT_P521));
                 config.auth_info.client_key_data = Some(STANDARD.encode(CLIENT_P521_KEY).into());
-                assert!(client_builder(config.clone(), allow_v1, false).is_ok());
+                assert!(
+                    client_builder(config.clone(), allow_v1, false)
+                        .await
+                        .is_ok()
+                );
                 config.auth_info.client_key_data = Some(STANDARD.encode(KEY).into());
-                assert!(client_builder(config, allow_v1, false).is_err());
+                assert!(client_builder(config, allow_v1, false).await.is_err());
             }
         }
     }
@@ -492,7 +984,7 @@ mod tests {
         for cert in [pem.as_bytes(), b"invalid certificate"] {
             let mut config = config();
             config.auth_info.client_certificate_data = Some(STANDARD.encode(cert));
-            assert!(client_builder(config, true, false).is_err());
+            assert!(client_builder(config, true, false).await.is_err());
         }
     }
 
@@ -504,13 +996,13 @@ mod tests {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tls/");
         config.auth_info.client_certificate = Some(format!("{dir}client-v1.pem"));
         config.auth_info.client_key = Some(format!("{dir}client.key"));
-        assert!(client_builder(config.clone(), true, false).is_ok());
-        assert!(client_builder(config.clone(), false, false).is_err());
+        assert!(client_builder(config.clone(), true, false).await.is_ok());
+        assert!(client_builder(config.clone(), false, false).await.is_err());
         config.auth_info.client_certificate = Some("/missing/certificate".into());
         config.auth_info.client_key = Some("/missing/key".into());
         config.auth_info.client_certificate_data = Some(STANDARD.encode(CLIENT));
         config.auth_info.client_key_data = Some(STANDARD.encode(KEY).into());
-        assert!(client_builder(config, true, false).is_ok());
+        assert!(client_builder(config, true, false).await.is_ok());
     }
 
     // The test server trusts only the exact test certificates. It checks the
@@ -629,8 +1121,9 @@ mod tests {
                     config.cluster_url = url;
                     config.auth_info.client_certificate_data = Some(STANDARD.encode(client_pem));
                     config.auth_info.token = token.map(Into::into);
-                    let client =
-                        crate::k8s::build_client(config, client_pem == CLIENT, disabled).unwrap();
+                    let client = crate::k8s::build_client(config, client_pem == CLIENT, disabled)
+                        .await
+                        .unwrap();
                     tokio::time::timeout(
                         std::time::Duration::from_secs(5),
                         client.apiserver_version(),
@@ -709,8 +1202,9 @@ mod tests {
                         }
                         resumed
                     });
-                    let client =
-                        crate::k8s::build_client(config, client_pem == CLIENT, disabled).unwrap();
+                    let client = crate::k8s::build_client(config, client_pem == CLIENT, disabled)
+                        .await
+                        .unwrap();
                     for attempt in 0..3 {
                         let request = Request::get("/version").body(Vec::new()).unwrap();
                         let result = tokio::time::timeout(
@@ -742,7 +1236,7 @@ mod tests {
                 config.cluster_url = url;
                 config.auth_info.client_certificate_data = Some(STANDARD.encode(pem));
                 config.auth_info.impersonate = Some("test-user".into());
-                let client = crate::k8s::build_client(config, true, false).unwrap();
+                let client = crate::k8s::build_client(config, true, false).await.unwrap();
                 assert_eq!(client.default_namespace(), "test-ns");
                 let info = tokio::time::timeout(
                     std::time::Duration::from_secs(5),
@@ -767,7 +1261,9 @@ mod tests {
             config.cluster_url = url;
             config.auth_info.client_certificate_data = Some(STANDARD.encode(CLIENT_P521));
             config.auth_info.client_key_data = Some(STANDARD.encode(CLIENT_P521_KEY).into());
-            let client = crate::k8s::build_client(config, false, false).unwrap();
+            let client = crate::k8s::build_client(config, false, false)
+                .await
+                .unwrap();
             let info = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
                 client.apiserver_version(),
@@ -793,7 +1289,9 @@ mod tests {
                 ]);
                 config.auth_info.client_certificate_data = Some(STANDARD.encode(pem));
                 config.auth_info.client_key_data = Some(STANDARD.encode(key).into());
-                let client = crate::k8s::build_client(config, pem == CLIENT, false).unwrap();
+                let client = crate::k8s::build_client(config, pem == CLIENT, false)
+                    .await
+                    .unwrap();
                 let info = tokio::time::timeout(
                     std::time::Duration::from_secs(5),
                     client.apiserver_version(),
@@ -835,7 +1333,9 @@ mod tests {
             let config = Config::from_custom_kubeconfig(kubeconfig, &Default::default())
                 .await
                 .unwrap();
-            let client = crate::k8s::build_client(config, false, false).unwrap();
+            let client = crate::k8s::build_client(config, false, false)
+                .await
+                .unwrap();
             tokio::time::timeout(
                 std::time::Duration::from_secs(5),
                 client.apiserver_version(),
@@ -874,7 +1374,9 @@ mod tests {
                 } else {
                     config.auth_info.token = Some("test-token".into());
                 }
-                let client = crate::k8s::build_client(config, false, false).unwrap();
+                let client = crate::k8s::build_client(config, false, false)
+                    .await
+                    .unwrap();
                 // Token expiry is managed by the auth layer, not the TLS identity.
                 assert!(client.valid_until().is_none());
                 tokio::time::timeout(
@@ -898,7 +1400,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn exec_credentials_keep_standard_resolution_and_expiration() {
-        for (disabled, pinned, later_expiry, expected_expiry) in [
+        for (disabled, pinned, status_expiry, expected_expiry) in [
             (
                 false,
                 false,
@@ -930,17 +1432,15 @@ mod tests {
             ));
             std::fs::create_dir(&directory).unwrap();
             let counter = directory.join("count");
-            let credential = |pem: &[u8], key: &[u8], expiration: Option<&str>| {
-                serde_json::json!({
-                    "apiVersion": "client.authentication.k8s.io/v1", "kind": "ExecCredential",
-                    "status": {
-                        "expirationTimestamp": expiration,
-                        "clientCertificateData": std::str::from_utf8(pem).unwrap(),
-                        "clientKeyData": std::str::from_utf8(key).unwrap()
-                    }
-                })
-                .to_string()
-            };
+            let credential = serde_json::json!({
+                "apiVersion": "client.authentication.k8s.io/v1", "kind": "ExecCredential",
+                "status": {
+                    "expirationTimestamp": status_expiry,
+                    "clientCertificateData": std::str::from_utf8(CLIENT_V3).unwrap(),
+                    "clientKeyData": std::str::from_utf8(KEY).unwrap()
+                }
+            })
+            .to_string();
             let mut config = without_identity(&config());
             config.cluster_url = url;
             if pinned {
@@ -949,37 +1449,31 @@ mod tests {
                 ]);
             }
             config.auth_info.exec = Some(
-            serde_json::from_value(serde_json::json!({
-                "apiVersion": "client.authentication.k8s.io/v1", "command": "sh",
-                "args": ["-c", r#"
+                serde_json::from_value(serde_json::json!({
+                    "apiVersion": "client.authentication.k8s.io/v1", "command": "sh",
+                    "args": ["-c", r#"
 set -eu
 count=0
 if test -f "$1"; then read -r count < "$1"; fi
 count=$((count + 1))
 printf '%s\n' "$count" > "$1"
-case "$count" in
-    1|2) printf '%s' "$SOFKA_TEST_EXEC_FIRST" ;;
-    3|4|5) printf '%s' "$SOFKA_TEST_EXEC_LAST" ;;
-    *) exit 1 ;;
-esac
+printf '%s' "$SOFKA_TEST_EXEC_CREDENTIAL"
 "#, "sofka-exec-test", counter.to_str().unwrap()],
-                "interactiveMode": "Never",
-                "env": [
-                    {"name": "SOFKA_TEST_EXEC_FIRST", "value": credential(CLIENT_V3, KEY, Some("2120-01-01T00:00:00Z"))},
-                    {"name": "SOFKA_TEST_EXEC_LAST", "value": credential(CLIENT_P521, CLIENT_P521_KEY, later_expiry)}
-                ]
-            }))
-            .unwrap(),
-        );
-            let result = crate::k8s::build_exec_client(config, false, disabled);
+                    "interactiveMode": "Never",
+                    "env": [
+                        {"name": "SOFKA_TEST_EXEC_CREDENTIAL", "value": credential}
+                    ]
+                }))
+                .unwrap(),
+            );
+            let result = crate::k8s::build_exec_client(config, false, disabled).await;
             let count = std::fs::read_to_string(&counter).unwrap();
             std::fs::remove_dir_all(&directory).unwrap();
             let built = result.unwrap();
             assert!(built.has_certificate());
             let client = built.client;
-            // Auth and TLS identity resolve once, then the standard builder
-            // resolves them again to report the exec certificate's expiry.
-            assert_eq!(count.trim(), "5");
+            // Single-shot async runner invokes the exec plugin exactly once.
+            assert_eq!(count.trim(), "1");
             assert_eq!(client.valid_until().unwrap().to_string(), expected_expiry);
             tokio::time::timeout(
                 std::time::Duration::from_secs(5),
@@ -992,8 +1486,9 @@ esac
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
-    async fn exec_tokens_run_the_plugin_once_per_credential_use() {
+    async fn exec_tokens_run_the_plugin_once() {
         let directory = std::env::temp_dir().join(format!(
             "sofka-exec-token-{}-{}",
             std::process::id(),
@@ -1018,62 +1513,72 @@ printf '%s' '{"apiVersion":"client.authentication.k8s.io/v1","kind":"ExecCredent
             }))
             .unwrap(),
         );
-        let result = crate::k8s::build_exec_client(config, false, false);
+        let result = crate::k8s::build_exec_client(config, false, false).await;
         let count = std::fs::read_to_string(&counter).unwrap();
         std::fs::remove_dir_all(&directory).unwrap();
         let built = result.unwrap();
         assert!(built.client.valid_until().is_none());
         assert!(!built.has_certificate());
-        // Once for the auth layer, once for the TLS identity lookup.
-        assert_eq!(count.trim(), "2");
+        assert_eq!(count.trim(), "1");
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn exec_certificate_lost_by_a_later_plugin_run_fails_the_build() {
-        let directory = std::env::temp_dir().join(format!(
-            "sofka-exec-partial-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir(&directory).unwrap();
-        let counter = directory.join("count");
-        let credential = serde_json::json!({
-            "apiVersion": "client.authentication.k8s.io/v1", "kind": "ExecCredential",
-            "status": {
-                "expirationTimestamp": "2120-01-01T00:00:00Z",
-                "clientCertificateData": std::str::from_utf8(CLIENT_V3).unwrap(),
-                "clientKeyData": std::str::from_utf8(KEY).unwrap()
-            }
-        })
-        .to_string();
+    async fn exec_empty_status_fails_the_build() {
         let mut config = without_identity(&config());
         config.auth_info.exec = Some(
             serde_json::from_value(serde_json::json!({
                 "apiVersion": "client.authentication.k8s.io/v1", "command": "sh",
-                "args": ["-c", r#"
-count=0
-if test -f "$1"; then read -r count < "$1"; fi
-count=$((count + 1))
-printf '%s\n' "$count" > "$1"
-if test "$count" -gt 1; then echo 'not logged in' >&2; exit 1; fi
-printf '%s' "$SOFKA_TEST_EXEC_CREDENTIAL"
-"#, "sofka-exec-test", counter.to_str().unwrap()],
-                "interactiveMode": "Never",
-                "env": [{"name": "SOFKA_TEST_EXEC_CREDENTIAL", "value": credential}]
+                "args": ["-c", r#"printf '{"apiVersion":"client.authentication.k8s.io/v1","kind":"ExecCredential","status":{}}'"#],
+                "interactiveMode": "Never"
             }))
             .unwrap(),
         );
-        let result = crate::k8s::build_exec_client(config, false, false);
-        std::fs::remove_dir_all(&directory).unwrap();
-        let error = result.err().expect("a client without credentials");
+        let error = crate::k8s::build_exec_client(config, false, false)
+            .await
+            .err()
+            .expect("empty exec status must fail");
         assert_eq!(
             error.to_string(),
             "Authentication command failed. Log in with your credential provider, then retry."
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn static_client_cert_and_exec_token_do_not_collide() {
+        for client_pem in [CLIENT_V3, CLIENT] {
+            let (url, task) = server(SERVER, &rustls::version::TLS13).await;
+            let mut config = config();
+            config.cluster_url = url;
+            config.auth_info.client_certificate_data = Some(STANDARD.encode(client_pem));
+            config.auth_info.client_key_data = Some(STANDARD.encode(KEY).into());
+            config.auth_info.exec = Some(
+                serde_json::from_value(serde_json::json!({
+                    "apiVersion": "client.authentication.k8s.io/v1", "command": "sh",
+                    "args": ["-c", r#"printf '{"apiVersion":"client.authentication.k8s.io/v1","kind":"ExecCredential","status":{"token":"combo-token","expirationTimestamp":"2099-01-01T00:00:00Z"}}'"#],
+                    "interactiveMode": "Never"
+                }))
+                .unwrap(),
+            );
+            let built = crate::k8s::build_exec_client(config, client_pem == CLIENT, false)
+                .await
+                .unwrap();
+            // Static client certificate must not be misidentified as an exec-issued cert.
+            assert!(built.client.valid_until().is_none());
+            assert!(!built.has_certificate());
+            tokio::time::timeout(Duration::from_secs(5), built.client.apiserver_version())
+                .await
+                .unwrap()
+                .unwrap();
+            let request = task.await.unwrap().unwrap();
+            assert!(
+                request
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer combo-token"),
+                "{request}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1108,7 +1613,9 @@ printf '%s' "$SOFKA_TEST_EXEC_CREDENTIAL"
                     .accept(stream)
                     .await
             });
-            let client = crate::k8s::build_client(config, false, false).unwrap();
+            let client = crate::k8s::build_client(config, false, false)
+                .await
+                .unwrap();
             let error = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
                 client.apiserver_version(),
@@ -1134,7 +1641,9 @@ printf '%s' "$SOFKA_TEST_EXEC_CREDENTIAL"
                     "hostname" => config.tls_server_name = Some("wrong.example".into()),
                     _ => {}
                 }
-                let client = crate::k8s::build_client(config, true, disabled).unwrap();
+                let client = crate::k8s::build_client(config, true, disabled)
+                    .await
+                    .unwrap();
                 let error = tokio::time::timeout(
                     std::time::Duration::from_secs(5),
                     client.apiserver_version(),
@@ -1213,7 +1722,7 @@ printf '%s' "$SOFKA_TEST_EXEC_CREDENTIAL"
                 config.root_cert = Some(vec![CertificateDer::from_pem_slice(ca).unwrap().to_vec()]);
                 config.auth_info.client_certificate_data = Some(STANDARD.encode(client_pem));
                 config.auth_info.client_key_data = Some(STANDARD.encode(client_key).into());
-                let client = crate::k8s::build_client(config, true, false).unwrap();
+                let client = crate::k8s::build_client(config, true, false).await.unwrap();
                 let version = tokio::time::timeout(
                     std::time::Duration::from_secs(5),
                     client.apiserver_version(),
@@ -1273,7 +1782,7 @@ printf '%s' "$SOFKA_TEST_EXEC_CREDENTIAL"
             let mut config = config();
             config.cluster_url = url;
             config.proxy_url = Some(proxy_url);
-            let client = crate::k8s::build_client(config, true, false).unwrap();
+            let client = crate::k8s::build_client(config, true, false).await.unwrap();
             let result = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
                 client.apiserver_version(),
@@ -1291,9 +1800,317 @@ printf '%s' "$SOFKA_TEST_EXEC_CREDENTIAL"
         }
     }
 
+    #[tokio::test]
+    async fn socks5_and_socks5h_proxies_send_percent_decoded_credentials() {
+        for scheme in ["socks5", "socks5h"] {
+            for (userinfo, want_user, want_pass) in [
+                ("u%3A1:p%402", "u:1", "p@2"),
+                ("user:p%25ss", "user", "p%ss"),
+            ] {
+                let (url, server_task) = server(SERVER, &rustls::version::TLS13).await;
+                let destination = url.authority().unwrap().to_string();
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let proxy_url = format!("{scheme}://{userinfo}@{}", listener.local_addr().unwrap())
+                    .parse()
+                    .unwrap();
+                let proxy_task = tokio::spawn(async move {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    assert_eq!(stream.read_u8().await.unwrap(), 5);
+                    let count = stream.read_u8().await.unwrap();
+                    let mut methods = vec![0; count as usize];
+                    stream.read_exact(&mut methods).await.unwrap();
+                    assert!(
+                        methods.contains(&2),
+                        "expected RFC 1929 username/password auth method (2), got {methods:?}"
+                    );
+                    stream.write_all(&[5, 2]).await.unwrap();
+                    assert_eq!(stream.read_u8().await.unwrap(), 1);
+                    let ulen = stream.read_u8().await.unwrap() as usize;
+                    let mut user = vec![0; ulen];
+                    stream.read_exact(&mut user).await.unwrap();
+                    let plen = stream.read_u8().await.unwrap() as usize;
+                    let mut pass = vec![0; plen];
+                    stream.read_exact(&mut pass).await.unwrap();
+                    stream.write_all(&[1, 0]).await.unwrap();
+
+                    let mut header = [0; 4];
+                    stream.read_exact(&mut header).await.unwrap();
+                    assert_eq!(&header[..3], &[5, 1, 0]);
+                    let length = match header[3] {
+                        1 => 4,
+                        3 => stream.read_u8().await.unwrap() as usize,
+                        4 => 16,
+                        other => panic!("unexpected SOCKS address type: {other}"),
+                    };
+                    let mut address = vec![0; length + 2];
+                    stream.read_exact(&mut address).await.unwrap();
+                    stream
+                        .write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0])
+                        .await
+                        .unwrap();
+                    let mut upstream = tokio::net::TcpStream::connect(destination).await.unwrap();
+                    let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
+                    (
+                        String::from_utf8(user).unwrap(),
+                        String::from_utf8(pass).unwrap(),
+                    )
+                });
+
+                let mut config = config();
+                config.cluster_url = url;
+                config.proxy_url = Some(proxy_url);
+                let client = crate::k8s::build_client(config, true, false).await.unwrap();
+                let version = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    client.apiserver_version(),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                assert_eq!(version.git_version, "v1.35.0");
+                let (got_user, got_pass) = proxy_task.await.unwrap();
+                assert_eq!(got_user, want_user);
+                assert_eq!(got_pass, want_pass);
+                server_task.await.unwrap().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn socks5_proxy_normalization_defaults_port_1080_and_handles_ipv6_and_case() {
+        let cases = [
+            (
+                "socks5://proxy.example",
+                "socks5",
+                "proxy.example:1080",
+                1080,
+                None,
+            ),
+            ("socks5://127.0.0.1", "socks5", "127.0.0.1:1080", 1080, None),
+            ("socks5://[::1]", "socks5", "[::1]:1080", 1080, None),
+            (
+                "SOCKS5H://proxy.example",
+                "socks5h",
+                "proxy.example:1080",
+                1080,
+                None,
+            ),
+            (
+                "SOCKS5H://user:pass@[::1]",
+                "socks5h",
+                "[::1]:1080",
+                1080,
+                Some(("user", "pass")),
+            ),
+            (
+                "socks5://user:pass@[::1]:9050",
+                "socks5",
+                "[::1]:9050",
+                9050,
+                Some(("user", "pass")),
+            ),
+            (
+                "socks5://user@127.0.0.1:1081",
+                "socks5",
+                "127.0.0.1:1081",
+                1081,
+                Some(("user", "")),
+            ),
+            (
+                "socks5://user:@127.0.0.1:1081",
+                "socks5",
+                "127.0.0.1:1081",
+                1081,
+                Some(("user", "")),
+            ),
+            (
+                "socks5://127.0.0.1:1081",
+                "socks5",
+                "127.0.0.1:1081",
+                1081,
+                None,
+            ),
+        ];
+        for (raw, want_scheme, want_authority, want_port, want_creds) in cases {
+            let uri: Uri = raw.parse().unwrap();
+            let normalized = normalize_socks5_proxy(&uri).unwrap();
+            assert_eq!(normalized.scheme_str(), Some(want_scheme), "{raw}");
+            assert_eq!(
+                normalized.authority().map(|a| a.as_str()),
+                Some(want_authority),
+                "{raw}"
+            );
+            assert_eq!(normalized.port_u16(), Some(want_port), "{raw}");
+            let creds = socks5_credentials(&uri).unwrap();
+            assert_eq!(
+                creds.as_ref().map(|(u, p)| (u.as_str(), p.as_str())),
+                want_creds,
+                "{raw}"
+            );
+        }
+
+        let missing_host = Uri::from_static("/no-host");
+        assert!(
+            normalize_socks5_proxy(&missing_host)
+                .unwrap_err()
+                .to_string()
+                .contains("missing a host")
+        );
+    }
+
+    #[tokio::test]
+    async fn socks5_supports_uppercase_scheme_empty_password_no_auth_and_ipv6_proxy() {
+        async fn run_case(
+            bind_addr: &str,
+            format_url: impl FnOnce(u16) -> String,
+            expect_auth: Option<(&'static str, &'static str)>,
+        ) {
+            let listener = match TcpListener::bind(bind_addr).await {
+                Ok(listener) => listener,
+                Err(_) if bind_addr.starts_with('[') => return,
+                Err(err) => panic!("bind {bind_addr}: {err}"),
+            };
+            let port = listener.local_addr().unwrap().port();
+            let proxy_url: Uri = format_url(port).parse().unwrap();
+            let (url, server_task) = server(SERVER, &rustls::version::TLS13).await;
+            let destination = url.authority().unwrap().to_string();
+
+            let proxy_task = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                assert_eq!(stream.read_u8().await.unwrap(), 5);
+                let count = stream.read_u8().await.unwrap();
+                let mut methods = vec![0; count as usize];
+                stream.read_exact(&mut methods).await.unwrap();
+                let got_auth = if expect_auth.is_some() {
+                    assert!(
+                        methods.contains(&2),
+                        "expected auth method 2, got {methods:?}"
+                    );
+                    stream.write_all(&[5, 2]).await.unwrap();
+                    assert_eq!(stream.read_u8().await.unwrap(), 1);
+                    let ulen = stream.read_u8().await.unwrap() as usize;
+                    let mut user = vec![0; ulen];
+                    stream.read_exact(&mut user).await.unwrap();
+                    let plen = stream.read_u8().await.unwrap() as usize;
+                    let mut pass = vec![0; plen];
+                    stream.read_exact(&mut pass).await.unwrap();
+                    stream.write_all(&[1, 0]).await.unwrap();
+                    Some((
+                        String::from_utf8(user).unwrap(),
+                        String::from_utf8(pass).unwrap(),
+                    ))
+                } else {
+                    assert!(
+                        methods.contains(&0) && !methods.contains(&2),
+                        "expected no-auth method 0 only, got {methods:?}"
+                    );
+                    stream.write_all(&[5, 0]).await.unwrap();
+                    None
+                };
+
+                let mut header = [0; 4];
+                stream.read_exact(&mut header).await.unwrap();
+                assert_eq!(&header[..3], &[5, 1, 0]);
+                let length = match header[3] {
+                    1 => 4,
+                    3 => stream.read_u8().await.unwrap() as usize,
+                    4 => 16,
+                    other => panic!("unexpected SOCKS address type: {other}"),
+                };
+                let mut address = vec![0; length + 2];
+                stream.read_exact(&mut address).await.unwrap();
+                stream
+                    .write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0])
+                    .await
+                    .unwrap();
+                let mut upstream = tokio::net::TcpStream::connect(destination).await.unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
+                got_auth
+            });
+
+            let mut config = config();
+            config.cluster_url = url;
+            config.proxy_url = Some(proxy_url);
+            let client = crate::k8s::build_client(config, true, false).await.unwrap();
+            let version = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                client.apiserver_version(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(version.git_version, "v1.35.0");
+            let got_auth = proxy_task.await.unwrap();
+            assert_eq!(
+                got_auth.as_ref().map(|(u, p)| (u.as_str(), p.as_str())),
+                expect_auth
+            );
+            server_task.await.unwrap().unwrap();
+        }
+
+        // Uppercase SOCKS5H:// with credentials.
+        run_case(
+            "127.0.0.1:0",
+            |p| format!("SOCKS5H://alice:secret@127.0.0.1:{p}"),
+            Some(("alice", "secret")),
+        )
+        .await;
+        // Empty password without colon (`user@host:port`).
+        run_case(
+            "127.0.0.1:0",
+            |p| format!("socks5://user@127.0.0.1:{p}"),
+            Some(("user", "")),
+        )
+        .await;
+        // Empty password with colon (`user:@host:port`).
+        run_case(
+            "127.0.0.1:0",
+            |p| format!("socks5://user:@127.0.0.1:{p}"),
+            Some(("user", "")),
+        )
+        .await;
+        // No-auth (`socks5://host:port`).
+        run_case("127.0.0.1:0", |p| format!("socks5://127.0.0.1:{p}"), None).await;
+        // IPv6 proxy host with credentials (`socks5://user:pass@[::1]:port`).
+        run_case(
+            "[::1]:0",
+            |p| format!("socks5://user:pass@[::1]:{p}"),
+            Some(("user", "pass")),
+        )
+        .await;
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn https_proxy_does_not_receive_the_cluster_client_certificate() {
+        const CHILD: &str = "SOFKA_TEST_HTTPS_PROXY_NO_CLIENT_CERT";
+        if std::env::var_os(CHILD).is_none() {
+            let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "legacy_tls::tests::https_proxy_does_not_receive_the_cluster_client_certificate",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env(
+                    "SSL_CERT_FILE",
+                    concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tls/ca.pem"),
+                )
+                .env_remove("SSL_CERT_DIR")
+                .kill_on_drop(true);
+            let output = tokio::time::timeout(Duration::from_secs(30), command.output())
+                .await
+                .expect("HTTPS proxy child test timeout")
+                .expect("run HTTPS proxy child test");
+            assert!(
+                output.status.success(),
+                "HTTPS proxy child test failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
         for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
             for (client_pem, exec) in [(CLIENT, false), (CLIENT_V3, false), (CLIENT_V3, true)] {
                 let (url, server_task) = server(SERVER, version).await;
@@ -1366,7 +2183,9 @@ printf '%s' "$SOFKA_TEST_EXEC_CREDENTIAL"
                         .unwrap(),
                     );
                 }
-                let client = crate::k8s::build_client(config, client_pem == CLIENT, false).unwrap();
+                let client = crate::k8s::build_client(config, client_pem == CLIENT, false)
+                    .await
+                    .unwrap();
                 let version =
                     tokio::time::timeout(Duration::from_secs(5), client.apiserver_version())
                         .await
@@ -1377,5 +2196,183 @@ printf '%s' "$SOFKA_TEST_EXEC_CREDENTIAL"
                 proxy_task.await.unwrap();
             }
         }
+    }
+
+    #[tokio::test]
+    async fn https_proxy_does_not_inherit_cluster_root_cert_or_accept_invalid_certs() {
+        for accept_invalid_certs in [false, true] {
+            let tls = ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![CertificateDer::from_pem_slice(SERVER).unwrap()],
+                    PrivateKeyDer::from_pem_slice(SERVER_KEY).unwrap(),
+                )
+                .unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let proxy_url = format!(
+                "https://localhost:{}",
+                listener.local_addr().unwrap().port()
+            )
+            .parse()
+            .unwrap();
+            let proxy_task = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                tokio_rustls::TlsAcceptor::from(Arc::new(tls))
+                    .accept(stream)
+                    .await
+            });
+            let mut config = without_identity(&config());
+            config.cluster_url = "https://127.0.0.1:1".parse().unwrap();
+            config.proxy_url = Some(proxy_url);
+            config.root_cert = Some(vec![CertificateDer::from_pem_slice(CA).unwrap().to_vec()]);
+            config.accept_invalid_certs = accept_invalid_certs;
+            let client = crate::k8s::build_client(config, false, false)
+                .await
+                .unwrap();
+            let err = tokio::time::timeout(Duration::from_secs(5), client.apiserver_version())
+                .await
+                .unwrap()
+                .unwrap_err();
+            let msg = format!("{:#}", anyhow::Error::new(err));
+            assert!(
+                msg.contains("UnknownIssuer"),
+                "accept_invalid_certs={accept_invalid_certs}: {msg}"
+            );
+            assert!(proxy_task.await.unwrap().is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn https_proxy_respects_no_tls_resumption() {
+        const CHILD: &str = "SOFKA_TEST_HTTPS_PROXY_RESUMPTION";
+        if std::env::var_os(CHILD).is_none() {
+            let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "legacy_tls::tests::https_proxy_respects_no_tls_resumption",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env(
+                    "SSL_CERT_FILE",
+                    concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tls/ca.pem"),
+                )
+                .env_remove("SSL_CERT_DIR")
+                .kill_on_drop(true);
+            let output = tokio::time::timeout(Duration::from_secs(30), command.output())
+                .await
+                .expect("HTTPS proxy resumption child timeout")
+                .expect("run HTTPS proxy resumption child");
+            assert!(
+                output.status.success(),
+                "HTTPS proxy resumption child failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+        for disabled in [false, true] {
+            let tls = ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![CertificateDer::from_pem_slice(SERVER).unwrap()],
+                    PrivateKeyDer::from_pem_slice(SERVER_KEY).unwrap(),
+                )
+                .unwrap();
+            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let proxy_url = format!(
+                "https://localhost:{}",
+                listener.local_addr().unwrap().port()
+            )
+            .parse()
+            .unwrap();
+            let proxy_task = tokio::spawn(async move {
+                let mut resumed = Vec::new();
+                for _ in 0..2 {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let mut stream = acceptor.accept(stream).await.unwrap();
+                    resumed.push(
+                        stream.get_ref().1.handshake_kind() == Some(rustls::HandshakeKind::Resumed),
+                    );
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        request.push(stream.read_u8().await.unwrap());
+                    }
+                    stream
+                        .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await
+                        .unwrap();
+                    let _ = stream.shutdown().await;
+                }
+                resumed
+            });
+            let mut config = without_identity(&config());
+            config.cluster_url = "https://127.0.0.1:1".parse().unwrap();
+            config.proxy_url = Some(proxy_url);
+            let client = crate::k8s::build_client(config, false, disabled)
+                .await
+                .unwrap();
+            for _ in 0..2 {
+                let _ = tokio::time::timeout(Duration::from_secs(5), client.apiserver_version())
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(proxy_task.await.unwrap(), vec![false, !disabled]);
+        }
+    }
+
+    #[tokio::test]
+    async fn no_retry_extension_bypasses_server_retry_on_503() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_task = hits.clone();
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_task.fetch_add(1, Ordering::SeqCst);
+                let mut buf = Vec::new();
+                while !buf.ends_with(b"\r\n\r\n") {
+                    if let Ok(b) = stream.read_u8().await {
+                        buf.push(b);
+                    } else {
+                        break;
+                    }
+                }
+                let body = r#"{"kind":"Status","status":"Failure","reason":"ServiceUnavailable","code":503}"#;
+                let _ = stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nRetry-After: 60\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            }
+        });
+        let mut config = Config::new(url.parse().unwrap());
+        config.default_retry = true;
+        let client = crate::k8s::build_client(config, false, false)
+            .await
+            .unwrap();
+        let req = http::Request::get("/apis/broken.example/v1")
+            .extension(NoRetry)
+            .body(Body::empty())
+            .unwrap();
+        let resp = tokio::time::timeout(Duration::from_secs(2), client.send(req))
+            .await
+            .expect("NoRetry must not sleep for Retry-After or backoff")
+            .unwrap();
+        assert_eq!(resp.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        server_task.abort();
     }
 }

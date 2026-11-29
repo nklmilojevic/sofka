@@ -12,9 +12,8 @@ pub async fn values(
         context: context.map(str::to_owned),
         ..Default::default()
     };
-    let mut config = kubeconfig::from_custom(kubeconfig.clone(), &options).await?;
-    proxy::configure(&mut config, &kubeconfig, context);
-    let client = build_client(config, allow_v1_client_cert, no_tls_resumption)?;
+    let config = kubeconfig::from_custom(kubeconfig, &options)?;
+    let client = build_client(config, allow_v1_client_cert, no_tls_resumption).await?;
     if namespaces {
         let api = Api::<k8s_openapi::api::core::v1::Namespace>::all(client);
         let list = api.list(&ListParams::default()).await?;

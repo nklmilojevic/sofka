@@ -209,9 +209,16 @@ async fn the_same_certificate_again_keeps_the_watch_and_retries_later() {
     app.handle_msg(renewed(&app, valid_until, INSTALLED));
 
     assert_eq!(app.generation, generation);
-    app.renew_credentials_at(valid_until + SignedDuration::from_secs(10));
+    let after = Instant::now();
+    app.renew_credentials_with(
+        valid_until + SignedDuration::from_secs(10),
+        after + Duration::from_secs(10),
+    );
     assert!(app.credential_attempt.is_none(), "retries wait");
-    app.renew_credentials_at(valid_until + SignedDuration::from_secs(30));
+    app.renew_credentials_with(
+        valid_until + SignedDuration::from_secs(30),
+        after + Duration::from_secs(31),
+    );
     assert!(app.credential_attempt.is_some());
 }
 
@@ -250,9 +257,16 @@ async fn a_failed_renewal_explains_refused_requests_and_retries_later() {
         "watch failed; retrying: ApiError: pods is forbidden: Forbidden"
     );
 
-    app.renew_credentials_at(expiry() + SignedDuration::from_secs(10));
+    let after = Instant::now();
+    app.renew_credentials_with(
+        expiry() + SignedDuration::from_secs(10),
+        after + Duration::from_secs(10),
+    );
     assert!(app.credential_attempt.is_none(), "retries wait");
-    app.renew_credentials_at(expiry() + SignedDuration::from_secs(30));
+    app.renew_credentials_with(
+        expiry() + SignedDuration::from_secs(30),
+        after + Duration::from_secs(31),
+    );
     assert!(app.credential_attempt.is_some());
 }
 
@@ -272,7 +286,10 @@ async fn a_failed_renewal_before_expiry_leaves_unrelated_failures_alone() {
 async fn an_expired_certificate_from_the_plugin_keeps_the_login_hint() {
     let (mut app, mut rx) = app_with_exec_certificate();
     fail_renewal(&mut app, &mut rx, expiry()).await;
-    app.renew_credentials_at(expiry() + SignedDuration::from_secs(30));
+    app.renew_credentials_with(
+        expiry() + SignedDuration::from_secs(30),
+        Instant::now() + Duration::from_secs(31),
+    );
     let generation = app.generation;
 
     app.handle_msg(renewed(&app, expiry(), INSTALLED));
@@ -376,15 +393,25 @@ async fn refused_credentials_retry_on_the_timer_until_the_watch_recovers() {
     fail_renewal(&mut app, &mut rx, now).await;
 
     // No further watch error is needed: the watch backs off between them.
-    app.renew_credentials_at(now + SignedDuration::from_secs(10));
+    let after = Instant::now();
+    app.renew_credentials_with(
+        now + SignedDuration::from_secs(10),
+        after + Duration::from_secs(10),
+    );
     assert!(app.credential_attempt.is_none(), "retries wait");
-    app.renew_credentials_at(now + SignedDuration::from_secs(30));
+    app.renew_credentials_with(
+        now + SignedDuration::from_secs(30),
+        after + Duration::from_secs(31),
+    );
     assert!(app.credential_attempt.is_some());
     let msg = renewal_result(&mut rx).await;
     app.handle_msg(msg);
 
     recovered(&mut app);
-    app.renew_credentials_at(now + SignedDuration::from_secs(60));
+    app.renew_credentials_with(
+        now + SignedDuration::from_secs(60),
+        after + Duration::from_secs(62),
+    );
     assert!(app.credential_attempt.is_none());
 }
 

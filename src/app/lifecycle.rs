@@ -1373,7 +1373,7 @@ impl App {
                 request,
                 claim,
                 result,
-            } if epoch == self.context_epoch && request == self.rediscovery_request => {
+            } if epoch == self.context_epoch && request == self.api_resources_request => {
                 self.receive_api_resources_refresh(generation, claim, result);
             }
             Msg::Deleted { generation, key } if generation == self.generation => {

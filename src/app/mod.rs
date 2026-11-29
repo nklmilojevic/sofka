@@ -2223,8 +2223,8 @@ pub struct App {
     /// The renewal in flight is for an expiring certificate, which a
     /// recovered watch does not make unnecessary.
     credential_attempt_for_expiry: bool,
-    /// No renewal attempt before this time.
-    credential_retry_at: Option<k8s_openapi::jiff::Timestamp>,
+    /// No renewal attempt before this monotonic instant.
+    credential_retry_at: Option<std::time::Instant>,
     /// Why the last renewal failed. Watch failures show it instead of the
     /// transport error, which never names the expired certificate.
     credential_error: Option<String>,
@@ -2782,6 +2782,10 @@ pub struct App {
     /// The latest miss-triggered API discovery. Results of earlier runs are
     /// dropped, so each retry is answered by its own discovery.
     pub(super) rediscovery_request: u64,
+    /// Separate counter for `:api-resources` background refreshes so opening
+    /// or refreshing `:api-resources` does not cancel an in-flight miss
+    /// rediscovery (or vice versa).
+    pub(super) api_resources_request: u64,
     /// Notifications waiting for the main loop to deliver (bell, desktop
     /// escape sequence, notifier subprocess). Drained once per frame and
     /// joined, so a burst arriving in one batch is one delivery — sinks
@@ -3192,6 +3196,7 @@ impl App {
             last_rediscovery: None,
             pending_rediscovery: None,
             rediscovery_request: 0,
+            api_resources_request: 0,
             pending_notify: Vec::new(),
             prev_revisions: PrevRevisions::default(),
             timeline_target: None,
@@ -3371,6 +3376,8 @@ impl App {
     pub(super) fn overlay_return(&self) -> Mode {
         if self.confirm_return == Mode::PvcExplore && self.pvc.active {
             Mode::PvcExplore
+        } else if self.confirm_return == Mode::Contexts {
+            Mode::Contexts
         } else if self.over_dir_browser() {
             Mode::Dir
         } else if self.over_argocd_view() {

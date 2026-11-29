@@ -127,6 +127,7 @@ async fn negotiates_tables_and_preserves_scope_across_pages() {
         assert_eq!(params["fieldSelector"], "metadata.name=one");
         assert_eq!(params["limit"], "500");
     }
+    assert!(!query(&seen[1].uri).contains_key("resourceVersion"));
     assert_eq!(query(&seen[1].uri)["continue"], "next/page+");
 }
 
@@ -151,10 +152,47 @@ async fn ordinary_json_and_406_keep_the_resource_fallback() {
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), if rejected { 2 } else { 1 });
         if rejected {
-            assert_eq!(seen[1].accept, "application/json");
-            assert!(!query(&seen[1].uri).contains_key("includeObject"));
+            assert_eq!(seen[1].accept, ACCEPT_METADATA);
+            let params = query(&seen[1].uri);
+            assert!(!params.contains_key("includeObject"));
+            assert_eq!(params["limit"], "1");
         }
     }
+
+    // If PartialObjectMetadataList also returns 406, fall back once to plain
+    // JSON while still capping the probe to limit=1.
+    let (feed, mut rx, seen) = mock(vec![
+        Reply::Json(406, status(406)),
+        Reply::Json(406, status(406)),
+        Reply::Json(200, list),
+    ]);
+    feed.run(RETRY_INTERVAL, REFRESH_INTERVAL).await;
+    assert!(matches!(
+        rx.recv().await,
+        Some(Msg::ServerTable {
+            update: Update::Unavailable,
+            ..
+        })
+    ));
+    {
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen[2].accept, "application/json");
+        assert_eq!(query(&seen[2].uri)["limit"], "1");
+    }
+
+    // A 406 on a continuation page must fail immediately without probing.
+    let mut first = table("one", "8", json!(1));
+    first["metadata"]["continue"] = json!("next");
+    let (feed, _rx, seen) = mock(vec![Reply::Json(200, first), Reply::Json(406, status(406))]);
+    assert!(
+        feed.list()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("changed during pagination")
+    );
+    assert_eq!(seen.lock().unwrap().len(), 2);
 }
 
 #[tokio::test]
@@ -292,7 +330,7 @@ async fn refreshes_after_watch_rejection_silence_and_expiry() {
     let retry = Duration::from_millis(30);
     let refresh = Duration::from_millis(70);
     for (reply, min_wait) in [
-        (Reply::Json(406, status(406)), retry),
+        (Reply::Json(406, status(406)), refresh),
         (Reply::Pending, refresh),
         (
             Reply::Events(format!(
@@ -336,6 +374,42 @@ async fn refreshes_after_watch_rejection_silence_and_expiry() {
         let seen = seen.lock().unwrap();
         assert!(seen[2].time.duration_since(began) >= min_wait);
     }
+}
+
+#[tokio::test]
+async fn resource_version_zero_skips_watch_and_polls_at_refresh_interval() {
+    let retry = Duration::from_millis(20);
+    let refresh = Duration::from_millis(80);
+    let mut t1 = table("one", "0", json!(1));
+    t1["metadata"]["resourceVersion"] = json!("0");
+    let mut t2 = table("one", "0", json!(2));
+    t2["metadata"]["resourceVersion"] = json!("0");
+    let (feed, mut rx, seen) = mock(vec![Reply::Json(200, t1), Reply::Json(200, t2)]);
+    let began = Instant::now();
+    let task = tokio::spawn(feed.run(retry, refresh));
+    timeout(Duration::from_secs(2), async {
+        for expected in [1, 2] {
+            match rx.recv().await {
+                Some(Msg::ServerTable {
+                    update: Update::Replace(table),
+                    ..
+                }) => assert_eq!(table.rows[0].cells[1], expected),
+                _ => panic!("unexpected Table message"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    task.abort();
+    let seen = seen.lock().unwrap();
+    assert_eq!(
+        seen.len(),
+        2,
+        "must not start a watch for resourceVersion=0"
+    );
+    assert!(!query(&seen[0].uri).contains_key("watch"));
+    assert!(!query(&seen[1].uri).contains_key("watch"));
+    assert!(seen[1].time.duration_since(began) >= refresh);
 }
 
 #[tokio::test]

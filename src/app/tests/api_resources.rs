@@ -164,7 +164,7 @@ async fn refresh_updates_discovery_and_keeps_rows_on_error() {
     assert!(!app.store.synced);
     assert_eq!(app.rows().len(), initial_count);
     let claim = current_claim(&app);
-    let request = app.rediscovery_request;
+    let request = app.api_resources_request;
 
     // A failure restores synced state and preserves existing rows.
     app.handle_msg(Msg::ApiResourcesRefreshed {
@@ -182,7 +182,7 @@ async fn refresh_updates_discovery_and_keeps_rows_on_error() {
     // Refresh again and receive a discovery with a new CRD.
     app.handle_key(press(KeyCode::Char('r'))).unwrap();
     let claim = current_claim(&app);
-    let request = app.rediscovery_request;
+    let request = app.api_resources_request;
     let fresh = crate::k8s::Discovery::from_legacy(vec![json!({
         "groupVersion": "example.io/v1alpha1",
         "resources": [
@@ -212,11 +212,11 @@ async fn overlapping_refreshes_drop_superseded_responses_before_applying_discove
     // Trigger two overlapping refreshes.
     app.handle_key(press(KeyCode::Char('r'))).unwrap();
     let first_claim = current_claim(&app);
-    let first_request = app.rediscovery_request;
+    let first_request = app.api_resources_request;
 
     app.handle_key(press(KeyCode::Char('r'))).unwrap();
     let second_claim = current_claim(&app);
-    let second_request = app.rediscovery_request;
+    let second_request = app.api_resources_request;
     assert!(second_request > first_request);
 
     // The newer response arrives first and updates discovery and rows.
