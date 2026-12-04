@@ -1036,11 +1036,12 @@ include those conditions. Row filters can search the route paths.
   Markers stay visible through filters, do not move a paused viewport, and are
   excluded from sofka copy/save. Clearing or replacing the buffer removes them.
   Their storage is bounded by the active log buffer cap.
-- **VictoriaLogs integration** (`L` / `:vlogs`) - log history from a
-  VictoriaLogs backend for a pod, container, workload, service, or whole
-  namespace, covering restarted and deleted pods. Zero config: sofka finds the
-  service in-cluster and reaches it through the API-server proxy. See
-  [Providers](providers.md#log-provider-victorialogs).
+- **Log provider integration** (`L` / `:vlogs` / `:loki`) - log history and
+  live following from a VictoriaLogs or Grafana Loki backend for a pod,
+  container, workload, service, or whole namespace, covering restarted and
+  deleted pods. Zero config: sofka finds a VictoriaLogs or Loki service
+  in-cluster and reaches it through the API-server proxy. See
+  [Providers](providers.md#log-provider-victorialogs-and-loki).
 - **Log links** (`L`) - open the selection in Cloud Logging, with the pod,
   workload selector, CronJob, namespace, or node filter set. Zero config on GKE
   clusters named by gcloud. `type = "link"` fills a URL template for any other

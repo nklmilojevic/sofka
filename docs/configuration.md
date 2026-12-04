@@ -522,25 +522,25 @@ and NAME stay fixed; `pin = []` fixes none. See
 
 Each of these is documented where the feature itself is:
 
-| Section               | What it does                                | Docs                                                       |
-| --------------------- | ------------------------------------------- | ---------------------------------------------------------- |
-| `[views]`             | columns and navigation per view             | [Views and thresholds](views.md)                           |
-| `[thresholds]`        | RESTARTS/CPU/MEM/utilization coloring bands | [Views and thresholds](views.md#thresholds)                |
-| `[[plugins]]`         | shell-out commands bound to key chords      | [Plugins](plugins.md)                                      |
-| `[[bookmarks]]`       | saved navigation commands                   | [Plugins](plugins.md#bookmarks)                            |
-| `[[workspaces]]`      | named sets of views for one task            | [Plugins](plugins.md#workspaces)                           |
-| `[[forwards]]`        | saved port-forwards, optionally autostarted | [Plugins](plugins.md#saved-forwards)                       |
-| `[[guardrails]]`      | enforced rules on destructive actions       | [Safety](safety.md#guardrails)                             |
-| `[logs]`              | tail, buffer, `since`, JSON view and times  | [Log controls](debugging.md#log-controls)                  |
-| `[notify]`            | bell and desktop notification delivery      | [Notifications](debugging.md#notifications)                |
-| `[keys]`              | built-in keyboard bindings                  | [Key bindings](keybindings.md)                             |
-| `[debug]`             | pod and node debug images and profiles      | [Debug containers](debugging.md#debug-containers-and-pods) |
-| `[bundle]`            | redaction and size caps for `:bundle`       | [Diagnostic bundles](debugging.md#diagnostic-bundles)      |
-| `[logging]`           | sofka's own structured log file             | [Runtime diagnostics](debugging.md#runtime-diagnostics)    |
-| `[pvc_explore]`       | helper pod image, TTL, resources            | [PVC explore](features.md#pvc-explore)                     |
-| `[providers.metrics]` | Prometheus/VictoriaMetrics for `:rightsize` | [Providers](providers.md#right-sizing-metrics-provider)    |
-| `[providers.logs]`    | VictoriaLogs or log UI link for `L`         | [Providers](providers.md#log-provider-victorialogs)        |
-| `[fleet]`             | contexts in the cross-cluster dashboard     | [Providers](providers.md#fleet-dashboard)                  |
+| Section               | What it does                                | Docs                                                         |
+| --------------------- | ------------------------------------------- | ------------------------------------------------------------ |
+| `[views]`             | columns and navigation per view             | [Views and thresholds](views.md)                             |
+| `[thresholds]`        | RESTARTS/CPU/MEM/utilization coloring bands | [Views and thresholds](views.md#thresholds)                  |
+| `[[plugins]]`         | shell-out commands bound to key chords      | [Plugins](plugins.md)                                        |
+| `[[bookmarks]]`       | saved navigation commands                   | [Plugins](plugins.md#bookmarks)                              |
+| `[[workspaces]]`      | named sets of views for one task            | [Plugins](plugins.md#workspaces)                             |
+| `[[forwards]]`        | saved port-forwards, optionally autostarted | [Plugins](plugins.md#saved-forwards)                         |
+| `[[guardrails]]`      | enforced rules on destructive actions       | [Safety](safety.md#guardrails)                               |
+| `[logs]`              | tail, buffer, `since`, JSON view and times  | [Log controls](debugging.md#log-controls)                    |
+| `[notify]`            | bell and desktop notification delivery      | [Notifications](debugging.md#notifications)                  |
+| `[keys]`              | built-in keyboard bindings                  | [Key bindings](keybindings.md)                               |
+| `[debug]`             | pod and node debug images and profiles      | [Debug containers](debugging.md#debug-containers-and-pods)   |
+| `[bundle]`            | redaction and size caps for `:bundle`       | [Diagnostic bundles](debugging.md#diagnostic-bundles)        |
+| `[logging]`           | sofka's own structured log file             | [Runtime diagnostics](debugging.md#runtime-diagnostics)      |
+| `[pvc_explore]`       | helper pod image, TTL, resources            | [PVC explore](features.md#pvc-explore)                       |
+| `[providers.metrics]` | Prometheus/VictoriaMetrics for `:rightsize` | [Providers](providers.md#right-sizing-metrics-provider)      |
+| `[providers.logs]`    | VictoriaLogs, Loki, or log UI link for `L`  | [Providers](providers.md#log-provider-victorialogs-and-loki) |
+| `[fleet]`             | contexts in the cross-cluster dashboard     | [Providers](providers.md#fleet-dashboard)                    |
 
 ## Action journal files
 

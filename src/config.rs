@@ -889,24 +889,25 @@ pub struct MetricsProviderConfig {
     pub headers: HashMap<String, String>,
 }
 
-/// One log backend: `type = "victorialogs"`, or `"gcp"` / `"link"` to open
-/// a web log UI instead (see [`crate::providers::LogLink`]).
+/// One log backend: `type = "victorialogs"` or `type = "loki"`, or `"gcp"` /
+/// `"link"` to open a web log UI instead (see [`crate::providers::LogLink`]).
 ///
 /// Everything here is optional except `type` — even the whole section:
-/// without one (or without `url`), sofka autodiscovers a VictoriaLogs
+/// without one (or without `url`), sofka autodiscovers a VictoriaLogs or Loki
 /// service in the cluster and reaches it through the API-server proxy.
 ///
 /// ```toml
 /// [providers.logs]
-/// type = "victorialogs"
+/// type = "victorialogs"               # or "loki"
 /// url = "https://vlogs.example.com"   # omit to autodiscover in-cluster
 /// lookback = "1h"          # optional: initial query window (s/m/h/d/w, compound like 1h30m)
 /// limit = 300              # optional: lines fetched by the initial query
 ///
 /// [providers.logs.headers]         # optional: sent with every request
 /// Authorization = "Bearer <token>"
+/// # X-Scope-OrgID = "tenant-1"     # multi-tenant Loki header
 ///
-/// [providers.logs.fields]          # optional: ingested field names
+/// [providers.logs.fields]          # optional: ingested field/label names
 /// namespace = "kubernetes.pod_namespace"
 /// pod = "kubernetes.pod_name"
 /// container = "kubernetes.container_name"
@@ -914,27 +915,30 @@ pub struct MetricsProviderConfig {
 #[derive(Debug, Default, Clone, Deserialize)]
 #[serde(default)]
 pub struct LogProviderConfig {
-    /// Backend kind: `"victorialogs"`, `"gcp"`, or `"link"`.
+    /// Backend kind: `"victorialogs"`, `"loki"`, `"gcp"`, or `"link"`.
     #[serde(rename = "type")]
     pub kind: String,
-    /// Base URL of the backend, e.g. `https://vlogs.example.com` or
-    /// `http://localhost:9428` (via a port-forward). Empty/omitted:
-    /// autodiscover a VictoriaLogs service and use the API-server proxy.
-    /// For `type = "link"`, the URL template.
+    /// Base URL of the backend, e.g. `https://vlogs.example.com`,
+    /// `https://loki.example.com`, or `http://localhost:3100` (via a
+    /// port-forward). Empty/omitted: autodiscover a matching service in the
+    /// cluster and use the API-server proxy. For `type = "link"`, the URL
+    /// template.
     pub url: String,
     /// How far back the initial query reaches (`"30m"`, `"1h"`, `"2d"`).
     pub lookback: Option<String>,
     /// Number of lines fetched by the initial query.
     pub limit: Option<usize>,
-    /// Extra HTTP headers, e.g. an Authorization bearer token.
+    /// Extra HTTP headers, e.g. an Authorization bearer token or Loki's
+    /// `X-Scope-OrgID` tenant header.
     pub headers: HashMap<String, String>,
-    /// Log-record field names as ingested by the log shipper.
+    /// Log-record field/label names as ingested by the log shipper.
     pub fields: LogProviderFields,
 }
 
-/// Field-name mapping for a log backend. Defaults match the vector setup from
-/// the VictoriaLogs Kubernetes docs; other shippers name these differently
-/// (discover yours via `/select/logsql/stream_field_names`).
+/// Field/label-name mapping for a log backend. Defaults match the vector setup
+/// for VictoriaLogs and bare `namespace`/`pod`/`container` labels for Loki;
+/// other shippers name these differently (auto-detected via
+/// `/select/logsql/stream_field_names` or `/loki/api/v1/labels`).
 #[derive(Debug, Default, Clone, Deserialize)]
 #[serde(default)]
 pub struct LogProviderFields {

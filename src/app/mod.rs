@@ -1100,7 +1100,7 @@ const PALETTE_COMMANDS: &[PaletteCommand] = &[
     },
     PaletteCommand {
         action: PaletteAction::ProviderLogs,
-        names: &["vlogs", "plogs", "providerlogs"],
+        names: &["vlogs", "loki", "plogs", "providerlogs"],
     },
     PaletteCommand {
         action: PaletteAction::Skin,

@@ -32,13 +32,13 @@ it through the API-server proxy.
 
 ```toml
 [providers.metrics]
-type = "prometheus"        # or "victoriametrics" (same query API)
-url = "https://prom.example.com"   # omit to autodiscover in-cluster
-window = "7d"              # lookback for the P50/P95/P99 quantiles
-step = "5m"                # subquery resolution for the CPU rate()
-headroom = 15              # percent added over P95 for the suggestion
+type = "prometheus" # or "victoriametrics" (same query API)
+url = "https://prom.example.com" # omit to autodiscover in-cluster
+window = "7d" # lookback for the P50/P95/P99 quantiles
+step = "5m" # subquery resolution for the CPU rate()
+headroom = 15 # percent added over P95 for the suggestion
 
-[providers.metrics.headers]        # optional
+[providers.metrics.headers] # optional
 Authorization = "Bearer <token>"
 ```
 
@@ -48,36 +48,70 @@ It uses the standard cAdvisor metric names
 VictoriaMetrics **cluster** mode (vmselect) needs a tenant path in the `url`.
 Single-node VM and Prometheus serve the API at the root and autodiscover fine.
 
-## Log provider (VictoriaLogs)
+## Log provider (VictoriaLogs and Loki)
 
-`L` (or `:vlogs`) opens log history for the selection - pod, container, workload,
-service, or whole namespace - from a VictoriaLogs backend instead of the kubelet:
-a lookback query and a live tail, in the same logs view. It covers restarted and
-deleted pods, because the backend still has what the kubelet dropped.
+`L` (or `:vlogs`, `:loki`) opens log history for the selection - pod, container,
+workload, service, or whole namespace - from a **VictoriaLogs** or **Grafana
+Loki** backend instead of the kubelet: a lookback query and live following, in
+the same logs view. It covers restarted and deleted pods, because the backend
+still has what the kubelet dropped.
 
-With no configuration, sofka finds the VictoriaLogs `Service` by its well-known
-labels (Helm charts and the VictoriaMetrics operator), queries it through the
-Kubernetes API-server service proxy, and reuses your kubeconfig credentials.
+With no configuration, sofka finds a VictoriaLogs `Service` first (Helm charts
+and the VictoriaMetrics operator) and falls back to a Grafana Loki
+query/gateway `Service` (`grafana/loki` gateway, query-frontend, read, querier,
+single-binary, or `app=loki` installs) if no VictoriaLogs service is found. It
+queries the discovered service through the Kubernetes API-server service proxy
+and reuses your kubeconfig credentials. If matching services exist in more than
+one namespace, autodiscovery fails closed and asks you to set `url` explicitly.
 
 ```toml
 [providers.logs]
-type = "victorialogs"
-url = "https://vlogs.example.com"  # omit to autodiscover in-cluster
-lookback = "1h"                    # initial query window (s/m/h/d/w, compound like 1h30m)
-limit = 300                        # lines fetched by the initial query
+type = "victorialogs" # or "loki"
+url = "https://vlogs.example.com" # omit to autodiscover in-cluster
+lookback = "1h" # initial query window (s/m/h/d/w, compound like 1h30m)
+limit = 300 # lines fetched by the initial query
 
-[providers.logs.headers]           # optional, sent with every request
+[providers.logs.headers] # optional, sent with every request
 Authorization = "Bearer <token>"
 
-# Field names as ingested by your log shipper. Omit this section to let
-# sofka detect the convention from the backend's stream fields — vector,
-# fluentd, fluent-bit, OpenTelemetry, and bare namespace/pod/container
+# Field/label names as ingested by your log shipper. Omit this section to let
+# sofka detect the convention from the backend's stream fields or Loki labels
+# — vector, fluentd, fluent-bit, OpenTelemetry, and bare namespace/pod/container
 # names are recognized. Configure only for exotic pipelines.
 [providers.logs.fields]
 namespace = "kubernetes.pod_namespace"
 pod = "kubernetes.pod_name"
 container = "kubernetes.container_name"
 ```
+
+For Grafana Loki (including multi-tenant Loki via `X-Scope-OrgID`), set
+`type = "loki"`. Omit `url` to autodiscover an in-cluster Loki service over the
+API-server proxy; non-credential headers such as `X-Scope-OrgID` are forwarded
+to autodiscovered services while `Authorization`, `Cookie`, and other
+credential headers require an explicit `url`:
+
+```toml
+[providers.logs]
+type = "loki"
+url = "https://loki.example.com" # omit to autodiscover in-cluster
+lookback = "1h"
+limit = 300
+
+[providers.logs.headers]
+X-Scope-OrgID = "tenant-1"
+
+# Defaults for Loki are bare namespace/pod/container labels; omit to
+# auto-detect via /loki/api/v1/labels (e.g. kubernetes_pod_name).
+[providers.logs.fields]
+namespace = "namespace"
+pod = "pod"
+container = "container"
+```
+
+Loki lookback queries use `/loki/api/v1/query_range` with LogQL stream
+selectors, and live following polls `/loki/api/v1/query_range` incrementally
+from the last nanosecond timestamp with deduplication and backoff so it works
+reliably both directly and through the Kubernetes API-server service proxy.
 
 ## Log links (Cloud Logging and other log UIs)
 
@@ -97,15 +131,15 @@ the Cloud Logging Logs Explorer for the project, filtered to the selection:
 - a namespace or a node by its own field
 
 The detection uses the kubeconfig cluster name, never the context name, so you
-can rename contexts freely. To keep VictoriaLogs on a GKE cluster, set
-`type = "victorialogs"`. To use Cloud Logging when the cluster name does not
-follow the gcloud format, there is no workaround yet: sofka needs the project,
-location, and cluster from it.
+can rename contexts freely. To keep VictoriaLogs or Loki on a GKE cluster, set
+`type = "victorialogs"` or `type = "loki"`. To use Cloud Logging when the
+cluster name does not follow the gcloud format, there is no workaround yet:
+sofka needs the project, location, and cluster from it.
 
 ```toml
 [providers.logs]
 type = "gcp"
-lookback = "1h"   # optional: the time range the Logs Explorer opens with
+lookback = "1h" # optional: the time range the Logs Explorer opens with
 ```
 
 For any other log UI, `type = "link"` fills a URL template. Each placeholder is

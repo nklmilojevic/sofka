@@ -1476,7 +1476,12 @@ impl App {
                     .as_ref()
                     .is_none_or(|p| p.needs_discovery() || p.needs_field_detection())
                 {
+                    let kind = provider.kind_label();
+                    let lookback = provider.lookback_label.clone();
                     self.log_provider = Some(*provider);
+                    if self.provider_logs_active() {
+                        self.retitle_provider_logs(kind, &lookback);
+                    }
                 }
             }
             Msg::Metrics {

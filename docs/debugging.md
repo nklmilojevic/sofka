@@ -247,7 +247,8 @@ stream keeps appending. A pod streams every container's logs at once, unless a
 container streams and `a` switches to every container and back. Full keymap:
 [Logs view](keys.md#logs-view).
 
-For history that outlives the pod, use [VictoriaLogs](providers.md#log-provider-victorialogs).
+For history that outlives the pod, use
+[VictoriaLogs or Grafana Loki](providers.md#log-provider-victorialogs-and-loki).
 
 ## Debug containers and pods
 
