@@ -453,7 +453,7 @@ configs, conflicts, and invalid values.
 
 Interactive actions (`e`, `s` for shell, `a`) suspend the TUI and shell out to
 `kubectl`. `e` in the manifest browser suspends it for your editor. Delete, scale, restart, set-image, suspend, resume, reconcile, and
-port-forward go through the kube API (or a backgrounded process) directly.
+port-forward go through the kube API directly.
 
 The `suspend` action, when bound, gives the terminal back to the shell and
 stops sofka with `SIGTSTP`, so the shell's job control takes over. `fg` resumes

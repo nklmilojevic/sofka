@@ -1534,10 +1534,9 @@ impl App {
         self.mode = Mode::PortForwardPicker;
     }
 
-    /// Start `kubectl port-forward` in the background (not a foreground
-    /// `Suspend::Shell` — a forward should keep running while you keep
-    /// browsing). stdio is nulled since the TUI still owns the terminal.
-    /// `config_name` links the child back to its `[[forwards]]` entry.
+    /// Start a native background port-forward over `kube-rs` WebSockets (not a
+    /// foreground `Suspend::Shell` — a forward keeps running while you browse).
+    /// `config_name` links the forward back to its `[[forwards]]` entry.
     pub(super) fn start_port_forward_named(
         &mut self,
         ns: String,
@@ -1545,16 +1544,30 @@ impl App {
         ports: String,
         config_name: Option<String>,
     ) -> bool {
-        let mut argv = self.kubectl_base();
-        argv.push("port-forward".into());
-        if !ns.is_empty() {
-            argv.push("-n".into());
-            argv.push(ns.clone());
-        }
-        argv.push(target.clone());
-        argv.push(ports.clone());
-        match (self.pf_spawner)(&argv) {
-            Ok(child) => {
+        let resolved_ns = if ns.is_empty() {
+            if self.cluster.default_namespace.is_empty() {
+                "default".to_string()
+            } else {
+                self.cluster.default_namespace.clone()
+            }
+        } else {
+            ns.clone()
+        };
+        let tx = self.tx.clone();
+        let on_state_change: crate::k8s::portforward::StateNotify =
+            std::sync::Arc::new(move || {
+                let _ = tx.try_send(Msg::PortForwardUpdate);
+            });
+        let req = PortForwardRequest {
+            client: self.pf_client.subscribe(),
+            namespace: resolved_ns,
+            target: target.clone(),
+            ports: ports.clone(),
+            on_state_change: Some(on_state_change),
+        };
+        match (self.pf_spawner)(req) {
+            Ok(handle) => {
+                let last_state = handle.state();
                 let pf = PortForward {
                     context: self.cluster.context.clone(),
                     cluster_url: self.cluster.cluster_url.clone(),
@@ -1562,7 +1575,8 @@ impl App {
                     target,
                     ports,
                     config_name,
-                    child,
+                    handle,
+                    last_state,
                 };
                 self.flash = format!("port-forwarding {} (:pf to view/stop)", pf.label());
                 self.flash_err = false;
@@ -1620,7 +1634,11 @@ impl App {
         let url = &self.cluster.cluster_url;
         let target = forward_target(kind_plural, name);
         self.port_forwards.iter().any(|pf| {
-            pf.context == *ctx && pf.cluster_url == *url && pf.ns == ns && pf.target == target
+            pf.context == *ctx
+                && pf.cluster_url == *url
+                && pf.ns == ns
+                && pf.target == target
+                && !pf.state().is_error()
         })
     }
 
@@ -1666,19 +1684,84 @@ impl App {
             .collect()
     }
 
-    /// Drop any forward whose `kubectl` process has already exited (pod
-    /// restarted, connection dropped, port in use, …), flashing a heads-up.
-    /// Called on every tick, so a dead forward doesn't linger in the list.
+    /// Reconcile live native port-forwards: drop any whose task terminated and
+    /// surface reconnect, recovery, or error state transitions in the status
+    /// bar. Called on every tick and on `Msg::PortForwardUpdate`.
     pub fn reap_port_forwards(&mut self) {
+        use crate::k8s::portforward::ForwardState;
+
         let mut i = 0;
         while i < self.port_forwards.len() {
-            match self.port_forwards[i].child.try_wait() {
-                Ok(Some(_)) => {
-                    let pf = self.port_forwards.remove(i);
-                    self.flash_warn(&format!("port-forward {} exited", pf.label()));
+            if self.port_forwards[i].handle.is_finished() {
+                let pf = self.port_forwards.remove(i);
+                match pf.handle.state() {
+                    ForwardState::Error(msg) => {
+                        let clean = crate::diagnostics::printable(&msg);
+                        self.flash_warn(&format!("port-forward {} exited: {clean}", pf.label()));
+                    }
+                    _ => {
+                        self.flash_warn(&format!("port-forward {} exited", pf.label()));
+                    }
                 }
-                _ => i += 1,
+                continue;
             }
+            let state = self.port_forwards[i].handle.state();
+            if state != self.port_forwards[i].last_state {
+                let prev = std::mem::replace(&mut self.port_forwards[i].last_state, state.clone());
+                let label = self.port_forwards[i].label();
+                match (&prev, &state) {
+                    (ForwardState::Reconnecting { .. }, ForwardState::Active { pod, .. }) => {
+                        self.flash = format!("port-forward {label} reconnected ({pod})");
+                        self.flash_err = false;
+                    }
+                    (_, ForwardState::Reconnecting { attempt: 1, reason }) => {
+                        let clean = crate::diagnostics::printable(reason);
+                        self.flash_warn(&format!("port-forward {label} reconnecting: {clean}"));
+                    }
+                    (_, ForwardState::Error(reason)) => {
+                        let clean = crate::diagnostics::printable(reason);
+                        self.flash_warn(&format!("port-forward {label} error: {clean}"));
+                    }
+                    _ => {}
+                }
+            }
+            i += 1;
+        }
+        let len = self.port_forwards.len() + self.stopped_configured_forwards().len();
+        if let Some(sel) = self.pf_state.selected() {
+            self.pf_state.select(if len == 0 {
+                None
+            } else {
+                Some(sel.min(len - 1))
+            });
+        }
+    }
+
+    /// Cleanly stop and drop every active port-forward (used on context switch
+    /// and app exit).
+    pub fn stop_all_port_forwards(&mut self) {
+        for mut pf in self.port_forwards.drain(..) {
+            pf.stop();
+        }
+        let len = self.stopped_configured_forwards().len();
+        if self.pf_state.selected().is_some() {
+            self.pf_state.select(if len == 0 { None } else { Some(0) });
+        }
+    }
+
+    /// Cancel active upstream WebSocket streams before job-control suspend
+    /// (`Ctrl-Z`) while keeping local listeners bound.
+    pub fn suspend_port_forwards(&mut self) {
+        for pf in &self.port_forwards {
+            pf.handle.suspend();
+        }
+    }
+
+    /// Wake all running port-forwards after `fg`, sleep wake, or credential
+    /// renewal so they re-verify and reconnect immediately.
+    pub fn resume_port_forwards(&mut self) {
+        for pf in &self.port_forwards {
+            pf.handle.resume();
         }
     }
 
@@ -2140,7 +2223,8 @@ impl App {
         if i >= self.port_forwards.len() {
             return;
         }
-        let pf = self.port_forwards.remove(i); // dropped -> Drop kills the child
+        let mut pf = self.port_forwards.remove(i);
+        pf.stop();
         self.flash = format!("stopped port-forward {}", pf.label());
         self.flash_err = false;
         // A stopped configured forward reappears in the stopped tail, so

@@ -860,7 +860,9 @@ pub struct Job {
 }
 
 pub struct Forward {
-    pub argv: Vec<String>,
+    pub backend: std::sync::Arc<dyn crate::k8s::portforward::PortForwardBackend>,
+    pub namespace: String,
+    pub target: String,
     pub remote: u16,
     pub local: Option<u16>,
 }
@@ -977,33 +979,6 @@ impl Drop for Process {
     }
 }
 
-struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
-
-impl<T> Drop for AbortOnDrop<T> {
-    fn drop(&mut self) {
-        if let Some(handle) = self.0.take() {
-            handle.abort();
-        }
-    }
-}
-
-async fn drain_bounded(mut stream: impl AsyncRead + Unpin, limit: usize) -> Vec<u8> {
-    let mut captured = Vec::new();
-    let mut chunk = [0u8; 1024];
-    loop {
-        match stream.read(&mut chunk).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                let room = limit.saturating_sub(captured.len());
-                if room > 0 {
-                    captured.extend_from_slice(&chunk[..n.min(room)]);
-                }
-            }
-        }
-    }
-    captured
-}
-
 async fn read_limited(
     mut stream: impl AsyncRead + Unpin,
     activity: Option<(activity::Activity, String)>,
@@ -1029,75 +1004,42 @@ async fn read_limited(
     }
 }
 
-async fn forward(spec: &Forward) -> std::io::Result<(u16, Option<(Process, Task)>)> {
+async fn forward(
+    spec: &Forward,
+) -> std::io::Result<(u16, Option<crate::k8s::portforward::PortForwardHandle>)> {
     if let Some(port) = spec.local {
         return Ok((port, None));
     }
-    let Some((program, args)) = spec.argv.split_first() else {
+    let target = crate::k8s::portforward::ForwardTarget::parse(&spec.target)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    if spec.remote == 0 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "port-forward command argv is empty",
+            "remote port must be from 1 to 65535",
         ));
-    };
-    use tokio::io::{AsyncBufReadExt, BufReader};
-    let mut cmd = tokio::process::Command::new(program);
-    cmd.args(args)
-        .arg(format!(":{}", spec.remote))
-        .arg("--address=127.0.0.1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = Process::spawn(&mut cmd)?;
-    let mut stdout = BufReader::new(child.child.stdout.take().unwrap());
-    let stderr = child.child.stderr.take().unwrap();
-    let mut stderr_drain = AbortOnDrop(Some(tokio::spawn(drain_bounded(stderr, 4096))));
-    let mut line = Vec::new();
-    loop {
-        let n = (&mut stdout)
-            .take(4096)
-            .read_until(b'\n', &mut line)
-            .await?;
-        if n == 0 || line.len() >= 4096 {
-            drop(stdout);
-            drop(child);
-            let detail = match stderr_drain.0.take() {
-                Some(handle) => tokio::time::timeout(std::time::Duration::from_millis(200), handle)
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .map(|bytes| {
-                        activity::plain_text(&bytes)
-                            .lines()
-                            .map(str::trim)
-                            .find(|line| !line.is_empty())
-                            .unwrap_or_default()
-                            .chars()
-                            .take(160)
-                            .collect::<String>()
-                    })
-                    .unwrap_or_default(),
-                None => String::new(),
-            };
-            return Err(std::io::Error::other(if detail.is_empty() {
-                "port-forward failed before becoming ready".to_string()
-            } else {
-                format!("port-forward failed before becoming ready: {detail}")
-            }));
-        }
-        let text = String::from_utf8_lossy(&line);
-        if let Some(port) = text
-            .strip_prefix("Forwarding from 127.0.0.1:")
-            .and_then(|s| s.split_whitespace().next())
-            .and_then(|p| p.parse().ok())
-        {
-            let drain = Task(tokio::spawn(async move {
-                let _stderr = stderr_drain;
-                let _ = tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await;
-            }));
-            return Ok((port, Some((child, drain))));
-        }
-        line.clear();
     }
+    let handle = crate::k8s::portforward::start(
+        std::sync::Arc::clone(&spec.backend),
+        spec.namespace.clone(),
+        target,
+        crate::k8s::portforward::PortSpec {
+            local_port: 0,
+            remote_port: crate::k8s::portforward::RemotePort::Number(spec.remote),
+        },
+        crate::k8s::portforward::BindMode::Ipv4Only,
+        crate::k8s::portforward::ForwardTiming::default(),
+        None,
+    )?;
+    if let Err(detail) = handle.wait_until_ready().await {
+        drop(handle);
+        return Err(std::io::Error::other(if detail.is_empty() {
+            "port-forward failed before becoming ready".to_string()
+        } else {
+            format!("port-forward failed before becoming ready: {detail}")
+        }));
+    }
+    let port = handle.local_port();
+    Ok((port, Some(handle)))
 }
 
 struct RequestBuffer(Vec<u8>);
@@ -1827,18 +1769,75 @@ default = "false"
         );
     }
 
+    struct StaticForwardBackend {
+        result: Result<
+            crate::k8s::portforward::ResolvedEndpoint,
+            crate::k8s::portforward::ResolveError,
+        >,
+    }
+
+    impl crate::k8s::portforward::PortForwardBackend for StaticForwardBackend {
+        fn resolve<'a>(
+            &'a self,
+            _namespace: &'a str,
+            _target: &'a crate::k8s::portforward::ForwardTarget,
+            _remote: &'a crate::k8s::portforward::RemotePort,
+            _avoid_pod: Option<&'a str>,
+        ) -> crate::k8s::portforward::BoxFuture<
+            'a,
+            Result<
+                crate::k8s::portforward::ResolvedEndpoint,
+                crate::k8s::portforward::ResolveError,
+            >,
+        > {
+            let res = self.result.clone();
+            Box::pin(async move { res })
+        }
+
+        fn open_stream<'a>(
+            &'a self,
+            _namespace: &'a str,
+            _pod: &'a str,
+            _port: u16,
+        ) -> crate::k8s::portforward::BoxFuture<
+            'a,
+            Result<crate::k8s::portforward::UpstreamStream, String>,
+        > {
+            Box::pin(async move {
+                let (a, _b) = tokio::io::duplex(1024);
+                Ok(crate::k8s::portforward::UpstreamStream::from_io(a))
+            })
+        }
+
+        fn check_pod_ready<'a>(
+            &'a self,
+            _namespace: &'a str,
+            _pod: &'a str,
+            _expected_uid: Option<&'a str>,
+        ) -> crate::k8s::portforward::BoxFuture<
+            'a,
+            Result<bool, crate::k8s::portforward::ResolveError>,
+        > {
+            Box::pin(async { Ok(true) })
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn managed_forward_waits_for_readiness_and_supplies_local_port() {
+        let backend = std::sync::Arc::new(StaticForwardBackend {
+            result: Ok(crate::k8s::portforward::ResolvedEndpoint {
+                pod_name: "web-0".into(),
+                pod_uid: Some("u1".into()),
+                container_port: 80,
+            }),
+        });
         let mut command = job("cat", &[]);
         command.request = Some(serde_json::json!({"schema_version":1}));
         command.forward = Some(Forward {
-            argv: vec![
-                "/bin/sh".into(),
-                "-c".into(),
-                "printf 'Forwarding from 127.0.0.1:32123 -> 80\\n'; sleep 30".into(),
-                "forward".into(),
-            ],
+            backend,
+            namespace: "default".into(),
+            target: "pod/web-0".into(),
             remote: 80,
             local: None,
         });
@@ -1851,17 +1850,24 @@ default = "false"
         .unwrap();
         assert!(output.status.success());
         let request: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(request["forward"]["local_port"], 32123);
+        assert!(request["forward"]["local_port"].as_u64().unwrap() > 0);
         assert_eq!(request["forward"]["remote_port"], 80);
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn existing_forward_does_not_spawn_another_process() {
+        let backend = std::sync::Arc::new(StaticForwardBackend {
+            result: Err(crate::k8s::portforward::ResolveError::Fatal(
+                "should not resolve".into(),
+            )),
+        });
         let mut command = job("cat", &[]);
         command.request = Some(serde_json::json!({}));
         command.forward = Some(Forward {
-            argv: vec!["does-not-exist".into()],
+            backend,
+            namespace: "default".into(),
+            target: "pod/web-0".into(),
             remote: 443,
             local: Some(32124),
         });
@@ -2086,8 +2092,16 @@ default = "false"
         .unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
 
+        let failing_backend = std::sync::Arc::new(StaticForwardBackend {
+            result: Err(crate::k8s::portforward::ResolveError::Retryable(
+                "pod not found in namespace".into(),
+            )),
+        });
         let err = forward(&Forward {
-            argv: Vec::new(),
+            backend: std::sync::Arc::clone(&failing_backend)
+                as std::sync::Arc<dyn crate::k8s::portforward::PortForwardBackend>,
+            namespace: "default".into(),
+            target: String::new(),
             remote: 80,
             local: None,
         })
@@ -2096,25 +2110,19 @@ default = "false"
         .unwrap();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
 
-        #[cfg(unix)]
-        {
-            let err = forward(&Forward {
-                argv: vec![
-                    "/bin/sh".into(),
-                    "-c".into(),
-                    "printf 'pod not found in namespace\\n' >&2; exit 1".into(),
-                    "forward".into(),
-                ],
-                remote: 80,
-                local: None,
-            })
-            .await
-            .err()
-            .unwrap();
-            assert!(
-                err.to_string().contains("pod not found in namespace"),
-                "{err}"
-            );
-        }
+        let err = forward(&Forward {
+            backend: failing_backend,
+            namespace: "default".into(),
+            target: "pod/missing".into(),
+            remote: 80,
+            local: None,
+        })
+        .await
+        .err()
+        .unwrap();
+        assert!(
+            err.to_string().contains("pod not found in namespace"),
+            "{err}"
+        );
     }
 }

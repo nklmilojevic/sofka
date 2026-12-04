@@ -2381,6 +2381,9 @@ impl App {
             Msg::CredentialsRenewed { attempt, result } => {
                 self.apply_renewed_credentials(attempt, result);
             }
+            Msg::PortForwardUpdate => {
+                self.reap_port_forwards();
+            }
             _ => {} // stale generation, drop
         }
         if self.finish_filter_reselect() {

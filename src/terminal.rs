@@ -205,8 +205,8 @@ pub enum StopOutcome {
 /// again. Use the same rules as [`suspend_and_run`].
 ///
 /// The signal goes to the whole process group, like the one the terminal
-/// sends: `kubectl port-forward` children pause too, and a wrapper such as
-/// `cargo run` stops with sofka, so the shell sees the job stop.
+/// sends: native port-forward streams pause cleanly and resume on `fg`, and a
+/// wrapper such as `cargo run` stops with sofka, so the shell sees the job stop.
 #[cfg(unix)]
 pub async fn stop(
     terminal: &mut ratatui::DefaultTerminal,
