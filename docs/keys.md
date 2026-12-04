@@ -347,7 +347,9 @@ move or its status text changes. Findings without a resource target match by
 content. If the selected finding disappears, the selection clears. Select another
 finding before opening its resource, events, or logs.
 A shorter document can reduce the scroll position. The status indicator shows
-`refresh` while automatic refresh is on and `stopped` when it is off. Documents without refresh support, such as saved snapshots, Helm manifests, two-object diffs, and cross-context diffs, show `static`.
+`refresh` while automatic refresh is on and `stopped` when it is off. Documents
+without refresh support, such as saved snapshots, Helm manifests, two-object
+diffs, and cross-context diffs, show `static`.
 
 Automatic refresh stops when you leave the view, open help or the command
 palette, or a request fails. Document search keeps refresh active. A failed
