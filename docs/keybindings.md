@@ -864,6 +864,10 @@ for those operations.
 | `page_down`            | `pagedown`, `ctrl-f` |
 | `page_up`              | `pageup`, `ctrl-b`   |
 | `port_forward`         | `f`, `F`             |
+| `preview_cycle`        | `alt-m`              |
+| `preview_scroll_down`  | `alt-down`           |
+| `preview_scroll_up`    | `alt-up`             |
+| `preview_toggle`       | `alt-p`              |
 | `previous_logs`        | `p`                  |
 | `previous_view`        | `backtab`            |
 | `provider_logs`        | `L`                  |

@@ -187,6 +187,10 @@ impl App {
                             | Action::SortAge
                             | Action::InvertSort
                             | Action::Wide
+                            | Action::PreviewToggle
+                            | Action::PreviewCycle
+                            | Action::PreviewScrollUp
+                            | Action::PreviewScrollDown
                             | Action::Namespaces
                             | Action::Contexts
                             | Action::AllNamespaces

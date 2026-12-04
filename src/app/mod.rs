@@ -965,6 +965,8 @@ pub enum SuggestKind {
     Layout,
     /// A word after `:config`: `edit`, then the level.
     ConfigArg,
+    /// A subargument after `:preview`: mode, layout, or on/off.
+    PreviewArg,
 }
 
 /// A built-in palette action, plus the names/aliases that select it. The first
@@ -1027,6 +1029,7 @@ enum PaletteAction {
     Layout,
     ConfigInfo,
     PluginActivity,
+    Preview,
 }
 
 impl PaletteAction {
@@ -1062,6 +1065,10 @@ const PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand {
         action: PaletteAction::Mouse,
         names: &["mouse"],
+    },
+    PaletteCommand {
+        action: PaletteAction::Preview,
+        names: &["preview"],
     },
     PaletteCommand {
         action: PaletteAction::PluginActivity,
@@ -3092,6 +3099,11 @@ pub struct App {
     /// The active view's `pin`, read with [`Self::spec`] so a frame does not
     /// look the view up again.
     pinned_columns: Option<Vec<String>>,
+    /// Live preview split pane state for wide terminals (`:preview`).
+    pub preview: preview::PreviewState,
+    /// Last applied `[preview]` config, so session toggles survive reloads and
+    /// context switches unless a layer changes the configured value.
+    pub preview_cfg: crate::config::PreviewConfig,
 }
 
 impl App {
@@ -3477,6 +3489,8 @@ impl App {
             helm_runner: std::sync::Arc::new(|argv| Box::pin(actions::run_helm(argv))),
             spec: crate::columns::build_spec("", "", None, None, false),
             pinned_columns: None,
+            preview: preview::PreviewState::default(),
+            preview_cfg: crate::config::PreviewConfig::default(),
         }
     }
 
@@ -3905,6 +3919,7 @@ pub mod ns_resources;
 mod overlays;
 mod pickers;
 mod plugins;
+pub(crate) mod preview;
 mod pvcexplore;
 pub mod rbac;
 mod rediscovery;

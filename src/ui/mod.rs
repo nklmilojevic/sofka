@@ -6,6 +6,7 @@ mod header;
 mod help;
 mod logs;
 mod popups;
+mod preview;
 mod table;
 #[cfg(test)]
 mod tests;
@@ -34,7 +35,7 @@ use self::popups::{
     draw_port_forward_picker, draw_prompt_popup, draw_set_image, draw_skins, draw_snapshots,
     draw_sort_picker, draw_text_popup, draw_transfer_menu,
 };
-use self::table::draw_table;
+use self::preview::draw_table_with_preview;
 use crate::app::{App, Mode};
 use crate::theme;
 
@@ -353,14 +354,14 @@ fn draw_base(frame: &mut Frame, app: &mut App) {
             Mode::PvcExplore => draw_pvc_explore(frame, app, chunks[1]),
             Mode::Dir => draw_dir(frame, app, chunks[1]),
             Mode::Containers => {
-                draw_table(frame, app, chunks[1]);
+                draw_table_with_preview(frame, app, chunks[1]);
                 draw_containers(frame, app, chunks[1]);
             }
             Mode::Confirm => {
                 if app.over_argocd_view() {
                     draw_argocd(frame, app, chunks[1]);
                 } else {
-                    draw_table(frame, app, chunks[1]);
+                    draw_table_with_preview(frame, app, chunks[1]);
                 }
                 draw_confirm(frame, app, chunks[1]);
             }
@@ -368,25 +369,25 @@ fn draw_base(frame: &mut Frame, app: &mut App) {
                 if app.action_menu_over_argocd() {
                     draw_argocd(frame, app, chunks[1]);
                 } else {
-                    draw_table(frame, app, chunks[1]);
+                    draw_table_with_preview(frame, app, chunks[1]);
                 }
                 draw_flux_menu(frame, app, chunks[1]);
             }
             Mode::TransferMenu => {
-                draw_table(frame, app, chunks[1]);
+                draw_table_with_preview(frame, app, chunks[1]);
                 draw_transfer_menu(frame, app, chunks[1]);
             }
             Mode::Skins => {
-                draw_table(frame, app, chunks[1]);
+                draw_table_with_preview(frame, app, chunks[1]);
                 draw_skins(frame, app, chunks[1]);
             }
             Mode::Snapshots => {
-                draw_table(frame, app, chunks[1]);
+                draw_table_with_preview(frame, app, chunks[1]);
                 draw_snapshots(frame, app, chunks[1]);
             }
-            _ => draw_table(frame, app, chunks[1]),
+            _ => draw_table_with_preview(frame, app, chunks[1]),
         },
-        _ => draw_table(frame, app, chunks[1]),
+        _ => draw_table_with_preview(frame, app, chunks[1]),
     }
 
     match app.mode {

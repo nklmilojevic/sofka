@@ -1620,3 +1620,281 @@ async fn argocd_view_renders_marks_and_action_menu_titles() {
         "{bulk_screen}"
     );
 }
+
+fn render_buffer(app: &mut App, width: u16, height: u16) -> ratatui::buffer::Buffer {
+    use ratatui::{Terminal, backend::TestBackend};
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal.draw(|f| draw(f, app)).unwrap();
+    terminal.backend().buffer().clone()
+}
+
+fn buffer_text(buf: &ratatui::buffer::Buffer) -> String {
+    (0..buf.area.height)
+        .map(|y| {
+            (0..buf.area.width)
+                .map(|x| buf[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[tokio::test]
+async fn preview_split_pane_renders_right_bottom_and_autohides_below_min_width() {
+    use crate::config::PreviewLayout;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use serde_json::json;
+
+    let _theme = theme::test_guard();
+    let (tx, _rx) = tokio::sync::mpsc::channel(32);
+    let mut app = App::new(crate::k8s::Cluster::fake(), tx);
+    app.switch_kind("pods");
+    let pod: kube::core::DynamicObject = serde_json::from_value(json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {"name": "web-0", "namespace": "default", "uid": "u1", "resourceVersion": "1"},
+        "spec": {"containers": [{"name": "nginx", "image": "nginx:1.27"}]},
+        "status": {"phase": "Running"}
+    }))
+    .unwrap();
+    app.handle_msg(crate::store::Msg::Applied {
+        generation: app.generation,
+        key: "default/web-0".into(),
+        obj: Box::new(pod),
+    });
+
+    // Enable preview via handle_key (`alt-p`).
+    app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::ALT))
+        .unwrap();
+    assert!(app.preview.enabled);
+
+    // Wide terminal (140 >= 120): right split pane renders with header & YAML content.
+    let wide = buffer_text(&render_buffer(&mut app, 140, 28));
+    assert!(wide.contains("web-0"), "{wide}");
+    assert!(wide.contains("[YAML]"), "{wide}");
+    assert!(wide.contains("nginx:1.27"), "{wide}");
+    assert!(app.preview.hit.borrow().is_some());
+
+    // Narrow terminal (100 < 120): auto-hides split pane without losing `enabled`.
+    let narrow = buffer_text(&render_buffer(&mut app, 100, 28));
+    assert!(app.preview.enabled, "narrow hide must keep toggle enabled");
+    assert!(!narrow.contains("[YAML]"), "{narrow}");
+    assert!(app.preview.hit.borrow().is_none());
+
+    // Widening back restores the split pane automatically.
+    let restored = buffer_text(&render_buffer(&mut app, 140, 28));
+    assert!(restored.contains("[YAML]"), "{restored}");
+    assert!(restored.contains("nginx:1.27"), "{restored}");
+
+    // Switch to bottom layout and verify vertical split geometry.
+    app.preview.layout = PreviewLayout::Bottom;
+    let bottom = buffer_text(&render_buffer(&mut app, 140, 28));
+    assert!(bottom.contains("[YAML]"), "{bottom}");
+    let hit = app.preview.hit.borrow().expect("bottom preview rect");
+    assert_eq!(hit.x, 0);
+    assert_eq!(hit.width, 140);
+    assert!(hit.y > 7, "bottom preview should sit below table: {hit:?}");
+}
+
+#[tokio::test]
+async fn preview_renders_explain_severity_events_and_scroll_indicator() {
+    use crate::config::PreviewMode;
+    use crate::explain::{Finding, Level};
+    use crate::store::{EventLine, Msg, PreviewContent};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use serde_json::json;
+
+    let _theme = theme::test_guard();
+    let (tx, _rx) = tokio::sync::mpsc::channel(32);
+    let mut app = App::new(crate::k8s::Cluster::fake(), tx);
+    app.switch_kind("pods");
+    let pod: kube::core::DynamicObject = serde_json::from_value(json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {"name": "api-0", "namespace": "default", "uid": "u1", "resourceVersion": "1"},
+        "status": {"phase": "Running"}
+    }))
+    .unwrap();
+    app.handle_msg(Msg::Applied {
+        generation: app.generation,
+        key: "default/api-0".into(),
+        obj: Box::new(pod),
+    });
+
+    // Drive preview Explain mode through the real key path (`alt-p` then cycle to Explain),
+    // then deliver the matching PreviewReady payload.
+    app.preview.debounce = std::time::Duration::from_secs(10);
+    app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::ALT))
+        .unwrap();
+    for _ in 0..3 {
+        app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::ALT))
+            .unwrap();
+    }
+    assert_eq!(app.preview.mode, PreviewMode::Explain);
+    let (epoch, generation, request) = (app.context_epoch, app.generation, app.preview.request);
+    app.handle_msg(Msg::PreviewReady {
+        epoch,
+        generation,
+        request,
+        mode: PreviewMode::Explain,
+        content: PreviewContent::Explain(vec![
+            Finding {
+                indent: 0,
+                level: Level::Heading,
+                text: "Summary".into(),
+                target: None,
+            },
+            Finding {
+                indent: 1,
+                level: Level::Critical,
+                text: "OOMKilled container".into(),
+                target: None,
+            },
+        ]),
+    });
+
+    let buf = render_buffer(&mut app, 140, 24);
+    let text = buffer_text(&buf);
+    assert!(text.contains("[Explain]"), "{text}");
+    assert!(text.contains("OOMKilled container"), "{text}");
+
+    // Verify Critical finding renders in red, matching by cell column rather
+    // than UTF-8 byte offset so multi-byte box-drawing borders cannot shift x.
+    let needle: Vec<String> = "OOMKilled".chars().map(|c| c.to_string()).collect();
+    let mut found_red = false;
+    for y in 0..buf.area.height {
+        let cells: Vec<&str> = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
+        if let Some(col) = cells
+            .windows(needle.len())
+            .position(|win| win.iter().zip(&needle).all(|(cell, ch)| *cell == ch))
+        {
+            assert_eq!(buf[(col as u16, y)].fg, theme::red());
+            found_red = true;
+        }
+    }
+    assert!(
+        found_red,
+        "expected Critical finding line in buffer:\n{text}"
+    );
+
+    // Cycle to Events (Explain -> YAML -> Describe -> Events) and deliver Events payload.
+    for _ in 0..3 {
+        app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::ALT))
+            .unwrap();
+    }
+    assert_eq!(app.preview.mode, PreviewMode::Events);
+    let mut events = vec![EventLine::status("LAST SEEN TYPE REASON COUNT MESSAGE")];
+    events.push(EventLine {
+        text: "1m Warning BackOff 4 restarting failed container".into(),
+        normal: false,
+    });
+    for i in 0..30 {
+        events.push(EventLine {
+            text: format!("{i}m Normal Pulled 1 pulled image"),
+            normal: true,
+        });
+    }
+    app.handle_msg(Msg::PreviewReady {
+        epoch: app.context_epoch,
+        generation: app.generation,
+        request: app.preview.request,
+        mode: PreviewMode::Events,
+        content: PreviewContent::Events(events),
+    });
+
+    let ev_buf = render_buffer(&mut app, 140, 24);
+    let ev_text = buffer_text(&ev_buf);
+    assert!(ev_text.contains("[Events]"), "{ev_text}");
+    assert!(ev_text.contains(" 1/"), "{ev_text}");
+
+    // Scroll preview down and confirm the header scroll indicator advances.
+    app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT))
+        .unwrap();
+    let scrolled_text = buffer_text(&render_buffer(&mut app, 140, 24));
+    assert!(scrolled_text.contains(" 4/"), "{scrolled_text}");
+}
+
+#[tokio::test]
+async fn preview_works_with_compact_mode_overlays_and_mouse_wheel() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+    use serde_json::json;
+
+    let _theme = theme::test_guard();
+    let (tx, _rx) = tokio::sync::mpsc::channel(32);
+    let mut app = App::new(crate::k8s::Cluster::fake(), tx);
+    app.switch_kind("pods");
+    for i in 0..3 {
+        let pod: kube::core::DynamicObject = serde_json::from_value(json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": format!("svc-{i}"),
+                "namespace": "default",
+                "uid": format!("u-{i}"),
+                "resourceVersion": "1",
+                "labels": {
+                    "a": "1", "b": "2", "c": "3", "d": "4", "e": "5",
+                    "f": "6", "g": "7", "h": "8", "i": "9", "j": "10",
+                    "k": "11", "l": "12", "m": "13", "n": "14", "o": "15"
+                }
+            },
+            "status": {"phase": "Running"}
+        }))
+        .unwrap();
+        app.handle_msg(crate::store::Msg::Applied {
+            generation: app.generation,
+            key: format!("default/svc-{i}"),
+            obj: Box::new(pod),
+        });
+    }
+
+    // Enable preview (`alt-p`) and compact mode (`Ctrl+E`).
+    app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::ALT))
+        .unwrap();
+    app.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL))
+        .unwrap();
+    assert!(app.compact);
+    assert!(app.preview.enabled);
+
+    let compact_text = buffer_text(&render_buffer(&mut app, 140, 20));
+    assert!(compact_text.contains("[YAML]"), "{compact_text}");
+    let hit = app.preview.hit.borrow().expect("preview hit rect");
+
+    // Mouse wheel over preview pane scrolls preview, leaving table selection at row 0.
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::ScrollDown,
+        column: hit.x + 2,
+        row: hit.y + 2,
+        modifiers: KeyModifiers::NONE,
+    })
+    .unwrap();
+    assert_eq!(app.table_state.selected(), Some(0));
+    assert!(app.preview.doc.scroll > 0);
+
+    // Mouse wheel over table pane moves table selection and updates preview to the new row.
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::ScrollDown,
+        column: 2,
+        row: hit.y + 2,
+        modifiers: KeyModifiers::NONE,
+    })
+    .unwrap();
+    assert!(app.table_state.selected().unwrap() > 0);
+    assert_eq!(app.preview.doc.scroll, 0);
+
+    // Command palette (`:`) and help (`?`) overlays render cleanly over table + preview.
+    app.handle_key(KeyEvent::new(KeyCode::Char(':'), KeyModifiers::NONE))
+        .unwrap();
+    let palette_screen = buffer_text(&render_buffer(&mut app, 140, 20));
+    assert!(palette_screen.contains("[YAML]"), "{palette_screen}");
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+
+    app.handle_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE))
+        .unwrap();
+    let help_screen = buffer_text(&render_buffer(&mut app, 140, 20));
+    assert!(help_screen.contains("Keys:"), "{help_screen}");
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.preview.enabled);
+}

@@ -1411,6 +1411,10 @@ pub(super) fn draw_palette(frame: &mut Frame, app: &mut App, area: Rect) {
                 Span::styled(s.label.clone(), Style::default().fg(theme::peach())),
                 Span::styled("  config", theme::dim()),
             ])),
+            SuggestKind::PreviewArg => Text::from(Line::from(vec![
+                Span::styled(s.label.clone(), Style::default().fg(theme::sky())),
+                Span::styled("  preview", theme::dim()),
+            ])),
             // Saved bookmarks read as a distinct, high-value jump (a ★ tag).
             SuggestKind::Bookmark => Text::from(Line::from(vec![
                 Span::styled(

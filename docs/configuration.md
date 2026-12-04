@@ -532,6 +532,7 @@ Each of these is documented where the feature itself is:
 | `[[forwards]]`        | saved port-forwards, optionally autostarted | [Plugins](plugins.md#saved-forwards)                         |
 | `[[guardrails]]`      | enforced rules on destructive actions       | [Safety](safety.md#guardrails)                               |
 | `[logs]`              | tail, buffer, `since`, JSON view and times  | [Log controls](debugging.md#log-controls)                    |
+| `[preview]`           | live preview split pane layout and mode     | [Live preview split pane](#live-preview-split-pane)          |
 | `[notify]`            | bell and desktop notification delivery      | [Notifications](debugging.md#notifications)                  |
 | `[keys]`              | built-in keyboard bindings                  | [Key bindings](keybindings.md)                               |
 | `[debug]`             | pod and node debug images and profiles      | [Debug containers](debugging.md#debug-containers-and-pods)   |
@@ -541,6 +542,37 @@ Each of these is documented where the feature itself is:
 | `[providers.metrics]` | Prometheus/VictoriaMetrics for `:rightsize` | [Providers](providers.md#right-sizing-metrics-provider)      |
 | `[providers.logs]`    | VictoriaLogs, Loki, or log UI link for `L`  | [Providers](providers.md#log-provider-victorialogs-and-loki) |
 | `[fleet]`             | contexts in the cross-cluster dashboard     | [Providers](providers.md#fleet-dashboard)                    |
+
+## Live preview split pane
+
+Show a live preview pane alongside the resource table on wide terminals. It is
+off by default (`enabled = false`).
+
+```toml
+[preview]
+enabled = false
+layout = "right" # "right" or "bottom"
+mode = "yaml" # "yaml", "describe", "events", or "explain"
+min_width = 120 # auto-hide below this terminal width
+percent = 45 # preview share of the table area (20..=70)
+```
+
+- `enabled` controls whether the split pane starts open. Toggle it at any time
+  with `alt-p` or `:preview`. Session toggles survive `:reload` and `:ctx` unless a
+  config layer sets a different value.
+- `layout` places the preview pane to the `right` (horizontal split) or at the
+  `bottom` (vertical split) of the table. Invalid values are rejected during
+  layer validation so a broken override file cannot disturb earlier layers.
+- `mode` chooses what the pane displays: `yaml` (instant, rendered from the
+  in-memory store with `managedFields` stripped), `describe`, `events`, or
+  `explain` (fetched asynchronously off the UI thread with debouncing).
+- `min_width` automatically hides the split pane on narrower terminals without
+  forgetting that preview is enabled; widening the terminal restores it.
+- `percent` sets the preview pane's share of the table body, clamped to
+  `20..=70` with a warning if outside that range.
+
+`[preview]` participates in drop-ins, per-cluster and per-context overrides,
+and `:reload`.
 
 ## Action journal files
 

@@ -154,6 +154,8 @@ pub struct Config {
     /// Structured application logging — see [`LoggingConfig`].
     pub logging: LoggingConfig,
     pub journal: JournalConfig,
+    /// Optional live preview split pane for wide terminals — see [`PreviewConfig`].
+    pub preview: PreviewConfig,
 }
 
 impl Config {
@@ -168,6 +170,7 @@ impl Config {
             .chain(notify_warnings(&self.notify))
             .chain(pvc_explore_warnings(&self.pvc_explore))
             .chain(logs_warnings(&self.logs))
+            .chain(preview_warnings(&self.preview))
             .collect()
     }
 }
@@ -455,6 +458,125 @@ pub fn logs_warnings(cfg: &LogsConfig) -> Vec<String> {
         warnings.push(format!(
             "logs: record_time_zone {:?} is not one of utc, local; using utc",
             cfg.record_time_zone
+        ));
+    }
+    warnings
+}
+
+/// Minimum and maximum split percentage for `[preview] percent`.
+pub const PREVIEW_PERCENT_MIN: u16 = 20;
+pub const PREVIEW_PERCENT_MAX: u16 = 70;
+
+/// Split direction for the live preview pane (`[preview] layout`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PreviewLayout {
+    #[default]
+    Right,
+    Bottom,
+}
+
+impl PreviewLayout {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Right => "right",
+            Self::Bottom => "bottom",
+        }
+    }
+}
+
+/// Content shown in the live preview pane (`[preview] mode`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PreviewMode {
+    #[default]
+    Yaml,
+    Describe,
+    Events,
+    Explain,
+}
+
+impl PreviewMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Yaml => "yaml",
+            Self::Describe => "describe",
+            Self::Events => "events",
+            Self::Explain => "explain",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Yaml => "YAML",
+            Self::Describe => "Describe",
+            Self::Events => "Events",
+            Self::Explain => "Explain",
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Yaml => Self::Describe,
+            Self::Describe => Self::Events,
+            Self::Events => Self::Explain,
+            Self::Explain => Self::Yaml,
+        }
+    }
+}
+
+/// Optional live preview split pane for wide terminals (`[preview]`).
+///
+/// ```toml
+/// [preview]
+/// enabled = false
+/// layout = "right"    # "right" | "bottom"
+/// mode = "yaml"       # "yaml" | "describe" | "events" | "explain"
+/// min_width = 120     # auto-hide below this terminal width
+/// percent = 45        # preview pane share (20..=70)
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct PreviewConfig {
+    /// Start with the live preview split pane open. Defaults to false.
+    pub enabled: bool,
+    /// Where to place the preview pane: `right` or `bottom`.
+    pub layout: PreviewLayout,
+    /// Which view the preview pane shows: `yaml`, `describe`, `events`, or `explain`.
+    pub mode: PreviewMode,
+    /// Minimum terminal width (in columns) required to display the split pane.
+    /// Narrower terminals automatically hide it without losing the toggle state.
+    pub min_width: u16,
+    /// Percentage of the table body given to the preview pane (clamped to `20..=70`).
+    pub percent: u16,
+}
+
+impl Default for PreviewConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            layout: PreviewLayout::Right,
+            mode: PreviewMode::Yaml,
+            min_width: 120,
+            percent: 45,
+        }
+    }
+}
+
+impl PreviewConfig {
+    pub fn effective_percent(&self) -> u16 {
+        self.percent.clamp(PREVIEW_PERCENT_MIN, PREVIEW_PERCENT_MAX)
+    }
+}
+
+/// Validate `[preview]` bounds that clamp rather than reject a layer.
+pub fn preview_warnings(cfg: &PreviewConfig) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if !(PREVIEW_PERCENT_MIN..=PREVIEW_PERCENT_MAX).contains(&cfg.percent) {
+        let clamped = cfg.effective_percent();
+        warnings.push(format!(
+            "preview: percent {} is outside {PREVIEW_PERCENT_MIN}..={PREVIEW_PERCENT_MAX}; clamped to {clamped}",
+            cfg.percent
         ));
     }
     warnings
@@ -3904,6 +4026,106 @@ bookmarks = []
             "rejected override must not be migrated on disk"
         );
         assert!(!context_dir.join("config.toml.bak").exists());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn preview_defaults_and_toml_yaml_parsing() {
+        let def = Config::default().preview;
+        assert!(!def.enabled);
+        assert_eq!(def.layout, PreviewLayout::Right);
+        assert_eq!(def.mode, PreviewMode::Yaml);
+        assert_eq!(def.min_width, 120);
+        assert_eq!(def.percent, 45);
+        assert_eq!(def.effective_percent(), 45);
+        assert!(preview_warnings(&def).is_empty());
+
+        for (layout_str, layout) in [
+            ("right", PreviewLayout::Right),
+            ("bottom", PreviewLayout::Bottom),
+        ] {
+            for (mode_str, mode) in [
+                ("yaml", PreviewMode::Yaml),
+                ("describe", PreviewMode::Describe),
+                ("events", PreviewMode::Events),
+                ("explain", PreviewMode::Explain),
+            ] {
+                let toml_text = format!(
+                    "[preview]\nenabled = true\nlayout = \"{layout_str}\"\nmode = \"{mode_str}\"\nmin_width = 140\npercent = 35\n"
+                );
+                let yaml_text = format!(
+                    "preview:\n  enabled: true\n  layout: {layout_str}\n  mode: {mode_str}\n  min_width: 140\n  percent: 35\n"
+                );
+                let from_toml: Config = toml::from_str(&toml_text).unwrap();
+                let from_yaml: Config = parse_yaml(&yaml_text).unwrap();
+                assert_eq!(from_toml.preview, from_yaml.preview);
+                assert!(from_toml.preview.enabled);
+                assert_eq!(from_toml.preview.layout, layout);
+                assert_eq!(from_toml.preview.mode, mode);
+                assert_eq!(from_toml.preview.min_width, 140);
+                assert_eq!(from_toml.preview.percent, 35);
+            }
+        }
+
+        assert!(toml::from_str::<Config>("[preview]\nlayout = 'left'").is_err());
+        assert!(toml::from_str::<Config>("[preview]\nmode = 'logs'").is_err());
+        assert!(parse_yaml("preview:\n  layout: left\n").is_err());
+        assert!(parse_yaml("preview:\n  mode: logs\n").is_err());
+    }
+
+    #[test]
+    fn preview_percent_clamps_and_warns_outside_bounds() {
+        let low: Config = toml::from_str("[preview]\npercent = 10\n").unwrap();
+        assert_eq!(low.preview.effective_percent(), PREVIEW_PERCENT_MIN);
+        let low_warns = low.validation_warnings();
+        assert_eq!(low_warns.len(), 1);
+        assert!(low_warns[0].contains("clamped to 20"), "{low_warns:?}");
+
+        let high: Config = toml::from_str("[preview]\npercent = 90\n").unwrap();
+        assert_eq!(high.preview.effective_percent(), PREVIEW_PERCENT_MAX);
+        let high_warns = high.validation_warnings();
+        assert_eq!(high_warns.len(), 1);
+        assert!(high_warns[0].contains("clamped to 70"), "{high_warns:?}");
+
+        for valid in [20, 45, 70] {
+            let cfg: Config = toml::from_str(&format!("[preview]\npercent = {valid}\n")).unwrap();
+            assert_eq!(cfg.preview.effective_percent(), valid);
+            assert!(cfg.validation_warnings().is_empty());
+        }
+    }
+
+    #[test]
+    fn preview_incremental_layer_validation_preserves_safety_controls() {
+        let dir =
+            std::env::temp_dir().join(format!("sofka-preview-layering-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let write = |path: &str, text: &str| {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+
+        write(
+            "config.toml",
+            "readonly = true\n[preview]\nenabled = true\nlayout = 'bottom'\nmode = 'describe'\npercent = 40\n",
+        );
+        write(
+            "clusters/prod/admin/config.toml",
+            "readonly = false\n[preview]\nlayout = 'left'\n",
+        );
+
+        let loader = ConfigLoader::from_dir(Some(dir.clone()));
+        let resolved = loader.resolve("admin", "prod");
+        assert!(
+            resolved.config.readonly,
+            "invalid preview.layout in context override must not weaken base readonly=true"
+        );
+        assert!(resolved.config.preview.enabled);
+        assert_eq!(resolved.config.preview.layout, PreviewLayout::Bottom);
+        assert_eq!(resolved.config.preview.mode, PreviewMode::Describe);
+        assert_eq!(resolved.config.preview.percent, 40);
+        assert_eq!(resolved.warnings.len(), 1, "{:?}", resolved.warnings);
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
