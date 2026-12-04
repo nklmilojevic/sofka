@@ -599,6 +599,7 @@ async fn run_main(args: Args, proxy_warnings: Vec<String>) -> Result<()> {
     // Uninstall our TUI panic hook (and drop its `panic_tx` clone) now that
     // the terminal is back to normal.
     drop(panic_guard);
+    app.stop_all_port_forwards();
     // Still inside the runtime, so this actually completes — a spawned delete
     // would not, and the helper pod would sit out its TTL holding the volume.
     let _ = tokio::time::timeout(Duration::from_secs(5), app.shutdown_pvc_helper()).await;
@@ -1252,16 +1253,24 @@ async fn take_suspend(
                 // The shell owns the terminal until `fg`, so drop sofka's title.
                 terminal_title::clear();
                 #[cfg(unix)]
-                match terminal::stop(terminal, captured, termination).await {
-                    Ok(terminal::StopOutcome::Resumed) => {}
-                    Ok(terminal::StopOutcome::TerminatedReleased) => {
-                        *teardown = TerminalTeardown::AlreadyReleased;
-                        app.should_quit = true;
-                        return;
+                {
+                    app.suspend_port_forwards();
+                    match terminal::stop(terminal, captured, termination).await {
+                        Ok(terminal::StopOutcome::Resumed) => app.resume_port_forwards(),
+                        Ok(terminal::StopOutcome::TerminatedReleased) => {
+                            app.stop_all_port_forwards();
+                            *teardown = TerminalTeardown::AlreadyReleased;
+                            app.should_quit = true;
+                            return;
+                        }
+                        Err(error) => {
+                            app.resume_port_forwards();
+                            app.stop_failed(&error);
+                        }
                     }
-                    Err(error) => app.stop_failed(&error),
                 }
                 if termination.requested() {
+                    app.stop_all_port_forwards();
                     app.should_quit = true;
                     return;
                 }

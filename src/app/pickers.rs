@@ -992,6 +992,7 @@ impl App {
         self.reset_credential_renewal();
         let previous_kind = self.kind.clone().filter(|_| self.cluster.connected);
         self.stop_notifications();
+        self.stop_all_port_forwards();
         self.context_epoch += 1;
         self.leave_pvc_explore();
         self.cancel_pending_modals();
@@ -1021,6 +1022,7 @@ impl App {
             &cluster.default_namespace,
         );
         self.cluster = *cluster;
+        let _ = self.pf_client.send(self.cluster.client.clone());
 
         let applied = self.apply_config(resolved, ConfigApplyMode::ContextSwitch);
 
@@ -1094,9 +1096,8 @@ impl App {
             }
         }
         self.flash_discovery_warnings();
-        // Running forwards from the previous context are deliberately left
-        // alone (kubectl pinned their context at spawn); autostart only adds
-        // what's missing here.
+        // Previous context forwards were cleanly cancelled above; start any
+        // `autostart = true` saved forwards matching the new context.
         self.start_autostart_forwards();
     }
 }

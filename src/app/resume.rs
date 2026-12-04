@@ -74,6 +74,7 @@ impl App {
                 self.resume_pending = Some("reconnected after sleep");
                 self.log_wake
                     .send_modify(|wakes| *wakes = wakes.wrapping_add(1));
+                self.resume_port_forwards();
             }
         }
         self.restart_pending_watch();

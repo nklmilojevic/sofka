@@ -650,18 +650,8 @@ impl App {
     }
 }
 
-/// A remote port for `kubectl port-forward`: a number from 1 to 65535, or a
-/// named port (IANA_SVC_NAME) that kubectl resolves against the target.
+/// A remote port for native port-forwarding: a number from 1 to 65535, or a
+/// named port (IANA_SVC_NAME) resolved against the target Service/Pod.
 fn valid_remote_port(input: &str) -> bool {
-    if let Ok(port) = input.parse::<u16>() {
-        return port > 0;
-    }
-    (1..=15).contains(&input.len())
-        && input
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        && input.bytes().any(|b| b.is_ascii_lowercase())
-        && !input.starts_with('-')
-        && !input.ends_with('-')
-        && !input.contains("--")
+    crate::k8s::portforward::RemotePort::parse(input).is_ok()
 }

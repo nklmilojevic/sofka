@@ -1236,25 +1236,100 @@ pub(super) fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
             app.watch_polling,
         )
     };
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Min(10), Constraint::Length(12)])
-        .split(area);
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            format!(" {}", diagnostic_value(app, &app.flash)),
-            style,
-        ))),
-        cols[0],
-    );
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            synced,
-            Style::default().fg(sync_color),
-        )))
-        .alignment(Alignment::Right),
-        cols[1],
-    );
+    let pf_pill = port_forward_status_pill(app);
+    let pf_width = pf_pill
+        .as_ref()
+        .map(|(text, _)| unicode_width::UnicodeWidthStr::width(text.as_str()) as u16 + 2)
+        .unwrap_or(0);
+    if let Some((pf_text, pf_color)) = pf_pill
+        && area.width >= pf_width.saturating_add(24)
+    {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Min(10),
+                Constraint::Length(pf_width),
+                Constraint::Length(12),
+            ])
+            .split(area);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                format!(" {}", diagnostic_value(app, &app.flash)),
+                style,
+            ))),
+            cols[0],
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                pf_text,
+                Style::default().fg(pf_color),
+            )))
+            .alignment(Alignment::Right),
+            cols[1],
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                synced,
+                Style::default().fg(sync_color),
+            )))
+            .alignment(Alignment::Right),
+            cols[2],
+        );
+    } else {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Min(10), Constraint::Length(12)])
+            .split(area);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                format!(" {}", diagnostic_value(app, &app.flash)),
+                style,
+            ))),
+            cols[0],
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                synced,
+                Style::default().fg(sync_color),
+            )))
+            .alignment(Alignment::Right),
+            cols[1],
+        );
+    }
+}
+
+fn port_forward_status_pill(app: &App) -> Option<(String, Color)> {
+    let total = app.port_forwards.len();
+    if total == 0 {
+        return None;
+    }
+    let mut errors = 0usize;
+    let mut reconnecting = 0usize;
+    for pf in &app.port_forwards {
+        let st = pf.state();
+        if st.is_error() {
+            errors += 1;
+        } else if st.is_reconnecting() {
+            reconnecting += 1;
+        }
+    }
+    if errors > 0 {
+        let text = if errors == total {
+            format!("✕ pf:{total} error")
+        } else {
+            format!("✕ pf:{total} ({errors} error)")
+        };
+        Some((text, theme::red()))
+    } else if reconnecting > 0 {
+        let text = if reconnecting == total {
+            format!("↻ pf:{total} reconnecting")
+        } else {
+            format!("↻ pf:{total} ({reconnecting} reconnecting)")
+        };
+        Some((text, theme::yellow()))
+    } else {
+        Some((format!("● pf:{total} active"), theme::green()))
+    }
 }
 
 pub(super) fn confirm_action_hint(app: &App, allows_force: bool) -> Line<'static> {

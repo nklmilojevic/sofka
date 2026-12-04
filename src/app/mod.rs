@@ -333,38 +333,57 @@ pub enum Suspend {
     Stop,
 }
 
-/// A `kubectl port-forward` running in the background (not `Suspend::Shell`
-/// — a forward is meant to keep running while you go do other things, unlike
-/// exec/edit which are inherently foreground-interactive). Killed on drop so
-/// a quit (or panic-unwind) never leaves an orphaned `kubectl` holding the
-/// local port open.
+/// A native background port-forward started with `f`/`F` or `[[forwards]]`.
+/// Cancelled on drop so a quit (or panic-unwind) never leaves a local TCP
+/// listener or WebSocket tunnel open.
 pub struct PortForward {
-    context: String,
-    cluster_url: String,
-    ns: String,
-    target: String,
-    ports: String,
+    pub(super) context: String,
+    pub(super) cluster_url: String,
+    pub(super) ns: String,
+    pub(super) target: String,
+    pub(super) ports: String,
     /// The `[[forwards]]` entry this instance was started from, if any —
-    /// links a running child back to its saved config in `:pf`.
+    /// links a running forward back to its saved config in `:pf`.
     pub(super) config_name: Option<String>,
-    child: tokio::process::Child,
+    pub(super) handle: crate::k8s::portforward::PortForwardHandle,
+    /// Last state observed by the UI loop, used to flash state transitions once.
+    pub(super) last_state: crate::k8s::portforward::ForwardState,
 }
 
 impl PortForward {
     pub fn label(&self) -> String {
         format!("{} {} -n {}", self.target, self.ports, self.ns)
     }
-}
 
-impl Drop for PortForward {
-    fn drop(&mut self) {
-        let _ = self.child.start_kill();
+    pub fn state(&self) -> crate::k8s::portforward::ForwardState {
+        self.handle.state()
+    }
+
+    pub fn local_port(&self) -> u16 {
+        self.handle.local_port()
+    }
+
+    pub fn stop(&mut self) {
+        self.handle.stop();
     }
 }
 
-/// Spawns a background `kubectl port-forward` child. Overridable in tests
-/// so the unit suite doesn't require `kubectl` on PATH.
-type PortForwardSpawner = fn(&[String]) -> std::io::Result<tokio::process::Child>;
+/// Parameters passed to the port-forward spawner.
+pub(super) struct PortForwardRequest {
+    pub client: tokio::sync::watch::Receiver<kube::Client>,
+    pub namespace: String,
+    pub target: String,
+    pub ports: String,
+    pub on_state_change: Option<crate::k8s::portforward::StateNotify>,
+}
+
+/// Starts a background native port-forward. Overridable in tests so unit tests
+/// run deterministically without binding real sockets or contacting a cluster.
+type PortForwardSpawner = std::sync::Arc<
+    dyn Fn(PortForwardRequest) -> std::io::Result<crate::k8s::portforward::PortForwardHandle>
+        + Send
+        + Sync,
+>;
 
 /// Test-binds one local address before a port-forward starts. Overridable in
 /// tests: a port a test releases stays bound while a concurrently spawned
@@ -413,13 +432,23 @@ fn default_port_binder(address: std::net::IpAddr, port: u16) -> std::io::Result<
     std::net::TcpListener::bind((address, port)).map(drop)
 }
 
-fn default_pf_spawner(argv: &[String]) -> std::io::Result<tokio::process::Child> {
-    tokio::process::Command::new(&argv[0])
-        .args(&argv[1..])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
+fn default_pf_spawner(
+    req: PortForwardRequest,
+) -> std::io::Result<crate::k8s::portforward::PortForwardHandle> {
+    let target = crate::k8s::portforward::ForwardTarget::parse(&req.target)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let ports = crate::k8s::portforward::PortSpec::parse(&req.ports)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let backend = std::sync::Arc::new(crate::k8s::portforward::KubeBackend::from_watch(req.client));
+    crate::k8s::portforward::start(
+        backend,
+        req.namespace,
+        target,
+        ports,
+        crate::k8s::portforward::BindMode::Loopback,
+        crate::k8s::portforward::ForwardTiming::default(),
+        req.on_state_change,
+    )
 }
 
 /// How dependents are handled on delete (kubectl `--cascade`, k9s propagation
@@ -2648,11 +2677,14 @@ pub struct App {
     /// needs input, so a retrying watch asks once instead of on every error.
     auth_offered: Option<u64>,
 
-    /// Background `kubectl port-forward` processes started with `f`/`F`.
-    /// Viewed/stopped via `:pf`; killed automatically on drop.
+    /// Native background port-forwards started with `f`/`F` or `[[forwards]]`.
+    /// Viewed/stopped via `:pf`; cancelled automatically on drop.
     pub port_forwards: Vec<PortForward>,
-    /// Injectable spawner for `kubectl port-forward` children. Tests override
-    /// this to avoid depending on `kubectl` being on PATH.
+    /// Live cluster client broadcast to native port-forward backends so exec
+    /// credential renewal takes effect without recreating forwards.
+    pub(super) pf_client: tokio::sync::watch::Sender<kube::Client>,
+    /// Injectable spawner for native port-forward handles. Tests override this
+    /// to avoid binding sockets or contacting a cluster.
     pf_spawner: PortForwardSpawner,
     /// Injectable local-port check for the port-forward preflight.
     pf_port_binder: PortBinder,
@@ -2995,6 +3027,7 @@ pub struct App {
 impl App {
     pub fn new(cluster: Cluster, tx: Sender<Msg>) -> Self {
         let namespace = cluster.default_namespace.clone();
+        let (pf_client, _) = tokio::sync::watch::channel(cluster.client.clone());
         Self {
             cluster,
             store: Store::default(),
@@ -3193,7 +3226,8 @@ impl App {
             confirm_return: Mode::Table,
             auth_offered: None,
             port_forwards: Vec::new(),
-            pf_spawner: default_pf_spawner,
+            pf_client,
+            pf_spawner: std::sync::Arc::new(default_pf_spawner),
             pf_port_binder: std::sync::Arc::new(default_port_binder),
             forwards_cfg: Vec::new(),
             pf_picker_items: Vec::new(),

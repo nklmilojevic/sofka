@@ -247,6 +247,8 @@ pub(super) fn value_style(value: &str) -> Style {
 /// Background port-forwards (`:pf`). A full-width view, not a popup — closing
 /// it (`esc`) does not stop the forwards; only `x`/`s` on a row does.
 pub(super) fn draw_port_forwards(frame: &mut Frame, app: &mut App, area: Rect) {
+    use crate::k8s::portforward::ForwardState;
+
     let show_scrollbars = app.scrollbars_visible();
     // Running forwards first, then the saved-but-stopped [[forwards]]
     // entries — one keystroke away instead of retyped.
@@ -259,13 +261,74 @@ pub(super) fn draw_port_forwards(frame: &mut Frame, app: &mut App, area: Rect) {
                 .as_ref()
                 .map(|n| format!("{n}: "))
                 .unwrap_or_default();
-            ListItem::new(Line::from(vec![
-                Span::styled("● ", Style::default().fg(theme::green())),
-                Span::styled(
-                    format!("{name}{}", pf.label()),
-                    Style::default().fg(theme::text()),
-                ),
-            ]))
+            let mut spans = Vec::with_capacity(4);
+            match pf.state() {
+                ForwardState::Active { pod, remote_port } => {
+                    spans.push(Span::styled("● ", Style::default().fg(theme::green())));
+                    spans.push(Span::styled(
+                        format!("{name}{}", pf.label()),
+                        Style::default().fg(theme::text()),
+                    ));
+                    let direct_pod = pf.target == format!("pod/{pod}") || pf.target == pod;
+                    let remote_part = pf
+                        .ports
+                        .split_once(':')
+                        .map_or(pf.ports.as_str(), |(_, r)| r);
+                    let same_port = remote_part.parse::<u16>().ok() == Some(remote_port);
+                    if !direct_pod || !same_port {
+                        spans.push(Span::styled(
+                            format!("  → {pod}:{remote_port}"),
+                            theme::dim(),
+                        ));
+                    }
+                    spans.push(Span::styled(
+                        "  active",
+                        Style::default().fg(theme::green()),
+                    ));
+                }
+                ForwardState::Connecting => {
+                    spans.push(Span::styled("○ ", Style::default().fg(theme::yellow())));
+                    spans.push(Span::styled(
+                        format!("{name}{}", pf.label()),
+                        Style::default().fg(theme::text()),
+                    ));
+                    spans.push(Span::styled(
+                        "  connecting…",
+                        Style::default().fg(theme::yellow()),
+                    ));
+                }
+                ForwardState::Reconnecting { attempt, reason } => {
+                    spans.push(Span::styled("↻ ", Style::default().fg(theme::yellow())));
+                    spans.push(Span::styled(
+                        format!("{name}{}", pf.label()),
+                        Style::default().fg(theme::text()),
+                    ));
+                    let clean = crate::diagnostics::printable(&reason);
+                    let status = if clean.is_empty() {
+                        format!("  reconnecting (#{attempt})")
+                    } else if attempt > 1 {
+                        format!("  reconnecting (#{attempt}): {clean}")
+                    } else {
+                        format!("  reconnecting: {clean}")
+                    };
+                    spans.push(Span::styled(status, Style::default().fg(theme::yellow())));
+                }
+                ForwardState::Error(reason) => {
+                    spans.push(Span::styled("✕ ", Style::default().fg(theme::red())));
+                    spans.push(Span::styled(
+                        format!("{name}{}", pf.label()),
+                        Style::default().fg(theme::text()),
+                    ));
+                    let clean = crate::diagnostics::printable(&reason);
+                    let status = if clean.is_empty() {
+                        "  error".to_string()
+                    } else {
+                        format!("  error: {clean}")
+                    };
+                    spans.push(Span::styled(status, Style::default().fg(theme::red())));
+                }
+            }
+            ListItem::new(Line::from(spans))
         })
         .collect();
     for (_, f) in app.stopped_configured_forwards() {

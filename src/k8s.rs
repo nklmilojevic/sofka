@@ -29,6 +29,7 @@ use crate::store::{Msg, WatchFailure, row_key};
 pub mod completion;
 mod discovery;
 pub(crate) mod kubeconfig;
+pub mod portforward;
 mod proxy;
 mod table;
 
@@ -1219,7 +1220,7 @@ impl Cluster {
     }
 
     /// Context name to pass to `kubectl` (`--context`), when known. Keeps
-    /// shell-outs (edit/describe/exec/attach/port-forward) on the same cluster
+    /// shell-outs (edit/describe/exec/attach) on the same cluster
     /// sofka is connected to, even after an in-app `:ctx` switch.
     pub fn kubectl_context(&self) -> Option<&str> {
         self.cli_context.as_deref()

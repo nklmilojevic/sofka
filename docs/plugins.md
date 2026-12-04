@@ -285,22 +285,28 @@ namespace = "checkout"
 
 ## Saved forwards
 
-Port-forwards started with `f`/`F` run in the background and are managed with
-`:pf`. `[[forwards]]` adds named entries that appear in `:pf` even while stopped
-(`⏎` starts one), with optional `autostart` on connect and on matching context
-switches.
+Port-forwards started with `f`/`F` run natively in the background over
+Kubernetes WebSocket tunnels (no `kubectl` subprocess) and are managed with
+`:pf`. Service and workload targets resolve a Ready backing pod (including
+`targetPort` and named container ports) and automatically re-resolve and
+reconnect across pod restarts or rollouts while keeping the local TCP listener
+bound. Live state (`active`, `reconnecting`, `error`) appears in `:pf` and in
+the status bar. `[[forwards]]` adds named entries that appear in `:pf` even
+while stopped (`⏎` starts one), with optional `autostart` on connect and on
+matching context switches.
 
 ```toml
 [[forwards]]
 name = "argocd"
-target = "svc/argocd-server" # kubectl syntax: pod/…, svc/…, deploy/…
+target = "svc/argocd-server" # pod/…, svc/…, deploy/…, sts/…, ds/…, rs/…
 namespace = "argocd"
 ports = "8080:443" # LOCAL:REMOTE
 autostart = true # start when sofka connects (default false)
 contexts = ["home"] # optional: only these contexts
 ```
 
-sofka stops every forward on quit instead of orphaning it.
+sofka cancels every forward cleanly on stop, context switch, or quit instead of
+orphaning listeners.
 
 ### Custom catalogs and offline installation
 

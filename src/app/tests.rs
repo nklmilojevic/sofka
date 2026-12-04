@@ -344,25 +344,31 @@ fn test_app() -> (App, Receiver<Msg>) {
     crate::theme::reset_for_test();
     let (tx, rx) = mpsc::channel(1024);
     let mut app = App::new(Cluster::fake(), tx);
-    // Stub the port-forward spawner so tests don't require kubectl on PATH.
-    app.pf_spawner = |_argv| {
-        #[cfg(windows)]
-        let mut cmd = {
-            let mut cmd = tokio::process::Command::new("ping");
-            cmd.args(["-n", "31", "127.0.0.1"]);
-            cmd
+    // Stub the native port-forward spawner so tests don't bind sockets or
+    // contact a cluster.
+    app.pf_spawner = std::sync::Arc::new(|req| {
+        let spec = crate::k8s::portforward::PortSpec::parse(&req.ports)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        let remote_port = match spec.remote_port {
+            crate::k8s::portforward::RemotePort::Number(n) => n,
+            crate::k8s::portforward::RemotePort::Name(_) => 8080,
         };
-        #[cfg(not(windows))]
-        let mut cmd = {
-            let mut cmd = tokio::process::Command::new("sleep");
-            cmd.arg("30");
-            cmd
-        };
-        cmd.stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-    };
+        let pod = req
+            .target
+            .split_once('/')
+            .map_or(req.target.as_str(), |(_, n)| n)
+            .to_string();
+        let (handle, _state_tx, _shutdown_rx, _ctrl_rx) =
+            crate::k8s::portforward::PortForwardHandle::mock(
+                if spec.local_port == 0 {
+                    40000
+                } else {
+                    spec.local_port
+                },
+                crate::k8s::portforward::ForwardState::Active { pod, remote_port },
+            );
+        Ok(handle)
+    });
     app.pf_port_binder = std::sync::Arc::new(|_, _| Ok(()));
     app.update_fetcher = |_force| Box::pin(async { Err("no network in tests".to_string()) });
     app.helm_runner = std::sync::Arc::new(|_argv| Box::pin(async { Ok(()) }));
@@ -2478,16 +2484,19 @@ async fn saved_forwards_show_as_stopped_until_running() {
         .collect();
     assert_eq!(stopped, ["argocd", "db"]);
 
-    // A live child linked by name moves the entry out of the stopped tail.
-    app.port_forwards.push(PortForward {
-        context: app.cluster.context.clone(),
-        cluster_url: app.cluster.cluster_url.clone(),
-        config_name: Some("argocd".into()),
-        ns: "argocd".into(),
-        target: "svc/argocd-server".into(),
-        ports: "8080:443".into(),
-        child: spawn_sleep_child(),
-    });
+    // A live forward linked by name moves the entry out of the stopped tail.
+    app.port_forwards.push(mock_port_forward(
+        &app.cluster.context,
+        &app.cluster.cluster_url,
+        Some("argocd".into()),
+        "argocd",
+        "svc/argocd-server",
+        "8080:443",
+        crate::k8s::portforward::ForwardState::Active {
+            pod: "argocd-server-0".into(),
+            remote_port: 8443,
+        },
+    ));
     assert!(app.forward_running("argocd"));
     let stopped: Vec<&str> = app
         .stopped_configured_forwards()
@@ -2753,13 +2762,13 @@ async fn port_forward_conflict_can_be_fixed_by_editing_only_the_local_port() {
 #[tokio::test]
 async fn port_forward_local_edit_preserves_input_after_spawn_failure() {
     let (mut app, _rx) = test_app();
-    let successful_spawner = app.pf_spawner;
-    app.pf_spawner = |_| {
+    let successful_spawner = std::sync::Arc::clone(&app.pf_spawner);
+    app.pf_spawner = std::sync::Arc::new(|_| {
         Err(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "kubectl missing",
+            std::io::ErrorKind::AddrInUse,
+            "local listener bind failed",
         ))
-    };
+    });
     app.switch_kind("services");
     apply(
         &mut app,
@@ -2787,7 +2796,7 @@ async fn port_forward_local_edit_preserves_input_after_spawn_failure() {
         assert_eq!(app.prompt_input, local);
         assert_eq!(app.prompt_label, label);
         assert!(app.flash_err);
-        assert!(app.flash.contains("kubectl missing"));
+        assert!(app.flash.contains("local listener bind failed"));
         assert!(app.port_forwards.is_empty());
         assert!(matches!(&app.prompt_kind,
             Some(PromptKind::PortForwardLocal { ns, target, remote })
@@ -3265,15 +3274,18 @@ async fn has_port_forward_matches_context_cluster_url_and_kind() {
     let (mut app, _rx) = test_app();
     app.cluster.context = "ctx-a".into();
     app.cluster.cluster_url = "https://cluster-a".into();
-    app.port_forwards.push(PortForward {
-        context: "ctx-a".into(),
-        cluster_url: "https://cluster-a".into(),
-        config_name: None,
-        ns: "default".into(),
-        target: "svc/web".into(),
-        ports: "8080:80".into(),
-        child: spawn_sleep_child(),
-    });
+    app.port_forwards.push(mock_port_forward(
+        "ctx-a",
+        "https://cluster-a",
+        None,
+        "default",
+        "svc/web",
+        "8080:80",
+        crate::k8s::portforward::ForwardState::Active {
+            pod: "web-0".into(),
+            remote_port: 80,
+        },
+    ));
 
     // Matching kind + ns + name → match.
     assert!(app.has_port_forward("default", "web", "services"));
@@ -3301,15 +3313,18 @@ async fn has_port_forward_matches_context_cluster_url_and_kind() {
 #[tokio::test]
 async fn has_port_forward_pod_target_no_prefix() {
     let (mut app, _rx) = test_app();
-    app.port_forwards.push(PortForward {
-        context: app.cluster.context.clone(),
-        cluster_url: app.cluster.cluster_url.clone(),
-        config_name: None,
-        ns: "default".into(),
-        target: "pod/db".into(),
-        ports: "5432:5432".into(),
-        child: spawn_sleep_child(),
-    });
+    app.port_forwards.push(mock_port_forward(
+        &app.cluster.context,
+        &app.cluster.cluster_url,
+        None,
+        "default",
+        "pod/db",
+        "5432:5432",
+        crate::k8s::portforward::ForwardState::Active {
+            pod: "db".into(),
+            remote_port: 5432,
+        },
+    ));
     // Pod target matches via pod/db spelling.
     assert!(app.has_port_forward("default", "db", "pods"));
     // Service with same name should NOT match.
@@ -3320,15 +3335,18 @@ async fn has_port_forward_pod_target_no_prefix() {
 async fn has_port_forward_matches_saved_pod_target_spelling() {
     let (mut app, _rx) = test_app();
     // Saved forwards use the documented `pod/name` spelling.
-    app.port_forwards.push(PortForward {
-        context: app.cluster.context.clone(),
-        cluster_url: app.cluster.cluster_url.clone(),
-        config_name: Some("db-forward".into()),
-        ns: "default".into(),
-        target: "pod/db".into(),
-        ports: "5432:5432".into(),
-        child: spawn_sleep_child(),
-    });
+    app.port_forwards.push(mock_port_forward(
+        &app.cluster.context,
+        &app.cluster.cluster_url,
+        Some("db-forward".into()),
+        "default",
+        "pod/db",
+        "5432:5432",
+        crate::k8s::portforward::ForwardState::Active {
+            pod: "db".into(),
+            remote_port: 5432,
+        },
+    ));
     assert!(app.has_port_forward("default", "db", "pods"));
     assert!(!app.has_port_forward("default", "db", "services"));
 }
@@ -10792,45 +10810,51 @@ fn event_lines_show_core_event_fields() {
     assert!(lines[1].contains("4"));
 }
 
-fn spawn_sleep_child() -> tokio::process::Child {
-    #[cfg(windows)]
-    let mut cmd = {
-        let mut cmd = tokio::process::Command::new("ping");
-        cmd.args(["-n", "31", "127.0.0.1"]);
-        cmd
-    };
-    #[cfg(not(windows))]
-    let mut cmd = {
-        let mut cmd = tokio::process::Command::new("sleep");
-        cmd.arg("30");
-        cmd
-    };
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .expect("spawn sleep child for test")
-}
-
-fn spawn_exit_zero_child() -> tokio::process::Child {
-    #[cfg(windows)]
-    let mut cmd = {
-        let mut cmd = tokio::process::Command::new("cmd");
-        cmd.args(["/C", "exit", "0"]);
-        cmd
-    };
-    #[cfg(not(windows))]
-    let mut cmd = tokio::process::Command::new("true");
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .expect("spawn exit-zero child for test")
+fn mock_port_forward(
+    context: &str,
+    cluster_url: &str,
+    config_name: Option<String>,
+    ns: &str,
+    target: &str,
+    ports: &str,
+    state: crate::k8s::portforward::ForwardState,
+) -> PortForward {
+    let local_port = ports
+        .split_once(':')
+        .map_or(ports, |(l, _)| l)
+        .parse::<u16>()
+        .unwrap_or(8080);
+    let (handle, _state_tx, _shutdown_rx, _ctrl_rx) =
+        crate::k8s::portforward::PortForwardHandle::mock(local_port, state.clone());
+    PortForward {
+        context: context.into(),
+        cluster_url: cluster_url.into(),
+        config_name,
+        ns: ns.into(),
+        target: target.into(),
+        ports: ports.into(),
+        handle,
+        last_state: state,
+    }
 }
 
 #[tokio::test]
 async fn stopping_a_forward_kills_only_that_one() {
     let (mut app, _rx) = test_app();
+    let (h1, _st1, shutdown1, _ctrl1) = crate::k8s::portforward::PortForwardHandle::mock(
+        8080,
+        crate::k8s::portforward::ForwardState::Active {
+            pod: "a".into(),
+            remote_port: 80,
+        },
+    );
+    let (h2, _st2, shutdown2, _ctrl2) = crate::k8s::portforward::PortForwardHandle::mock(
+        8081,
+        crate::k8s::portforward::ForwardState::Active {
+            pod: "b".into(),
+            remote_port: 81,
+        },
+    );
     app.port_forwards.push(PortForward {
         context: app.cluster.context.clone(),
         cluster_url: app.cluster.cluster_url.clone(),
@@ -10838,7 +10862,8 @@ async fn stopping_a_forward_kills_only_that_one() {
         ns: "default".into(),
         target: "pod/a".into(),
         ports: "8080:80".into(),
-        child: spawn_sleep_child(),
+        last_state: h1.state(),
+        handle: h1,
     });
     app.port_forwards.push(PortForward {
         context: app.cluster.context.clone(),
@@ -10847,12 +10872,15 @@ async fn stopping_a_forward_kills_only_that_one() {
         ns: "default".into(),
         target: "pod/b".into(),
         ports: "8081:81".into(),
-        child: spawn_sleep_child(),
+        last_state: h2.state(),
+        handle: h2,
     });
     app.pf_state.select(Some(0));
     app.mode = Mode::PortForwards;
 
     app.handle_key(press(KeyCode::Char('x'))).unwrap();
+    assert!(*shutdown1.borrow(), "stopped forward must cancel shutdown");
+    assert!(!*shutdown2.borrow(), "other forward must keep running");
     assert_eq!(app.port_forwards.len(), 1);
     assert_eq!(app.port_forwards[0].target, "pod/b");
     assert_eq!(app.pf_state.selected(), Some(0)); // cursor stays in range
@@ -10861,13 +10889,20 @@ async fn stopping_a_forward_kills_only_that_one() {
     app.handle_key(press(KeyCode::Esc)).unwrap();
     assert_eq!(app.mode, Mode::Table);
     assert_eq!(app.port_forwards.len(), 1);
+    assert!(!*shutdown2.borrow());
 }
 
 #[tokio::test]
 async fn reap_drops_exited_forwards_and_flashes() {
     let (mut app, _rx) = test_app();
-    let mut child = spawn_exit_zero_child();
-    child.wait().await.unwrap(); // let it exit before reaping
+    let handle = crate::k8s::portforward::PortForwardHandle::mock_finished(
+        8080,
+        crate::k8s::portforward::ForwardState::Active {
+            pod: "a".into(),
+            remote_port: 80,
+        },
+    )
+    .await;
     app.port_forwards.push(PortForward {
         context: app.cluster.context.clone(),
         cluster_url: app.cluster.cluster_url.clone(),
@@ -10875,11 +10910,162 @@ async fn reap_drops_exited_forwards_and_flashes() {
         ns: "default".into(),
         target: "pod/a".into(),
         ports: "8080:80".into(),
-        child,
+        last_state: handle.state(),
+        handle,
     });
     app.reap_port_forwards();
     assert!(app.port_forwards.is_empty());
     assert!(app.flash.contains("exited"), "{}", app.flash);
+}
+
+#[tokio::test]
+async fn port_forward_state_transitions_render_in_pf_view_and_status_bar() {
+    use crate::k8s::portforward::{ForwardState, PortForwardHandle};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    let (mut app, _rx) = test_app();
+    let (handle, state_tx, _shutdown_rx, _ctrl_rx) = PortForwardHandle::mock(
+        8080,
+        ForwardState::Active {
+            pod: "api-v1".into(),
+            remote_port: 8081,
+        },
+    );
+    app.port_forwards.push(PortForward {
+        context: app.cluster.context.clone(),
+        cluster_url: app.cluster.cluster_url.clone(),
+        config_name: Some("api".into()),
+        ns: "prod".into(),
+        target: "svc/api".into(),
+        ports: "8080:http".into(),
+        last_state: handle.state(),
+        handle,
+    });
+
+    // Open :pf via palette keystrokes.
+    for ch in [':', 'p', 'f'] {
+        app.handle_key(press(KeyCode::Char(ch))).unwrap();
+    }
+    app.handle_key(press(KeyCode::Enter)).unwrap();
+    assert_eq!(app.mode, Mode::PortForwards);
+
+    let render = |app: &mut App| -> String {
+        let mut term = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        term.draw(|f| crate::ui::draw(f, app)).unwrap();
+        let buf = term.backend().buffer().clone();
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    // Active state shows mapped pod:port, `active`, and status bar pill.
+    let screen = render(&mut app);
+    assert!(screen.contains("→ api-v1:8081"), "{screen}");
+    assert!(screen.contains("active"), "{screen}");
+    assert!(screen.contains("pf:1 active"), "{screen}");
+    assert!(app.has_port_forward("prod", "api", "services"));
+
+    // Transition to Reconnecting -> flash warns, :pf & status bar show reconnecting.
+    state_tx
+        .send(ForwardState::Reconnecting {
+            attempt: 1,
+            reason: "target pod is no longer ready".into(),
+        })
+        .unwrap();
+    app.handle_msg(Msg::PortForwardUpdate);
+    assert!(app.flash_err);
+    assert!(app.flash.contains("reconnecting"), "{}", app.flash);
+    let screen = render(&mut app);
+    assert!(
+        screen.contains("reconnecting: target pod is no longer ready"),
+        "{screen}"
+    );
+    assert!(screen.contains("pf:1 reconnecting"), "{screen}");
+
+    // Recover onto new pod -> flash reports reconnection, UI shows api-v2.
+    state_tx
+        .send(ForwardState::Active {
+            pod: "api-v2".into(),
+            remote_port: 8081,
+        })
+        .unwrap();
+    app.handle_msg(Msg::PortForwardUpdate);
+    assert!(!app.flash_err);
+    assert!(app.flash.contains("reconnected (api-v2)"), "{}", app.flash);
+    let screen = render(&mut app);
+    assert!(screen.contains("→ api-v2:8081"), "{screen}");
+    assert!(screen.contains("pf:1 active"), "{screen}");
+
+    // Transition to Error -> flash warns, :pf & status bar show error, table indicator clears.
+    state_tx
+        .send(ForwardState::Error("forbidden: 403".into()))
+        .unwrap();
+    app.handle_msg(Msg::PortForwardUpdate);
+    assert!(app.flash_err);
+    assert!(app.flash.contains("forbidden: 403"), "{}", app.flash);
+    assert!(!app.has_port_forward("prod", "api", "services"));
+    let screen = render(&mut app);
+    assert!(screen.contains("error: forbidden: 403"), "{screen}");
+    assert!(screen.contains("pf:1 error"), "{screen}");
+}
+
+#[tokio::test]
+async fn port_forward_tears_down_on_context_switch_and_handles_suspend_resume() {
+    use crate::k8s::portforward::{ControlMsg, ForwardState, PortForwardHandle};
+
+    let (mut app, _rx) = test_app();
+    let (handle, _state_tx, shutdown_rx, mut ctrl_rx) = PortForwardHandle::mock(
+        8080,
+        ForwardState::Active {
+            pod: "web-0".into(),
+            remote_port: 80,
+        },
+    );
+    app.port_forwards.push(PortForward {
+        context: app.cluster.context.clone(),
+        cluster_url: app.cluster.cluster_url.clone(),
+        config_name: None,
+        ns: "default".into(),
+        target: "pod/web-0".into(),
+        ports: "8080:80".into(),
+        last_state: handle.state(),
+        handle,
+    });
+
+    // Suspend/resume forward control signals.
+    app.suspend_port_forwards();
+    assert_eq!(ctrl_rx.try_recv().ok(), Some(ControlMsg::Suspend));
+    app.resume_port_forwards();
+    assert_eq!(ctrl_rx.try_recv().ok(), Some(ControlMsg::Resume));
+
+    // Sleep wake also triggers resume on active forwards.
+    app.detect_resume_at(crate::app::resume::Clock {
+        awake: Duration::from_secs(10),
+        total: Duration::from_secs(10),
+    });
+    app.detect_resume_at(crate::app::resume::Clock {
+        awake: Duration::from_secs(11),
+        total: Duration::from_secs(120),
+    });
+    assert_eq!(ctrl_rx.try_recv().ok(), Some(ControlMsg::Resume));
+
+    // Context switch cancels all previous-context forwards cleanly and starts
+    // any autostart forwards matching the new context.
+    let mut new_cluster = Cluster::fake();
+    new_cluster.context = "prod".into();
+    new_cluster.cluster_url = "https://prod.example".into();
+    app.apply_context_switch("prod".into(), Box::new(new_cluster));
+    assert!(
+        *shutdown_rx.borrow(),
+        "context switch must cancel previous-context forwards"
+    );
+    assert!(app.port_forwards.is_empty());
 }
 
 #[test]
@@ -26016,12 +26202,8 @@ async fn plugin_forward_uses_selected_target_and_requires_valid_port_before_laun
     };
     let forward = jobs[0].forward.as_ref().unwrap();
     assert_eq!(forward.remote, 8080);
-    assert!(forward.argv.ends_with(&[
-        "port-forward".into(),
-        "-n".into(),
-        "default".into(),
-        "pod/a".into()
-    ]));
+    assert_eq!(forward.namespace, "default");
+    assert_eq!(forward.target, "pod/a");
     assert_eq!(
         jobs[0].object.as_ref().unwrap().metadata.name.as_deref(),
         Some("a")

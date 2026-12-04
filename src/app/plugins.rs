@@ -400,19 +400,40 @@ impl App {
                     let target = format!("{}/{name}", if res == "pods" { "pod" } else { "svc" });
                     let local = self.port_forwards.iter().find_map(|pf| {
                         let same = pf.target == target || (res == "pods" && pf.target == *name);
-                        if pf.ns != *ns || !same {
+                        if pf.context != self.cluster.context
+                            || pf.cluster_url != self.cluster.cluster_url
+                            || pf.ns != *ns
+                            || !same
+                            || pf.state().is_error()
+                        {
                             return None;
                         }
                         let (l, r) = pf.ports.split_once(':').unwrap_or((&pf.ports, &pf.ports));
-                        (r.parse::<u16>().ok() == Some(remote))
-                            .then(|| l.parse::<u16>().ok())
-                            .flatten()
+                        if r.parse::<u16>().ok() != Some(remote) {
+                            return None;
+                        }
+                        l.parse::<u16>()
+                            .ok()
                             .filter(|p| *p > 0)
+                            .or_else(|| Some(pf.local_port()).filter(|p| *p > 0))
                     });
-                    let mut argv = self.kubectl_base();
-                    argv.extend(["port-forward".into(), "-n".into(), ns.clone(), target]);
+                    let resolved_ns = if ns.is_empty() {
+                        if self.cluster.default_namespace.is_empty() {
+                            "default".to_string()
+                        } else {
+                            self.cluster.default_namespace.clone()
+                        }
+                    } else {
+                        ns.clone()
+                    };
                     crate::plugins::Forward {
-                        argv,
+                        backend: std::sync::Arc::new(
+                            crate::k8s::portforward::KubeBackend::from_watch(
+                                self.pf_client.subscribe(),
+                            ),
+                        ),
+                        namespace: resolved_ns,
+                        target,
                         remote,
                         local,
                     }

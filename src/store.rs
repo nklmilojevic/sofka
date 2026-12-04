@@ -421,6 +421,9 @@ pub enum Msg {
         attempt: u64,
         result: Result<Box<crate::k8s::ExecClient>, String>,
     },
+    /// A native background port-forward changed live state (`active`,
+    /// `reconnecting`, `error`, or exited); prompts the UI loop to reconcile.
+    PortForwardUpdate,
     /// Result of an off-thread `kubectl config rename-context` (`r` in the
     /// context switcher).
     ContextRenamed {

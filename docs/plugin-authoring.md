@@ -519,7 +519,7 @@ max = 65535
 ```
 
 sofka reuses an existing forward for the same target, namespace, and remote port.
-Otherwise, it starts `kubectl port-forward` on an available local port.
+Otherwise, it starts a native port-forward on an available local port.
 The new forward binds to `127.0.0.1`.
 sofka waits for the forward to become ready before it starts the adapter.
 

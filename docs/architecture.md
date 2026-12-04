@@ -11,7 +11,9 @@ app/         Application module in app/mod.rs, split into app/*.rs.
              PortForwards / Help / Namespaces / …). Starts watch, log, and
              port-forward tasks.
 k8s.rs       Cluster connect, API discovery, alias registry + group-priority
-             resolution, watch-task spawning, namespace listing.
+             resolution, watch-task spawning, namespace listing, and
+             `k8s/portforward.rs` (native WebSocket port-forwarding with
+             Service/workload target resolution and auto-reconnect).
 keys.rs      Key-chord parsing + matching (ctrl-/alt-/shift-, function keys)
              for plugin, bookmark, and workspace bindings, with unit tests.
 config.rs    User configuration in TOML or YAML, with files that override
@@ -72,7 +74,7 @@ full, the sending task waits. Thus, a busy UI slows the watchers instead of
 letting the queue grow without limit.
 The main `tokio::select!` loop folds them into the `Store`, batching any other
 queued updates before it redraws. That same loop also handles terminal input and
-a 1s tick (age columns, reaping dead port-forwards). The UI never blocks on the
+a 1s tick (age columns, reconciling port-forward state). The UI never blocks on the
 network.
 
 See [performance design](vs-k9s.md#performance-design) for the performance-relevant
