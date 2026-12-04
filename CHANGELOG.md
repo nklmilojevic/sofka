@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.42.0 - 2026-12-04
+
+This release adds more `Explain` coverage, a Grafana Loki log source, cross-context `:diff`, and a built-in YAML editor. It also adds an optional live preview pane for wide terminals.
+
+### New features
+
+- `Explain` now covers Service, Ingress, HTTPRoute, HorizontalPodAutoscaler, PodDisruptionBudget, cert-manager Certificate, and ExternalSecret. Press Enter on a finding to open its target resource.
+- Grafana Loki is a new log provider with `type = "loki"`. Use `L`, `:vlogs`, or `:loki` to read historical and live Loki logs.
+- The `:diff` command compares two marked rows directly, including Helm release revisions. Use `:diff @<context> [namespace]` to compare an object with another kubeconfig context.
+- Port forwards no longer run `kubectl port-forward`. They reconnect after pod restarts and rollouts, and the local port stays open.
+- Edit a resource in a built-in YAML editor that shows a diff before it saves. Also add Deployment rollout pause and resume, node taint changes, and label and annotation changes for many objects at once.
+- Add an optional live preview pane next to the table in wide terminals. Turn it on with `:preview`. Set options under `[preview]`.
+
 ## v0.41.0 - 2026-11-30
 
 sofka 0.40.0 adds new config locations and safer Argo CD syncs. It also fixes safety checks, panics, redaction gaps, and cluster connection problems.
