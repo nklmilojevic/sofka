@@ -120,17 +120,40 @@ impl App {
                 self.do_delete(kind, targets, force, cascade);
                 self.clear_marks();
             }
-            ConfirmAction::Edit { argv, label } => {
-                self.note_action("edit", label);
-                self.pending = Some(Suspend::Shell(argv));
-                self.reload_after_suspend = self.confirm_over_document();
-            }
+            ConfirmAction::YamlEdit {
+                kind,
+                name,
+                ns,
+                object,
+                from_document,
+            } => self.apply_yaml_edit(kind, name, ns, *object, from_document),
             ConfirmAction::SecretEdit {
                 kind,
                 name,
                 ns,
                 patch,
             } => self.apply_secret_edit(kind, name, ns, patch),
+            ConfirmAction::RolloutPause {
+                kind,
+                targets,
+                paused,
+            } => {
+                self.do_rollout_pause(kind, targets, paused);
+                self.clear_marks();
+            }
+            ConfirmAction::Taint { kind, targets, ops } => {
+                self.do_taint(kind, targets, ops);
+                self.clear_marks();
+            }
+            ConfirmAction::MetadataPatch {
+                kind,
+                targets,
+                field,
+                ops,
+            } => {
+                self.do_metadata_patch(kind, targets, field, ops);
+                self.clear_marks();
+            }
             ConfirmAction::Exec {
                 ns,
                 name,
@@ -410,6 +433,20 @@ impl App {
                 {
                     return;
                 }
+                if !input.is_empty() {
+                    if matches!(self.prompt_kind, Some(PromptKind::Taint { .. }))
+                        && let Err(error) = mutations::parse_taint_ops(&input)
+                    {
+                        self.flash_warn(&error);
+                        return;
+                    }
+                    if let Some(PromptKind::MetadataPatch { field, .. }) = self.prompt_kind
+                        && let Err(error) = mutations::parse_metadata_ops(&input, field)
+                    {
+                        self.flash_warn(&error);
+                        return;
+                    }
+                }
                 self.mode = self.prompt_return(false);
                 let epoch = self.prompt_epoch;
                 let prompt = self.prompt_kind.take();
@@ -566,6 +603,29 @@ impl App {
                             self.rename_context(old, input);
                         }
                         Some(PromptKind::RenameContext { .. }) => {}
+                        Some(PromptKind::Taint {
+                            kind,
+                            targets,
+                            managed,
+                        }) => {
+                            if input.is_empty() {
+                                self.flash_warn("no taint given");
+                            } else if let Ok(ops) = mutations::parse_taint_ops(&input) {
+                                self.confirm_taint(kind, targets, managed, ops);
+                            }
+                        }
+                        Some(PromptKind::MetadataPatch {
+                            kind,
+                            targets,
+                            field,
+                            managed,
+                        }) => {
+                            if input.is_empty() {
+                                self.flash_warn(&format!("no {} given", field.noun_plural()));
+                            } else if let Ok(ops) = mutations::parse_metadata_ops(&input, field) {
+                                self.confirm_metadata_patch(kind, targets, field, managed, ops);
+                            }
+                        }
                         None => {}
                     }
                 }

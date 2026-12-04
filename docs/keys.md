@@ -92,6 +92,9 @@ ownership scope are cleared. Startup still uses the configured default resource.
 | `contexts` (table)                                           | context switcher, same as `:ctx`; unbound by default, see [key bindings](keybindings.md#example-a-key-for-the-context-switcher)                                                                                                       |
 | `:helm`                                                      | Helm releases (native storage-Secret decode): ⏎ history → values · `y` manifest · `d` notes · `r` rollback                                                                                                                            |
 | `:rollout-history`                                           | Deployment, StatefulSet, or DaemonSet revisions: ⏎ diff against the live template · `r` rollback                                                                                                                                      |
+| `P` / `:rollout-pause` / `:rollout-resume`                   | Deployments: pause or resume rollout (`spec.paused`, marked rows or current)                                                                                                                                                          |
+| `:taint [spec]`                                              | nodes: add/update (`key[=value]:Effect`) or remove (`key-` / `key:Effect-`) taints on marked or current nodes; unbound table action `taint`                                                                                           |
+| `:label [pairs]` / `:annotate [pairs]`                       | bulk set (`key=value`) or remove (`key-`) labels or annotations on marked or current rows; unbound table actions `label` / `annotate`                                                                                                 |
 | `:fleet`                                                     | cross-context health dashboard (opt-in: `[fleet]` contexts or `space` in `:ctx`; `⏎` switches, `r` refreshes)                                                                                                                         |
 | `:pulse`                                                     | Show cluster health tiles, refreshed every 5 seconds.                                                                                                                                                                                 |
 | `:xray`                                                      | Show a tree from the current kind through owner references to pods and containers.                                                                                                                                                    |
@@ -103,7 +106,7 @@ ownership scope are cleared. Startup still uses the configured default resource.
 | `L` / `:vlogs` / `:loki`                                     | VictoriaLogs or Grafana Loki history for the selection (pod, container, workload, service, namespace), or its Cloud Logging / log UI link                                                                                             |
 | `c`                                                          | copy resource name to clipboard                                                                                                                                                                                                       |
 | `Y`                                                          | copy any cell of the selected row: picker over the displayed columns (type to match a column name or value), `⏎` copies                                                                                                               |
-| `e`                                                          | edit in `$EDITOR` (`kubectl edit`)                                                                                                                                                                                                    |
+| `e`                                                          | native YAML edit in `$KUBE_EDITOR` / `$EDITOR` (private temp file, diff confirmation, `resourceVersion` conflict check)                                                                                                               |
 | `s`                                                          | shell into pod / shell into a PVC's volume / scale a resource with a discovered scale subresource (context-dependent)                                                                                                                 |
 | `a`                                                          | attach to the pod's default container (`kubectl.kubernetes.io/default-container`, else the first one)                                                                                                                                 |
 | `:debug`                                                     | pod: ephemeral debug container (`d` in the picker targets one) · node: privileged debug pod (previewed + confirmed)                                                                                                                   |
@@ -299,12 +302,16 @@ The setting stays on across refreshes and new documents for the current session.
 It starts off in a new session and is separate from the Logs fullscreen setting.
 `F` restores the normal layout. `esc` and `q` keep their existing behavior.
 
-In the YAML and describe views, `e` opens the displayed resource in `$EDITOR`
-(`kubectl edit`), even if the table selection moved while the document was open.
-Read-only mode blocks it, and a Flux-managed resource asks for confirmation
-first. sofka reads the resource before opening the editor and refuses if it was
-replaced under the same name. The document is read again when the editor closes. The diff and
-events views do not support `e`. Use `keys.detail.edit` to change the key
+In the YAML and describe views, `e` reads the live resource from the API and
+opens its YAML (without `managedFields`, keeping `resourceVersion`) in
+`$KUBE_EDITOR` or `$EDITOR` (`vi` on Unix, `notepad` on Windows) using a private
+`0o600` temp file, even if the table selection moved while the document was open.
+Read-only mode and the `edit` (and `secret-edit` for Secrets) guardrails apply.
+sofka refuses if the resource was replaced under the same name, reopens the
+editor with the error on top if YAML validation fails, shows a diff summary (and
+a revert warning for managed resources) before applying via API replace pinned
+to `resourceVersion`, and reloads the document after the update lands. The diff
+and events views do not support `e`. Use `keys.detail.edit` to change the key
 binding.
 
 In the decoded Secret view, `e` opens the text values as `stringData` in

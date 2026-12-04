@@ -312,6 +312,22 @@ pub enum Msg {
         request: u64,
         result: Result<Box<DynamicObject>, String>,
     },
+    /// The selected table object read live before native YAML `e` opens `$EDITOR`.
+    ResourceEditRead {
+        generation: u64,
+        epoch: u64,
+        request: u64,
+        claim: StatusClaim,
+        kind: crate::k8s::Kind,
+        result: Result<Box<DynamicObject>, String>,
+    },
+    /// The replace request from native YAML `edit` finished.
+    YamlEditApplied {
+        generation: u64,
+        claim: StatusClaim,
+        from_document: bool,
+        result: Result<String, String>,
+    },
     /// The patch from the decoded Secret editor finished.
     SecretEditApplied {
         generation: u64,

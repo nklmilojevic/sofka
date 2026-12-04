@@ -17,8 +17,10 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 
 use super::*;
 
-/// Every edit directory starts with this.
+/// Every edit directory starts with one of these.
 const DIR_PREFIX: &str = "sofka-secret-";
+pub(super) const EDIT_DIR_PREFIX: &str = "sofka-edit-";
+const SWEEP_PREFIXES: &[&str] = &[DIR_PREFIX, EDIT_DIR_PREFIX];
 
 /// The file in an edit directory that its owner holds an exclusive lock on
 /// for as long as the edit is open. The lock goes away with the process, so
@@ -395,16 +397,20 @@ pub(super) fn read_regular_nofollow(path: &Path) -> std::io::Result<Vec<u8>> {
 }
 
 /// Create a directory only this user can read, holding one file with
-/// `contents`. The file name is fixed: a Secret name can be longer than a
+/// `contents`. The file name is fixed: a resource name can be longer than a
 /// file name may be, or reserved on Windows (`con`).
-fn private_file(contents: &str) -> std::io::Result<(PathBuf, std::fs::File, PathBuf)> {
+pub(super) fn private_file_named(
+    prefix: &str,
+    filename: &str,
+    contents: &str,
+) -> std::io::Result<(PathBuf, std::fs::File, PathBuf)> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.subsec_nanos())
         .unwrap_or_default();
     let dir = std::env::temp_dir().join(format!(
-        "{DIR_PREFIX}{}-{nanos}-{}",
+        "{prefix}{}-{nanos}-{}",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
@@ -424,7 +430,7 @@ fn private_file(contents: &str) -> std::io::Result<(PathBuf, std::fs::File, Path
         let lock = lock_options.open(&staging)?;
         lock.try_lock()?;
         std::fs::rename(&staging, dir.join(LOCK_FILE))?;
-        let path = dir.join("secret.yaml");
+        let path = dir.join(filename);
         create_private(&path, contents)?;
         Ok((lock, path))
     })();
@@ -435,6 +441,10 @@ fn private_file(contents: &str) -> std::io::Result<(PathBuf, std::fs::File, Path
             Err(e)
         }
     }
+}
+
+fn private_file(contents: &str) -> std::io::Result<(PathBuf, std::fs::File, PathBuf)> {
+    private_file_named(DIR_PREFIX, "secret.yaml", contents)
 }
 
 /// Whether nobody holds the edit directory `dir` open. Taking its lock
@@ -478,7 +488,7 @@ pub(super) fn sweep_abandoned_in(root: &Path) {
         let is_edit = entry
             .file_name()
             .to_str()
-            .is_some_and(|name| name.starts_with(DIR_PREFIX));
+            .is_some_and(|name| SWEEP_PREFIXES.iter().any(|prefix| name.starts_with(prefix)));
         if !is_edit || !entry.file_type().is_ok_and(|t| t.is_dir()) {
             continue;
         }

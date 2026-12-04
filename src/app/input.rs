@@ -487,6 +487,14 @@ impl App {
             (Some(Action::Cordon), _) => self.request_cordon(true),
             (Some(Action::Uncordon), _) => self.request_cordon(false),
             (Some(Action::Drain), _) => self.request_drain(),
+            (Some(Action::Taint), _) => self.request_taint(None),
+            (Some(Action::RolloutPause), _) => self.request_rollout_pause(None),
+            (Some(Action::Label), _) => {
+                self.request_metadata_patch(mutations::MetadataField::Labels, None);
+            }
+            (Some(Action::Annotate), _) => {
+                self.request_metadata_patch(mutations::MetadataField::Annotations, None);
+            }
             (Some(Action::Approve), _) => self.request_csr_decision(true),
             (Some(Action::Deny), _) => self.request_csr_decision(false),
             // Sorting: S opens the column picker, I inverts the direction.
@@ -936,6 +944,15 @@ impl App {
             PaletteAction::Find => self.flash_warn("usage: :find <text>"),
             PaletteAction::Diff => self.open_diff(),
             PaletteAction::RolloutHistory => self.open_rollout_history(),
+            PaletteAction::RolloutPause => self.request_rollout_pause(Some(true)),
+            PaletteAction::RolloutResume => self.request_rollout_pause(Some(false)),
+            PaletteAction::Taint => self.request_taint(None),
+            PaletteAction::Label => {
+                self.request_metadata_patch(mutations::MetadataField::Labels, None);
+            }
+            PaletteAction::Annotate => {
+                self.request_metadata_patch(mutations::MetadataField::Annotations, None);
+            }
             PaletteAction::Events => self.switch_kind("events.events.k8s.io"),
             PaletteAction::PortForwards => self.open_port_forwards(),
             PaletteAction::ProviderLogs => self.open_provider_logs(),
@@ -1073,6 +1090,38 @@ impl App {
                 self.check_can_i(&rest);
             }
             return true;
+        }
+        if let Some((first, args)) = cmd.split_once(char::is_whitespace) {
+            let args = args.trim();
+            if !args.is_empty() {
+                match first.to_ascii_lowercase().as_str() {
+                    "taint" => {
+                        if self.focus_action_row(PaletteAction::Taint) {
+                            self.request_taint(Some(args));
+                        }
+                        return true;
+                    }
+                    "label" => {
+                        if self.focus_action_row(PaletteAction::Label) {
+                            self.request_metadata_patch(
+                                mutations::MetadataField::Labels,
+                                Some(args),
+                            );
+                        }
+                        return true;
+                    }
+                    "annotate" => {
+                        if self.focus_action_row(PaletteAction::Annotate) {
+                            self.request_metadata_patch(
+                                mutations::MetadataField::Annotations,
+                                Some(args),
+                            );
+                        }
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
         }
         let action = PALETTE_COMMANDS
             .iter()

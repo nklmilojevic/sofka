@@ -138,8 +138,8 @@ prevent a file from loading. `:config` shows the source paths and key errors.
 Built-in bindings keep their current priority over bookmarks, workspaces, and
 plugins. A released key becomes available to them. `:config` reports keys hidden
 by a built-in action when that action is available. Kind-specific table actions
-only claim their key on the kinds they act on: `cordon`, `uncordon`, and `drain`
-on nodes, `approve` and `deny` on CertificateSigningRequests, `attach` and `previous_logs` on pods, `set_image` on pods and workload
+only claim their key on the kinds they act on: `cordon`, `uncordon`, `drain`, and `taint`
+on nodes, `rollout_pause` on deployments, `approve` and `deny` on CertificateSigningRequests, `attach` and `previous_logs` on pods, `set_image` on pods and workload
 controllers, `inspect` on secrets and PVCs, and `ns_resources` on namespaces. On other kinds, bookmarks,
 workspaces, and matching plugins get the key first. Bookmarks, workspaces, and
 matching plugins also take priority over the table's `faults` action.
@@ -811,6 +811,7 @@ for those operations.
 | `action_menu`          | `t`                  |
 | `adjacent`             | `u`                  |
 | `all_namespaces`       | `0`                  |
+| `annotate`             | unbound              |
 | `api_resources`        | `ctrl-a`             |
 | `approve`              | `V`                  |
 | `attach`               | `a`                  |
@@ -847,6 +848,7 @@ for those operations.
 | `history_forward`      | `]`                  |
 | `inspect`              | `x`                  |
 | `invert_sort`          | `I`                  |
+| `label`                | unbound              |
 | `last`                 | `G`, `end`           |
 | `left`                 | `left`               |
 | `logs`                 | `l`                  |
@@ -870,10 +872,12 @@ for those operations.
 | `refresh`              | `ctrl-r`             |
 | `restart_or_refresh`   | `r`                  |
 | `right`                | `right`              |
+| `rollout_pause`        | `P`                  |
 | `set_image`            | `i`                  |
 | `shell_or_scale`       | `s`                  |
 | `sort`                 | `S`                  |
 | `sort_age`             | `A`                  |
+| `taint`                | unbound              |
 | `timeline`             | `T`                  |
 | `toggle_owned`         | `O`                  |
 | `uncordon`             | `U`                  |

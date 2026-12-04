@@ -907,23 +907,10 @@ impl App {
         );
     }
 
-    pub(super) fn request_edit(&mut self) {
-        if self.deny_readonly() || self.deny_revision_mutation() {
-            return;
-        }
-        let Some(obj) = self.selected_ref() else {
-            return;
-        };
-        let obj = obj.clone();
-        let resource = self.kubectl_resource();
-        let plural = self.kind_plural.clone();
-        self.edit_object(resource, &plural, &obj);
-    }
-
     /// `e` in a YAML or describe view edits the object the document shows,
     /// not the table row, which can move while the watch is still filling.
-    /// `kubectl edit` goes by name, so the object is read first to make sure
-    /// it was not replaced under the same name while the document was open.
+    /// Reads the live object first to verify it was not replaced under the
+    /// same name and to get its latest `resourceVersion`.
     pub(super) fn request_document_edit(&mut self) {
         if !self.document_editable()
             || self.deny_readonly()
@@ -970,79 +957,8 @@ impl App {
             self.edit_decoded_secret(*fresh);
             return;
         }
-        let ar = &source.kind.ar;
-        let plural = ar.plural.to_lowercase();
-        let resource = if ar.group.is_empty() {
-            ar.plural.clone()
-        } else {
-            format!("{}.{}.{}", ar.plural, ar.version, ar.group)
-        };
-        self.edit_object(resource, &plural, &fresh);
-        if matches!(self.mode, Mode::Confirm | Mode::Prompt) {
-            self.confirm_return = Mode::Detail;
-        } else if self.pending.is_some() {
-            self.reload_after_suspend = true;
-        }
-    }
-
-    fn edit_object(&mut self, resource: String, plural: &str, obj: &DynamicObject) {
-        if self.deny_readonly() {
-            return;
-        }
-        let name = obj.metadata.name.clone().unwrap_or_default();
-        let ns = obj.metadata.namespace.clone().unwrap_or_default();
-        let edit_label = if ns.is_empty() {
-            name.clone()
-        } else {
-            format!("{name} in {ns}")
-        };
-        // A GitOps- or controller-managed object gets its spec reverted on the
-        // next reconcile — warn (and confirm) before opening the editor.
-        let managed = managed_by(obj);
-        let base = if managed.is_some() {
-            ConfirmLevel::Plain
-        } else {
-            ConfirmLevel::None
-        };
-        let targets = [(name.clone(), ns.clone())];
-        let Some(level) = self.guard("edit", plural, &targets, base) else {
-            return;
-        };
-        let Some(level) = (if plural == "secrets" {
-            self.guard("secret-edit", plural, &targets, level)
-        } else {
-            Some(level)
-        }) else {
-            return;
-        };
-        let mut argv = self.kubectl_base();
-        argv.push("edit".into());
-        if !ns.is_empty() {
-            argv.push("-n".into());
-            argv.push(ns);
-        }
-        argv.extend(["--".into(), resource, name.clone()]);
-        let warning = managed.map(|owner| {
-            format!("⚠ Managed by {owner} — your edit will be reverted on the next reconcile.")
-        });
-        let label = match &warning {
-            Some(warning) => format!("{warning} Edit anyway?"),
-            None => format!("Edit {} {edit_label}?", trim_s(plural)),
-        };
-        self.begin_guarded(
-            ConfirmAction::Edit {
-                argv,
-                label: edit_label,
-            },
-            label,
-            level,
-            name,
-        );
-        if self.mode == Mode::Prompt
-            && let Some(warning) = warning
-        {
-            self.prompt_label = format!("{warning}\n\n{}", self.prompt_label);
-        }
+        let kind = source.kind.clone();
+        self.open_yaml_edit(kind, *fresh, true);
     }
 
     pub(super) fn request_exec(&mut self) {

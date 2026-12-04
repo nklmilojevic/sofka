@@ -28,6 +28,7 @@ mod label_filter;
 mod line_select;
 mod log_follow;
 mod namespace_patterns;
+mod native_mutations;
 mod node_roles;
 mod ns_resources;
 mod oidc;
@@ -14841,13 +14842,14 @@ async fn shellouts_pin_to_active_context() {
                "metadata": {"name": "p", "namespace": "default"}}),
     );
     app.table_state.select(Some(0));
-    app.request_edit();
+    app.request_exec();
     let Some(Suspend::Shell(argv)) = app.pending.take() else {
         panic!("expected a pending shell command");
     };
     // Pinned to the context sofka connected with, not kubectl's default.
     assert_eq!(&argv[..3], ["kubectl", "--context", "test"]);
-    assert_eq!(argv[3..], ["edit", "-n", "default", "--", "pods", "p"]);
+    assert_eq!(&argv[3..7], ["exec", "-it", "-n", "default"]);
+    assert_eq!(argv[7], "p");
 }
 
 #[tokio::test]
@@ -16794,29 +16796,105 @@ fn flux_managed_pod(app: &mut App) {
     app.table_state.select(Some(0));
 }
 
+/// Press `e` in a table, answer its live API read with the selected object,
+/// and return the private temp file opened for `$EDITOR`.
+fn open_table_yaml_editor(app: &mut App) -> std::path::PathBuf {
+    let kind = app.kind.clone().unwrap();
+    let object = app.selected().unwrap();
+    app.handle_key(press(KeyCode::Char('e'))).unwrap();
+    assert!(
+        app.pending.is_none(),
+        "the editor waits for the live API read"
+    );
+    app.document_edit_task.as_ref().unwrap().abort();
+    let claim = app.claim_status("reading…");
+    app.handle_msg(Msg::ResourceEditRead {
+        generation: app.generation,
+        epoch: app.context_epoch,
+        request: app.document_edit_request,
+        claim,
+        kind,
+        result: Ok(Box::new(object)),
+    });
+    std::path::PathBuf::from(edit_argv(app).last().unwrap())
+}
+
+/// Stand in for `$EDITOR` during a native YAML edit: append/replace text,
+/// return from the suspend, and process `after_suspend`.
+fn close_yaml_editor(app: &mut App, path: &std::path::Path, text: &str) {
+    if !text.is_empty() {
+        std::fs::write(path, text).unwrap();
+    }
+    app.handle_command_result(None, Ok(()), None);
+    app.after_suspend();
+}
+
+/// Modify a YAML edit file by appending a label so the edit has a real diff.
+fn touch_yaml_label(path: &std::path::Path, key: &str, value: &str) -> String {
+    let text = std::fs::read_to_string(path).unwrap();
+    let mut doc: serde_yaml::Value = serde_yaml::from_str(&text).unwrap();
+    let meta = doc
+        .as_mapping_mut()
+        .unwrap()
+        .get_mut(serde_yaml::Value::String("metadata".into()))
+        .unwrap()
+        .as_mapping_mut()
+        .unwrap();
+    let labels = meta
+        .entry(serde_yaml::Value::String("labels".into()))
+        .or_insert_with(|| serde_yaml::Value::Mapping(serde_yaml::Mapping::new()))
+        .as_mapping_mut()
+        .unwrap();
+    labels.insert(
+        serde_yaml::Value::String(key.into()),
+        serde_yaml::Value::String(value.into()),
+    );
+    serde_yaml::to_string(&doc).unwrap()
+}
+
 #[tokio::test]
 async fn editing_flux_managed_object_confirms_with_revert_warning() {
     let (mut app, _rx) = test_app();
     flux_managed_pod(&mut app);
-    app.request_edit();
+    let path = open_table_yaml_editor(&mut app);
+    let edited = touch_yaml_label(&path, "env", "staging");
+    close_yaml_editor(&mut app, &path, &edited);
+    assert!(!path.exists(), "temp file must be deleted after edit");
     assert_eq!(app.mode, Mode::Confirm);
-    assert!(app.pending.is_none(), "must not edit before confirming");
+    assert!(app.journal.is_empty(), "must not journal before confirming");
     assert!(
         app.confirm_label.contains("Managed by Flux") && app.confirm_label.contains("reverted"),
         "{}",
         app.confirm_label
     );
-    // Confirming opens the editor.
+    // Confirming applies the edit and records it in the journal.
     app.handle_key(press(KeyCode::Char('y'))).unwrap();
-    assert!(matches!(app.pending, Some(Suspend::Shell(_))));
+    assert_eq!(app.mode, Mode::Table);
+    assert_eq!(app.journal.len(), 1);
 }
 
 #[tokio::test]
 async fn editing_unmanaged_object_skips_the_warning() {
     let (mut app, _rx) = app_with_pod(); // plain pod, no toolkit labels
-    app.request_edit();
-    assert_ne!(app.mode, Mode::Confirm, "unmanaged edit needs no confirm");
-    assert!(matches!(app.pending, Some(Suspend::Shell(_))));
+    let path = open_table_yaml_editor(&mut app);
+    let edited = touch_yaml_label(&path, "env", "staging");
+    close_yaml_editor(&mut app, &path, &edited);
+    assert_eq!(app.mode, Mode::Confirm);
+    assert!(
+        !app.confirm_label.contains("Managed by"),
+        "{}",
+        app.confirm_label
+    );
+    assert!(
+        app.confirm_label.contains("metadata.labels"),
+        "{}",
+        app.confirm_label
+    );
+    assert!(
+        app.confirm_label.contains("env: staging"),
+        "{}",
+        app.confirm_label
+    );
 }
 
 /// Press `e` in a document and answer the identity read it starts.
@@ -16883,20 +16961,15 @@ async fn edit_argv_ends_options_before_the_name() {
             }
             apply(&mut app, object);
             app.table_state.select(Some(0));
-            app.handle_key(press(KeyCode::Char('e'))).unwrap();
-            if managed {
-                assert_eq!(app.mode, Mode::Confirm);
-                assert!(app.pending.is_none());
-                assert!(app.journal.is_empty());
-                app.handle_key(press(KeyCode::Char('y'))).unwrap();
-            }
-            let argv = edit_argv(&mut app);
-            let separator = argv.iter().position(|arg| arg == "--").unwrap();
-            assert_eq!(
-                argv[separator..],
-                ["--", "clusterroles.v1.rbac.authorization.k8s.io", name]
-            );
-            assert!(separator < argv.iter().position(|arg| arg == name).unwrap());
+            let path = open_table_yaml_editor(&mut app);
+            // Fixed private filename never interpolates the cluster object name.
+            assert_eq!(path.file_name().unwrap(), "resource.yaml");
+            let edited = touch_yaml_label(&path, "team", "sec");
+            close_yaml_editor(&mut app, &path, &edited);
+            assert_eq!(app.mode, Mode::Confirm);
+            assert_eq!(app.confirm_label.contains("Managed by Flux"), managed);
+            assert!(app.journal.is_empty());
+            app.handle_key(press(KeyCode::Char('y'))).unwrap();
             assert_eq!(app.journal.len(), 1);
             assert!(app.journal.lines()[1].ends_with(name));
         }
@@ -16920,13 +16993,13 @@ async fn confirmed_edit_journal_uses_the_object_not_context_options() {
                     }
                 }
             });
-            let (resource, label) = if namespaced {
+            let label = if namespaced {
                 object["apiVersion"] = json!("v1");
                 object["kind"] = json!("Pod");
                 object["metadata"]["name"] = json!("web");
                 object["metadata"]["namespace"] = json!("default");
                 app.switch_kind("pods");
-                ("pods", "web in default")
+                "web in default"
             } else {
                 app.cluster.register_kind(
                     "rbac.authorization.k8s.io",
@@ -16935,23 +17008,18 @@ async fn confirmed_edit_journal_uses_the_object_not_context_options() {
                     false,
                 );
                 app.switch_kind("clusterroles");
-                ("clusterroles.v1.rbac.authorization.k8s.io", "-n")
+                "-n"
             };
             apply(&mut app, object);
             app.table_state.select(Some(0));
-            app.handle_key(press(KeyCode::Char('e'))).unwrap();
+            let path = open_table_yaml_editor(&mut app);
+            let edited = touch_yaml_label(&path, "team", "core");
+            close_yaml_editor(&mut app, &path, &edited);
             assert_eq!(app.mode, Mode::Confirm);
             assert!(app.pending.is_none());
             assert!(app.journal.is_empty());
             app.handle_key(press(KeyCode::Char('y'))).unwrap();
 
-            let argv = edit_argv(&mut app);
-            let mut expected = vec!["kubectl", "--context", context, "edit"];
-            if namespaced {
-                expected.extend(["-n", "default"]);
-            }
-            expected.extend(["--", resource, if namespaced { "web" } else { "-n" }]);
-            assert_eq!(argv, expected);
             assert_eq!(app.journal.len(), 1);
             let entry = &app.journal.lines()[1];
             assert!(entry.ends_with(label), "context {context:?}: {entry}");
@@ -17010,20 +17078,28 @@ async fn edit_from_yaml_view_targets_the_displayed_object() {
     // The watch moves the table cursor while the document is open.
     app.table_state.select(Some(1));
     press_document_edit(&mut app);
-    let argv = edit_argv(&mut app);
-    let edit = argv.iter().position(|arg| arg == "edit").unwrap();
-    assert_eq!(argv[edit..], ["edit", "-n", "default", "--", "pods", "a"]);
+    let path = std::path::PathBuf::from(edit_argv(&mut app).last().unwrap());
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("name: a"), "{text}");
+    let edited = touch_yaml_label(&path, "env", "dev");
+    close_yaml_editor(&mut app, &path, &edited);
+    assert_eq!(app.mode, Mode::Confirm);
+    assert!(app.confirm_over_document());
+    app.handle_key(press(KeyCode::Char('y'))).unwrap();
     assert_eq!(app.mode, Mode::Detail);
     assert_eq!(app.journal.len(), 1);
+    assert!(app.journal.lines()[1].ends_with("a in default"));
 }
 
 #[tokio::test]
 async fn edit_from_describe_view_opens_the_editor() {
     let (mut app, _rx) = describe_refresh_app();
     press_document_edit(&mut app);
-    let argv = edit_argv(&mut app);
-    let edit = argv.iter().position(|arg| arg == "edit").unwrap();
-    assert_eq!(argv[edit..], ["edit", "-n", "default", "--", "pods", "web"]);
+    let path = std::path::PathBuf::from(edit_argv(&mut app).last().unwrap());
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("name: web"), "{text}");
+    close_yaml_editor(&mut app, &path, "");
+    assert!(!path.exists());
     assert_eq!(app.mode, Mode::Detail);
 }
 
@@ -17033,6 +17109,9 @@ async fn edit_from_yaml_view_confirms_flux_managed_objects_over_the_document() {
     flux_managed_pod(&mut app);
     app.handle_key(press(KeyCode::Char('y'))).unwrap();
     press_document_edit(&mut app);
+    let path = std::path::PathBuf::from(edit_argv(&mut app).last().unwrap());
+    let edited = touch_yaml_label(&path, "env", "staging");
+    close_yaml_editor(&mut app, &path, &edited);
     assert_eq!(app.mode, Mode::Confirm);
     assert!(app.confirm_label.contains("Managed by Flux"));
     assert!(app.confirm_over_document());
@@ -17044,9 +17123,11 @@ async fn edit_from_yaml_view_confirms_flux_managed_objects_over_the_document() {
     assert!(app.pending.is_none());
 
     press_document_edit(&mut app);
+    let path = std::path::PathBuf::from(edit_argv(&mut app).last().unwrap());
+    let edited = touch_yaml_label(&path, "env", "staging");
+    close_yaml_editor(&mut app, &path, &edited);
     app.handle_key(press(KeyCode::Char('y'))).unwrap();
     assert_eq!(app.mode, Mode::Detail);
-    assert!(edit_argv(&mut app).contains(&"edit".to_string()));
     assert_eq!(app.journal.len(), 1);
     assert!(app.journal.lines()[1].ends_with("a in default"));
     assert!(!app.confirm_over_document());
@@ -17060,11 +17141,19 @@ async fn automatic_refresh_survives_a_flux_edit_from_the_document() {
     app.handle_key(press(KeyCode::Char('r'))).unwrap();
     assert!(app.refresh_task.is_some());
     press_document_edit(&mut app);
+    let path = std::path::PathBuf::from(edit_argv(&mut app).last().unwrap());
+    let edited = touch_yaml_label(&path, "env", "staging");
+    close_yaml_editor(&mut app, &path, &edited);
     assert_eq!(app.mode, Mode::Confirm);
     assert!(app.refresh_task.is_some());
     app.handle_key(press(KeyCode::Char('y'))).unwrap();
-    edit_argv(&mut app);
-    app.after_suspend();
+    let claim = app.claim_status("updating pod a…");
+    app.handle_msg(Msg::YamlEditApplied {
+        generation: app.generation,
+        claim,
+        from_document: true,
+        result: Ok("pod a updated".into()),
+    });
     assert!(app.refresh_task.is_some());
     assert!(app.document_reload_task.is_none());
 }
@@ -17076,6 +17165,9 @@ async fn flux_edit_warning_keeps_the_fullscreen_document() {
     app.handle_key(press(KeyCode::Char('y'))).unwrap();
     app.handle_key(press(KeyCode::Char('F'))).unwrap();
     press_document_edit(&mut app);
+    let path = std::path::PathBuf::from(edit_argv(&mut app).last().unwrap());
+    let edited = touch_yaml_label(&path, "env", "staging");
+    close_yaml_editor(&mut app, &path, &edited);
     assert_eq!(app.mode, Mode::Confirm);
     let screen = screen_text(&mut app, 120, 30);
     assert!(
@@ -17438,9 +17530,17 @@ async fn document_reloads_after_the_editor_closes() {
     let (mut app, _rx) = app_with_pod();
     app.handle_key(press(KeyCode::Char('y'))).unwrap();
     press_document_edit(&mut app);
-    edit_argv(&mut app);
-    app.handle_command_result(None, Ok(()), None);
-    app.after_suspend();
+    let path = std::path::PathBuf::from(edit_argv(&mut app).last().unwrap());
+    let edited = touch_yaml_label(&path, "env", "staging");
+    close_yaml_editor(&mut app, &path, &edited);
+    app.handle_key(press(KeyCode::Char('y'))).unwrap();
+    let claim = app.claim_status("updating pod a…");
+    app.handle_msg(Msg::YamlEditApplied {
+        generation: app.generation,
+        claim,
+        from_document: true,
+        result: Ok("pod a updated".into()),
+    });
     assert!(app.document_reload_task.is_some());
     assert!(app.refresh_task.is_none());
     app.handle_msg(Msg::ResourceRefresh {
@@ -17450,7 +17550,7 @@ async fn document_reloads_after_the_editor_closes() {
     assert_eq!(app.detail.lines[0], "edited");
     assert!(app.document_reload_task.is_none());
     assert!(app.refresh_task.is_none());
-    assert_eq!(app.flash, "Command completed.");
+    assert_eq!(app.flash, "pod a updated");
 }
 
 #[tokio::test]
@@ -17520,8 +17620,10 @@ async fn a_stale_edit_read_does_not_answer_the_next_document() {
         request: app.document_edit_request,
         result: Ok(Box::new(second)),
     });
-    let argv = edit_argv(&mut app);
-    assert_eq!(argv.last().unwrap(), "b");
+    let path = std::path::PathBuf::from(edit_argv(&mut app).last().unwrap());
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("name: b"), "{text}");
+    close_yaml_editor(&mut app, &path, "");
 }
 
 #[tokio::test]
@@ -17547,7 +17649,11 @@ async fn edit_hint_hides_in_read_only_mode() {
 async fn mutating_action_is_recorded_in_the_journal() {
     let (mut app, _rx) = app_with_pod();
     assert!(app.journal.is_empty(), "journal starts empty");
-    app.request_edit(); // unmanaged edit records straight away
+    let path = open_table_yaml_editor(&mut app);
+    let edited = touch_yaml_label(&path, "env", "staging");
+    close_yaml_editor(&mut app, &path, &edited);
+    assert!(app.journal.is_empty(), "not journaled before confirmation");
+    app.handle_key(press(KeyCode::Char('y'))).unwrap();
     assert_eq!(app.journal.len(), 1);
     // The palette command opens it as a scrollable document.
     app.open_journal();
@@ -38685,42 +38791,79 @@ async fn edit_and_describe_use_selected_api_resource() {
                 }),
             );
             app.table_state.select(Some(0));
-            app.handle_key(press(KeyCode::Char(key))).unwrap();
-            if key == 'y' {
-                press_document_edit(&mut app);
-            }
-            let argv = if key != 'd' {
-                let Some(Suspend::Shell(argv)) = app.pending.take() else {
-                    panic!("expected an edit command");
-                };
-                argv
-            } else {
-                app.describe_source
+            if key == 'd' {
+                app.handle_key(press(KeyCode::Char('d'))).unwrap();
+                let argv = app
+                    .describe_source
                     .as_ref()
                     .expect("expected a describe command")
                     .1
-                    .clone()
-            };
-            let target = if group.is_empty() {
-                plural.to_string()
-            } else {
-                format!("{plural}.{version}.{group}")
-            };
-            let mut expected = vec![
-                "kubectl".to_string(),
-                "--context".into(),
-                "test".into(),
-                if key == 'd' {
-                    "describe".into()
+                    .clone();
+                let target = if group.is_empty() {
+                    plural.to_string()
                 } else {
-                    "edit".into()
-                },
-            ];
-            if namespaced {
-                expected.extend(["-n".into(), "default".into()]);
+                    format!("{plural}.{version}.{group}")
+                };
+                let mut expected = vec![
+                    "kubectl".to_string(),
+                    "--context".into(),
+                    "test".into(),
+                    "describe".into(),
+                ];
+                if namespaced {
+                    expected.extend(["-n".into(), "default".into()]);
+                }
+                expected.extend(["--".into(), target, "example".into()]);
+                assert_eq!(argv, expected);
+            } else {
+                let (sent, mut requests) = mpsc::unbounded_channel();
+                let resp_obj = json!({
+                    "apiVersion": api_version,
+                    "kind": kind,
+                    "metadata": metadata,
+                });
+                app.cluster.client = kube::Client::new(
+                    tower::service_fn(move |req: http::Request<kube::client::Body>| {
+                        let sent = sent.clone();
+                        let resp_obj = resp_obj.clone();
+                        async move {
+                            let method = req.method().clone();
+                            let path = req.uri().path().to_string();
+                            sent.send((method, path)).unwrap();
+                            Ok::<_, std::convert::Infallible>(
+                                http::Response::builder()
+                                    .status(200)
+                                    .body(http_body_util::Full::new(hyper::body::Bytes::from(
+                                        resp_obj.to_string(),
+                                    )))
+                                    .unwrap(),
+                            )
+                        }
+                    }),
+                    "default",
+                );
+                if key == 'y' {
+                    app.handle_key(press(KeyCode::Char('y'))).unwrap();
+                    app.handle_key(press(KeyCode::Char('e'))).unwrap();
+                } else {
+                    app.handle_key(press(KeyCode::Char('e'))).unwrap();
+                }
+                let (method, req_path) =
+                    tokio::time::timeout(std::time::Duration::from_secs(2), requests.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                assert_eq!(method, http::Method::GET);
+                let expected_path = match (group.is_empty(), namespaced) {
+                    (true, true) => format!("/api/{version}/namespaces/default/{plural}/example"),
+                    (true, false) => format!("/api/{version}/{plural}/example"),
+                    (false, true) => {
+                        format!("/apis/{group}/{version}/namespaces/default/{plural}/example")
+                    }
+                    (false, false) => format!("/apis/{group}/{version}/{plural}/example"),
+                };
+                assert_eq!(req_path, expected_path);
             }
-            expected.extend(["--".into(), target, "example".into()]);
-            assert_eq!(argv, expected);
         }
     }
 }
@@ -43194,7 +43337,10 @@ async fn journal_persistence_follows_edit_key_and_appends_across_sessions() {
                 ..Default::default()
             })
             .unwrap();
-        app.handle_key(press(KeyCode::Char('e'))).unwrap();
+        let path_file = open_table_yaml_editor(&mut app);
+        let edited = touch_yaml_label(&path_file, "env", "staging");
+        close_yaml_editor(&mut app, &path_file, &edited);
+        app.handle_key(press(KeyCode::Char('y'))).unwrap();
         assert_eq!(app.journal.len(), 1);
         assert!(app.journal.shutdown().is_none());
         if !enabled {
@@ -43231,7 +43377,10 @@ async fn journal_write_failure_is_visible_after_edit_key() {
             ..Default::default()
         })
         .unwrap();
-    app.handle_key(press(KeyCode::Char('e'))).unwrap();
+    let path_file = open_table_yaml_editor(&mut app);
+    let edited = touch_yaml_label(&path_file, "env", "staging");
+    close_yaml_editor(&mut app, &path_file, &edited);
+    app.handle_key(press(KeyCode::Char('y'))).unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
             app.check_journal_error();
