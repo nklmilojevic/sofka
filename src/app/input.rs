@@ -706,6 +706,7 @@ impl App {
         self.cancel_gitops_request();
         self.cancel_argocd_request();
         self.cancel_adjacent_request();
+        self.cancel_cross_diff();
         self.cancel_rbac();
         self.help_return = Mode::Table;
         self.palette_return = Mode::Table;
@@ -760,7 +761,15 @@ impl App {
             }
             Some(SuggestKind::Context) => {
                 if let Some(s) = picked {
-                    self.switch_context(s.label);
+                    if is_diff_command(&head) && self.cluster.resolve(&head).is_none() {
+                        if ns_arg == Some("@") && !navigated {
+                            self.run_palette_command(&typed);
+                        } else {
+                            self.run_palette_command(&format!("{head} @{}", s.label));
+                        }
+                    } else {
+                        self.switch_context(s.label);
+                    }
                 }
             }
             Some(SuggestKind::Bookmark) => {
@@ -1024,6 +1033,18 @@ impl App {
             self.switch_kind_ns(first, parts.next());
             return true;
         }
+        // `:diff @<context> [namespace]` compares the selection against
+        // another kubeconfig context; bare `:diff` falls through below.
+        if let Some((first, args)) = cmd.split_once(char::is_whitespace)
+            && is_diff_command(first)
+            && self.cluster.resolve(first).is_none()
+        {
+            self.stop_plugins();
+            if self.focus_action_row(PaletteAction::Diff) {
+                self.open_diff_command(args);
+            }
+            return true;
+        }
         // `:config edit [level]` opens a config file; bare `:config` shows
         // the sources.
         if let Some((first, args)) = cmd.split_once(char::is_whitespace)
@@ -1121,6 +1142,18 @@ impl App {
             if head == "layout" && self.cluster.resolve(&head).is_none() {
                 let layouts = self.kind_layouts();
                 self.suggest_layouts(layouts, &arg);
+                return;
+            }
+            if is_diff_command(&head) && self.cluster.resolve(&head).is_none() {
+                if let Some(context) = arg.strip_prefix('@')
+                    && self.command.split_whitespace().count() == 2
+                    && !self.command.ends_with(char::is_whitespace)
+                {
+                    self.suggest_contexts(context);
+                } else {
+                    self.cmd_suggestions.clear();
+                    self.cmd_sel = 0;
+                }
                 return;
             }
             let head = crate::views::split_layout(&head).0.to_string();
@@ -1926,6 +1959,14 @@ fn is_ctx_command(head: &str) -> bool {
     PALETTE_COMMANDS
         .iter()
         .any(|c| matches!(c.action, PaletteAction::Ctx) && c.names.contains(&head))
+}
+
+/// True when `head` is the `:diff` command, whose `@context` argument
+/// completes against kubeconfig contexts.
+fn is_diff_command(head: &str) -> bool {
+    PALETTE_COMMANDS
+        .iter()
+        .any(|c| matches!(c.action, PaletteAction::Diff) && c.names.contains(&head))
 }
 
 /// Index of the word a `:resource` query reads as its namespace, following

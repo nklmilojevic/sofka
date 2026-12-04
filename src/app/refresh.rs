@@ -248,6 +248,7 @@ impl App {
 
     pub(super) fn clear_document_source(&mut self) {
         self.document_source = None;
+        self.cancel_cross_diff();
         if let Some(task) = self.document_edit_task.take() {
             task.abort();
         }

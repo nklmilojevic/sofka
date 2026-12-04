@@ -15,6 +15,14 @@ pub struct StatusClaim(pub(crate) u64);
 /// every time it is written out.
 pub type PvcListingResult = Result<(crate::pvcexplore::Listing, Option<String>), String>;
 
+/// Rendered lines and status summary for a completed cross-context `:diff`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CrossDiffOutcome {
+    pub lines: Vec<String>,
+    pub identical: bool,
+    pub summary: String,
+}
+
 /// Content returned by a resource view refresh.
 #[derive(Debug)]
 pub enum RefreshContent {
@@ -284,6 +292,15 @@ pub enum Msg {
         title: String,
         lines: Vec<String>,
         warn: Option<String>,
+    },
+    /// Result of an off-thread cross-context `:diff @<context> [namespace]`.
+    CrossDiff {
+        epoch: u64,
+        generation: u64,
+        request: u64,
+        claim: StatusClaim,
+        title: String,
+        result: Result<CrossDiffOutcome, String>,
     },
     ResourceRefresh {
         generation: u64,

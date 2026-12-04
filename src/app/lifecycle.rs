@@ -2097,6 +2097,16 @@ impl App {
             // A newer preview, a rollback confirmation, or another view took
             // over while this one was reading the workload.
             Msg::Diff { claim, .. } => self.clear_claimed_status(claim),
+            Msg::CrossDiff {
+                epoch,
+                generation,
+                request,
+                claim,
+                title,
+                result,
+            } => {
+                self.finish_cross_diff(epoch, generation, request, claim, title, result);
+            }
             Msg::ResourceRefresh { generation, result }
                 if generation == self.refresh_generation
                     && (self.refresh_task.is_some()

@@ -390,6 +390,17 @@ type HelmRunner = std::sync::Arc<
         + Sync,
 >;
 
+/// Connects to a remote kubeconfig context for cross-context `:diff`.
+#[cfg(test)]
+type CrossDiffConnector = std::sync::Arc<
+    dyn Fn(
+            String,
+        )
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<Cluster>> + Send>>
+        + Send
+        + Sync,
+>;
+
 fn default_update_fetcher(
     force: bool,
 ) -> std::pin::Pin<
@@ -2433,6 +2444,11 @@ pub struct App {
     pub(super) refresh_generation: u64,
     document_source: Option<refresh::RefreshSource>,
     describe_task: Option<JoinHandle<()>>,
+    cross_diff_request: u64,
+    cross_diff_task: Option<JoinHandle<()>>,
+    cross_diff_claim: Option<StatusClaim>,
+    #[cfg(test)]
+    pub(super) cross_diff_connector: Option<CrossDiffConnector>,
     explain_refresh_source: Option<refresh::RefreshSource>,
     explain_task: Option<JoinHandle<()>>,
     /// Search query for the help view (`?`), which has no backing
@@ -3085,6 +3101,11 @@ impl App {
             refresh_generation: 0,
             document_source: None,
             describe_task: None,
+            cross_diff_request: 0,
+            cross_diff_task: None,
+            cross_diff_claim: None,
+            #[cfg(test)]
+            cross_diff_connector: None,
             explain_refresh_source: None,
             explain_task: None,
             help_filter: String::new(),
@@ -3560,6 +3581,8 @@ impl App {
     fn cancel_pending_modals(&mut self) {
         self.clear_confirm_state(true);
         self.clear_prompt_state(true);
+        let had_cross_diff = self.cross_diff_task.is_some();
+        self.cancel_cross_diff();
 
         let had_dir_preview = self.dir.preview.take().is_some();
 
@@ -3600,7 +3623,7 @@ impl App {
                     | Mode::PluginForm
             )
         };
-        if is_modal(self.mode) || (had_dir_preview && self.mode == Mode::Diff) {
+        if is_modal(self.mode) || ((had_dir_preview || had_cross_diff) && self.mode == Mode::Diff) {
             self.mode = Mode::Table;
         }
         if is_modal(self.palette_return) {
