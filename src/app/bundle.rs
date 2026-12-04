@@ -57,8 +57,7 @@ impl App {
         let max_pods = self.bundle_cfg.max_pods;
 
         // Resolve the kinds the gather task needs up front (needs cluster state).
-        let pods_kind = self.cluster.resolve("pods").map(|k| (k.ar, k.namespaced));
-        let events_kind = self.cluster.resolve("events").map(|k| (k.ar, k.namespaced));
+        let explain_kinds = self.explain_kinds(&obj);
         let owner_ref = obj
             .metadata
             .owner_references
@@ -83,15 +82,7 @@ impl App {
 
             // ---- gather -----------------------------------------------------
             let mut warn = None;
-            let gathered = gather_evidence(
-                &client,
-                &plural,
-                &obj,
-                pods_kind.as_ref().map(|(ar, nsd)| (ar, *nsd)),
-                events_kind.as_ref().map(|(ar, nsd)| (ar, *nsd)),
-                &mut warn,
-            )
-            .await;
+            let gathered = gather_evidence(&client, &plural, &obj, &explain_kinds, &mut warn).await;
             let evidence = gathered.evidence(&kind_name, &plural, &obj);
             let mut findings = crate::explain::explain(&evidence);
             prepend_warn_finding(&mut findings, warn);

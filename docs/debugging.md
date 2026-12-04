@@ -24,10 +24,38 @@ Some kinds get their own analysis:
   it.
 - **Node**: Ready state and since when, cordon, taints, pod capacity, and up to
   ten unhealthy pods on the node.
+- **Service**: `spec.selector` vs matching pods, ready vs unready EndpointSlices
+  (falling back to core `Endpoints`), numeric and named `targetPort` mismatches
+  against matching pod container ports, pending `LoadBalancer` addresses,
+  `ExternalName` notes, and drillable matching pods.
+- **Ingress**: `IngressClass` existence (when cluster-readable), load balancer
+  address assignment, backend `Service` existence, exposed ports, and ready
+  endpoints, and TLS `Secret` existence, `tls.crt`/`tls.key` presence, and
+  X.509 expiry, with drillable findings to classes, services, and secrets.
+- **HTTPRoute**: `status.parents` conditions (`Accepted`, `ResolvedRefs`,
+  `PartiallyInvalid`), parent `Gateway` existence and `Accepted`/`Programmed`
+  state, and backend `Service` existence, ports, and ready endpoints, with
+  drillable findings to gateways and services.
+- **HorizontalPodAutoscaler**: current vs desired vs min/max replicas (flagging
+  workloads pinned at `maxReplicas`), `AbleToScale`, `ScalingActive`, and
+  `ScalingLimited` conditions, and `scaleTargetRef` existence with a drillable
+  finding to the target workload.
+- **PodDisruptionBudget**: `disruptionsAllowed == 0` blocking node drains and
+  upgrades, `expectedPods == 0` when the selector matches no pods,
+  `currentHealthy < desiredHealthy`, and drillable unhealthy matching pods.
+- **Certificate** (`cert-manager.io`): `Ready` and `Issuing` conditions,
+  renewal and expiry (`notAfter`), target `Secret` and referenced
+  `Issuer`/`ClusterIssuer` health, and the `CertificateRequest` → `Order` →
+  `Challenge` issuance chain (when listable), with drillable findings.
+- **ExternalSecret** (`external-secrets.io`): `Ready` and `SecretSyncedError`
+  conditions, `refreshInterval` and last sync time, referenced
+  `SecretStore`/`ClusterSecretStore` health, and target `Secret` status (key
+  count only, never values), with drillable findings.
 
-Reading StorageClasses needs cluster-scope `list`. Without it, a Pending claim's
-class is reported as unknown, never as missing. Likewise, Jobs or pods that
-could not be listed are reported as unknown, not as absent.
+Reading cluster-scoped StorageClasses, IngressClasses, ClusterIssuers, or
+ClusterSecretStores needs cluster-scope `list` or `get`. Without RBAC access
+(or when a CRD is not in API discovery), referenced objects and lists are
+reported as unknown, never as missing or empty.
 
 For Nodes, memory, disk, and PID pressure are warnings when their conditions
 are `True`. `NetworkUnavailable=True` is also a warning. These conditions do
@@ -79,8 +107,8 @@ than 80 characters are shortened so the change itself always fits.
 
 ```toml
 [notify]
-bell = true         # ring the terminal bell
-desktop = "osc777"  # "osc777" | "osc9" | "both" | "off"
+bell = true # ring the terminal bell
+desktop = "osc777" # "osc777" | "osc9" | "both" | "off"
 # command = ["notify-send", "sofka", "$MESSAGE"]     # Linux, inside tmux
 # command = ["terminal-notifier", "-title", "sofka"] # macOS ($MESSAGE appended)
 ```
@@ -188,13 +216,13 @@ the buffer size, and an optional `since` lookback:
 
 ```toml
 [logs]
-tail = 300         # initial lines fetched per stream (kubectl --tail)
-buffer = 5000      # max lines kept while following (oldest dropped)
-since = "1h"       # optional: only logs newer than this, within the tail limit
+tail = 300 # initial lines fetched per stream (kubectl --tail)
+buffer = 5000 # max lines kept while following (oldest dropped)
+since = "1h" # optional: only logs newer than this, within the tail limit
 fullscreen = false # open log views fullscreen (F toggles per session)
-json_view = "raw"  # raw, record, or pretty: the JSON view a session starts in
+json_view = "raw" # raw, record, or pretty: the JSON view a session starts in
 record_time_format = "%b %d %H:%M:%S%.3f" # optional: strftime for record view times
-record_time_zone = "utc"                  # utc or local
+record_time_zone = "utc" # utc or local
 ```
 
 Press `T` to enter a positive duration such as `90s`, `30m`, `24h`, or `2d`.
@@ -257,12 +285,12 @@ done.
 
 ```toml
 [debug]
-image = "nicolaka/netshoot:latest"       # ephemeral (in-pod) debug image
-command = ["bash"]                       # entrypoint; omit for an interactive shell
-profile = "restricted"                   # pod kubectl debug --profile (optional)
-node_image = "nicolaka/netshoot:latest"  # node debug pod image
-node_namespace = "default"               # namespace the node debugger lands in
-node_profile = "sysadmin"                # kubectl debug --profile (optional)
+image = "nicolaka/netshoot:latest" # ephemeral (in-pod) debug image
+command = ["bash"] # entrypoint; omit for an interactive shell
+profile = "restricted" # pod kubectl debug --profile (optional)
+node_image = "nicolaka/netshoot:latest" # node debug pod image
+node_namespace = "default" # namespace the node debugger lands in
+node_profile = "sysadmin" # kubectl debug --profile (optional)
 ```
 
 Read-only mode and [guardrails](safety.md#guardrails) gate both actions: the
@@ -295,9 +323,9 @@ withholds.
 
 ```toml
 [bundle]
-anonymize = false   # replace context/cluster identity with placeholders
-log_lines = 200     # max recent log lines per pod
-max_pods = 3        # cap how many pods contribute logs
+anonymize = false # replace context/cluster identity with placeholders
+log_lines = 200 # max recent log lines per pod
+max_pods = 3 # cap how many pods contribute logs
 ```
 
 ## Snapshots
@@ -383,9 +411,9 @@ Off by default. Turn it on for one run with `SOFKA_LOG`, or in config:
 
 ```toml
 [logging]
-level       = "info"   # off (default) | error | warn | info | debug | trace
+level = "info" # off (default) | error | warn | info | debug | trace
 # file      = "/tmp/sofka.log"   # default: <state-dir>/logs/sofka.log
-max_size_mb = 8        # rotate to <file>.1 past this size
+max_size_mb = 8 # rotate to <file>.1 past this size
 ```
 
 ```sh
