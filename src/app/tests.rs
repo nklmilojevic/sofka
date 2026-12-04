@@ -24340,6 +24340,65 @@ async fn provider_lookback_prompt_changes_period_and_requeries() {
 }
 
 #[tokio::test]
+async fn loki_provider_logs_title_lookback_container_and_palette_alias() {
+    let (mut app, _rx) = test_app();
+    let cfg = crate::config::LogProviderConfig {
+        kind: "loki".into(),
+        url: "http://localhost:1".into(),
+        ..Default::default()
+    };
+    let (provider, warnings) = crate::providers::compile(Some(&cfg));
+    assert!(warnings.is_empty(), "{warnings:?}");
+    app.log_provider = provider;
+    app.log_provider_configured = true;
+
+    app.switch_kind("pods");
+    apply(
+        &mut app,
+        json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": "api-1", "namespace": "prod"},
+            "spec": {"containers": [{"name": "app"}, {"name": "sidecar"}]}
+        }),
+    );
+    app.table_state.select(Some(0));
+
+    // `L` opens Loki logs with the loki title.
+    app.handle_key(press(KeyCode::Char('L'))).unwrap();
+    assert_eq!(app.mode, Mode::Logs);
+    assert_eq!(app.logs.view.title, "api-1 — loki (1h)");
+
+    // `T` updates the lookback while keeping the loki suffix.
+    app.handle_key(press(KeyCode::Char('T'))).unwrap();
+    for c in "2h".chars() {
+        app.handle_key(press(KeyCode::Char(c))).unwrap();
+    }
+    app.handle_key(press(KeyCode::Enter)).unwrap();
+    assert_eq!(app.mode, Mode::Logs);
+    assert_eq!(app.logs.view.title, "api-1 — loki (2h)");
+
+    // Esc back, enter container picker, press `L` for one container.
+    app.handle_key(press(KeyCode::Esc)).unwrap();
+    app.handle_key(press(KeyCode::Enter)).unwrap();
+    assert_eq!(app.mode, Mode::Containers);
+    app.handle_key(press(KeyCode::Char('L'))).unwrap();
+    assert_eq!(app.mode, Mode::Logs);
+    assert_eq!(app.logs.view.title, "api-1:app — loki (2h)");
+
+    // Esc back to table and open via `:loki` palette command.
+    app.handle_key(press(KeyCode::Esc)).unwrap();
+    app.handle_key(press(KeyCode::Esc)).unwrap();
+    assert_eq!(app.mode, Mode::Table);
+    app.handle_key(press(KeyCode::Char(':'))).unwrap();
+    for c in "loki".chars() {
+        app.handle_key(press(KeyCode::Char(c))).unwrap();
+    }
+    app.handle_key(press(KeyCode::Enter)).unwrap();
+    assert_eq!(app.mode, Mode::Logs);
+    assert_eq!(app.logs.view.title, "api-1 — loki (2h)");
+}
+
+#[tokio::test]
 async fn kubelet_lookback_prompt_shows_validated_config() {
     for (configured, current, since) in [
         (None, "tail", None),

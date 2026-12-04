@@ -406,3 +406,129 @@ async fn provider_autodiscovery_multi_namespace_ambiguity_surfaces_error_on_log_
         app.logs.view.lines
     );
 }
+
+#[tokio::test]
+async fn loki_autodiscovery_fallback_detects_labels_retitles_and_streams_logs() {
+    let service = tower::service_fn(|req: http::Request<kube::client::Body>| async move {
+        let path = req.uri().path();
+        let query = req.uri().query().unwrap_or_default();
+        if path.contains("/proxy/loki/api/v1/labels") {
+            let body = json!({
+                "status": "success",
+                "data": [
+                    "kubernetes_namespace",
+                    "kubernetes_pod_name",
+                    "kubernetes_container_name"
+                ]
+            })
+            .to_string();
+            return Ok::<_, std::convert::Infallible>(
+                http::Response::builder()
+                    .status(200)
+                    .header("content-type", "application/json")
+                    .body(kube::client::Body::from(body.into_bytes()))
+                    .unwrap(),
+            );
+        }
+        if path.contains("/proxy/loki/api/v1/query_range") {
+            let body = json!({
+                "status": "success",
+                "data": {
+                    "resultType": "streams",
+                    "result": [{
+                        "stream": {
+                            "kubernetes_namespace": "default",
+                            "kubernetes_pod_name": "api",
+                            "kubernetes_container_name": "app"
+                        },
+                        "values": [["1700000001000000000", "hello from loki"]]
+                    }]
+                }
+            })
+            .to_string();
+            return Ok::<_, std::convert::Infallible>(
+                http::Response::builder()
+                    .status(200)
+                    .header("content-type", "application/json")
+                    .body(kube::client::Body::from(body.into_bytes()))
+                    .unwrap(),
+            );
+        }
+        // Service discovery: no VictoriaLogs, one Loki gateway in monitoring.
+        let selector = form_urlencoded::parse(query.as_bytes())
+            .find(|(k, _)| k == "labelSelector")
+            .map(|(_, v)| v.into_owned())
+            .unwrap_or_default();
+        let items = if selector == "app.kubernetes.io/name=loki,app.kubernetes.io/component=gateway"
+        {
+            json!([{
+                "metadata": {
+                    "name": "loki-gateway",
+                    "namespace": "monitoring",
+                    "labels": {
+                        "app.kubernetes.io/name": "loki",
+                        "app.kubernetes.io/component": "gateway"
+                    }
+                },
+                "spec": {"ports": [{"name": "http-metrics", "port": 80}]}
+            }])
+        } else {
+            json!([])
+        };
+        let body = json!({
+            "apiVersion": "v1",
+            "kind": "ServiceList",
+            "items": items
+        })
+        .to_string();
+        Ok::<_, std::convert::Infallible>(
+            http::Response::builder()
+                .status(200)
+                .header("content-type", "application/json")
+                .body(kube::client::Body::from(body.into_bytes()))
+                .unwrap(),
+        )
+    });
+
+    let (mut app, mut rx) = app_with_pod();
+    app.cluster.client = kube::Client::new(service, "default");
+    assert!(app.log_provider.is_none());
+
+    app.handle_key(press(KeyCode::Char('L'))).unwrap();
+    assert_eq!(app.mode, Mode::Logs);
+
+    let mut saw_discovered = false;
+    let mut saw_log = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !(saw_discovered && saw_log) {
+            let msg = rx.recv().await.expect("channel open");
+            if matches!(msg, Msg::LogProviderDiscovered { .. }) {
+                saw_discovered = true;
+            }
+            app.handle_msg(msg);
+            if app
+                .logs
+                .view
+                .lines
+                .iter()
+                .any(|l| l.contains("hello from loki"))
+            {
+                saw_log = true;
+            }
+        }
+    })
+    .await
+    .expect("expected Loki discovery and log line");
+
+    assert!(
+        app.logs.view.title.contains("loki (1h)"),
+        "title should retitle to loki on discovery: {}",
+        app.logs.view.title
+    );
+    let provider = app.log_provider.as_ref().expect("provider cached");
+    assert_eq!(provider.kind_label(), "loki");
+    assert_eq!(
+        provider.field_names(),
+        "kubernetes_namespace/kubernetes_pod_name/kubernetes_container_name"
+    );
+}

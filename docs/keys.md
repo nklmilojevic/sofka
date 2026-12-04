@@ -100,7 +100,7 @@ ownership scope are cleared. Startup still uses the configured default resource.
 | `:config edit [base\|cluster\|context]`                      | open that level's config file for this context in `$EDITOR`; reload when it closes                                                                                                                                    |
 | `:check-update`                                              | check for a newer sofka release and show the upgrade command                                                                                                                                                          |
 | `l` / `p`                                                    | logs (marked pods, or current row; a pod with a `kubectl.kubernetes.io/default-container` annotation shows that container; workload = all matching pods) / previous-container logs                                    |
-| `L` / `:vlogs`                                               | VictoriaLogs history for the selection (pod, container, workload, service, namespace), or its Cloud Logging / log UI link                                                                                             |
+| `L` / `:vlogs`                                               | VictoriaLogs or Grafana Loki history for the selection (pod, container, workload, service, namespace), or its Cloud Logging / log UI link                                                                             |
 | `c`                                                          | copy resource name to clipboard                                                                                                                                                                                       |
 | `Y`                                                          | copy any cell of the selected row: picker over the displayed columns (type to match a column name or value), `⏎` copies                                                                                               |
 | `e`                                                          | edit in `$EDITOR` (`kubectl edit`)                                                                                                                                                                                    |
@@ -219,7 +219,7 @@ was started from. See [Manifest browser](features.md#manifest-browser).
 `a` default/all containers (pods with a default-container annotation) ·
 `ctrl-s` save to a file in `save_dir` · `F` fullscreen (no chrome, clean text selection) ·
 `0`–`5` time anchors (tail · 1m · 5m · 15m · 30m · 1h) · `T` custom lookback (`s`/`m`/`h`/`d`/`w`, compound like `1h30m`, decimal like `1.5h`, or `tail` for kubelet logs)
-(VictoriaLogs views) · `esc` back. The newest line anchors to the bottom of the
+(VictoriaLogs/Loki views) · `esc` back. The newest line anchors to the bottom of the
 viewport. Scrolling up pauses autoscroll; scrolling back to the bottom (or
 pressing `G`) resumes it.
 

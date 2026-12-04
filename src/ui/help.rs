@@ -275,7 +275,7 @@ pub(crate) fn build_help(app: &App, width: usize) -> (Vec<Line<'static>>, String
     lines.push(bind(":pf", "view/stop background port-forwards"));
     lines.push(bind(
         ":vlogs",
-        "VictoriaLogs history or configured log UI link for the selection",
+        "VictoriaLogs/Loki history or configured log UI link for the selection",
     ));
     lines.push(bind(":skin", "preview and switch color skin"));
     lines.push(bind(

@@ -689,6 +689,25 @@ fn pod_logs_title(pod: &str, container: Option<&str>) -> String {
     }
 }
 
+/// Rewrite the trailing `<backend> (<lookback>)` suffix of a provider logs
+/// view title when the backend kind resolves on discovery or lookback changes.
+fn rewrite_provider_title(title: &mut String, kind: &str, lookback: &str) {
+    for prefix in [" — victorialogs (", " — loki ("] {
+        if let Some(idx) = title.rfind(prefix) {
+            title.truncate(idx);
+            title.push_str(&format!(" — {kind} ({lookback})"));
+            return;
+        }
+    }
+    for prefix in ["victorialogs (", "loki ("] {
+        if let Some(idx) = title.rfind(prefix) {
+            title.truncate(idx);
+            title.push_str(&format!("{kind} ({lookback})"));
+            return;
+        }
+    }
+}
+
 /// Logs for one pod: its annotated default container, else every container.
 pub(super) fn pod_log_source(obj: &DynamicObject) -> (LogSource, String) {
     let name = obj.metadata.name.clone().unwrap_or_default();
@@ -1163,7 +1182,11 @@ impl App {
             self.open_log_link(&link, None);
             return;
         }
-        let label = format!("victorialogs ({})", self.provider_lookback_label());
+        let label = format!(
+            "{} ({})",
+            self.provider_kind_label(),
+            self.provider_lookback_label()
+        );
         let Some(obj) = self.selected_ref() else {
             return;
         };
@@ -1323,6 +1346,20 @@ impl App {
         }
     }
 
+    /// The backend label shown in provider-view titles (`"victorialogs"` or
+    /// `"loki"`).
+    pub(super) fn provider_kind_label(&self) -> &'static str {
+        self.log_provider
+            .as_ref()
+            .map_or("victorialogs", crate::providers::LogProvider::kind_label)
+    }
+
+    /// Update the active provider logs title suffix after discovery or a
+    /// lookback change.
+    pub(super) fn retitle_provider_logs(&mut self, kind: &str, lookback: &str) {
+        rewrite_provider_title(&mut self.logs.view.title, kind, lookback);
+    }
+
     /// The lookback window shown in provider-view titles: the configured (or
     /// previously discovered) provider's, else the default an autodiscovered
     /// one will use.
@@ -1345,18 +1382,12 @@ impl App {
             }
         };
         let label = input.trim().to_string();
+        let kind = self.provider_kind_label();
         self.log_provider
             .get_or_insert_default()
             .set_lookback(secs, label.clone());
 
-        // Titles end in "victorialogs (<lookback>)" — rewrite the suffix.
-        if let Some(idx) = self.logs.view.title.rfind("victorialogs (") {
-            self.logs.view.title.truncate(idx);
-            self.logs
-                .view
-                .title
-                .push_str(&format!("victorialogs ({label})"));
-        }
+        self.retitle_provider_logs(kind, &label);
         self.flash = format!("lookback: {label}");
         self.flash_err = false;
         if !self.logs.stopped {
@@ -1379,7 +1410,8 @@ impl App {
             return;
         }
         let title = format!(
-            "{pod}:{container} — victorialogs ({})",
+            "{pod}:{container} — {} ({})",
+            self.provider_kind_label(),
             self.provider_lookback_label()
         );
         self.launch_logs(
@@ -1564,7 +1596,7 @@ impl App {
 
     /// Start the provider history query and live stream for `request`.
     /// Use the log generation for stream restarts and view exits. If no
-    /// provider is configured, discover and cache a VictoriaLogs service.
+    /// provider is configured, discover and cache a VictoriaLogs or Loki service.
     pub(super) fn spawn_provider_logs(&mut self, request: crate::providers::LogRequest) {
         let provider = self.log_provider.clone().unwrap_or_default();
         let client = self.cluster.client.clone();
@@ -1580,7 +1612,11 @@ impl App {
             if provider.needs_discovery() {
                 match crate::providers::discover(client.clone(), &provider).await {
                     Ok(p) => {
-                        info.push(format!("[provider] using {}", p.location()));
+                        info.push(format!(
+                            "[provider] using {}: {}",
+                            p.kind_label(),
+                            p.location()
+                        ));
                         provider = p;
                         resolved = true;
                     }
@@ -1870,7 +1906,8 @@ async fn provider_log_task(
         return;
     }
 
-    let mut tail = match provider.tail(&scope).await {
+    let backfill_since = (backfill_max != i128::MIN).then_some(backfill_max);
+    let mut tail = match provider.tail_from(&scope, backfill_since, true).await {
         Ok(t) => t,
         Err(e) => {
             let mut lines = vec![format!("[error] live tail unavailable: {e}")];
