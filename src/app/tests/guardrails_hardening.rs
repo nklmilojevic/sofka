@@ -891,16 +891,28 @@ async fn edit_enforces_guardrails_and_warns_for_argocd_managed_resources() {
         app.handle_key(press(KeyCode::Char('y'))).unwrap();
         assert_eq!(app.mode, Mode::Detail);
         press_document_edit(&mut app);
+        let path = std::path::PathBuf::from(edit_argv(&mut app).last().unwrap());
+        let edited = touch_yaml_label(&path, "env", "prod");
+        close_yaml_editor(&mut app, &path, &edited);
         assert_eq!(app.mode, Mode::Prompt);
         assert!(app.prompt_over_document());
         assert!(app.pending.is_none());
-        assert!(!app.reload_after_suspend);
+        // Secret values must never leak into the confirmation prompt.
+        assert!(
+            !app.prompt_label.contains("c2VjcmV0"),
+            "{}",
+            app.prompt_label
+        );
 
+        let mut requests = recording_client(&mut app);
         type_and_enter(&mut app, "creds");
         assert_eq!(app.mode, Mode::Detail);
-        assert!(app.reload_after_suspend);
-        let argv = edit_argv(&mut app);
-        assert!(argv.contains(&"edit".to_string()) && argv.contains(&"creds".to_string()));
+        let (method, req_path, _) = tokio::time::timeout(Duration::from_secs(2), requests.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(method, http::Method::PUT);
+        assert_eq!(req_path, "/api/v1/namespaces/default/secrets/creds");
     }
 
     // Argo CD-managed object warns on `e`, and carries the warning into a typed
@@ -924,7 +936,9 @@ async fn edit_enforces_guardrails_and_warns_for_argocd_managed_resources() {
         );
         app.table_state.select(Some(0));
 
-        app.handle_key(press(KeyCode::Char('e'))).unwrap();
+        let path = open_table_yaml_editor(&mut app);
+        let edited = touch_yaml_label(&path, "env", "prod");
+        close_yaml_editor(&mut app, &path, &edited);
         assert_eq!(app.mode, Mode::Confirm);
         assert!(app.pending.is_none());
         assert!(
@@ -935,14 +949,16 @@ async fn edit_enforces_guardrails_and_warns_for_argocd_managed_resources() {
             app.confirm_label
         );
         app.handle_key(press(KeyCode::Char('y'))).unwrap();
-        assert!(matches!(app.pending.take(), Some(Suspend::Shell(_))));
+        assert_eq!(app.journal.len(), 1);
 
         app.guardrails = vec![crate::config::Guardrail {
             actions: vec!["edit".into()],
             confirmation: Some("type-resource-name".into()),
             ..Default::default()
         }];
-        app.handle_key(press(KeyCode::Char('e'))).unwrap();
+        let path = open_table_yaml_editor(&mut app);
+        let edited = touch_yaml_label(&path, "env", "staging");
+        close_yaml_editor(&mut app, &path, &edited);
         assert_eq!(app.mode, Mode::Prompt);
         assert!(
             app.prompt_label

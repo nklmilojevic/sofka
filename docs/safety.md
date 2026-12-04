@@ -26,12 +26,16 @@ with `namespaces` still applies to `approve` and `deny`. Rules can set `deny`
 (a row limit for one action). The gated `actions` are the destructive verbs sofka
 performs directly: `delete` (including Helm release uninstall, matched against
 `helm`), `force-delete`, `drain`, `approve` and `deny` (CSR
-decisions, matched against `certificatesigningrequests`), `restart`, `rollback` (a
+decisions, matched against `certificatesigningrequests`), `restart`,
+`rollout-pause` and `rollout-resume` (pausing or resuming Deployments),
+`rollback` (a
 rollout undo matched against the workload kind, or a Helm rollback matched
-against `helm`), `shell` (`kubectl exec` and `kubectl attach`),
-`debug`, `node-debug`, `transfer` (a file upload into a pod), `edit` (`kubectl edit`
-on any resource, and decoded Secret editing), `secret-edit`
-(editing a Secret via the decoded Secret view or `kubectl edit`), `prune` (an
+against `helm`), `taint` (adding or removing taints on `nodes`), `label` and
+`annotate` (modifying resource labels or annotations), `shell` (`kubectl exec`
+and `kubectl attach`),
+`debug`, `node-debug`, `transfer` (a file upload into a pod), `edit` (native
+YAML edit on any resource, and decoded Secret editing), `secret-edit`
+(editing a Secret via the decoded Secret view or native YAML edit), `prune` (an
 Argo CD Application sync with prune, matched against `applications`), `pvc-explore`
 (creating a helper pod to mount an unmounted PVC, and the `:pvc-clean` sweep
 that deletes them - both matched against `persistentvolumeclaims`), and

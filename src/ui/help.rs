@@ -170,8 +170,10 @@ pub(crate) fn build_help(app: &App, width: usize) -> (Vec<Line<'static>>, String
             "add visual marker at the log tail (excluded from copy/save)"
         } else if action == Action::Fullscreen {
             "toggle fullscreen for text selection (no borders or scrollbars)"
+        } else if action == Action::Edit && scope == "table" {
+            "edit the selected resource as YAML in $KUBE_EDITOR / $EDITOR (native API)"
         } else if action == Action::Edit && scope == "detail" {
-            "edit the displayed resource in $EDITOR (YAML, describe, decoded Secret)"
+            "edit the displayed resource in $KUBE_EDITOR / $EDITOR (native YAML, describe, decoded Secret)"
         } else if action == Action::Save && scope == "logs" {
             "save the shown log lines to a file in save_dir"
         } else if action == Action::Save {
@@ -267,6 +269,18 @@ pub(crate) fn build_help(app: &App, width: usize) -> (Vec<Line<'static>>, String
     lines.push(bind(
         ":rollout-history",
         "deployment/statefulset/daemonset revisions: ⏎ diff · r rollback",
+    ));
+    lines.push(bind(
+        ":rollout-pause · :rollout-resume",
+        "pause or resume Deployment rollout (marked rows, or current)",
+    ));
+    lines.push(bind(
+        ":taint [spec]",
+        "add, update, or remove node taints (key[=value]:Effect or key[:Effect]-)",
+    ));
+    lines.push(bind(
+        ":label [pairs] · :annotate [pairs]",
+        "bulk set (key=value) or remove (key-) labels or annotations on marked/selected rows",
     ));
     lines.push(bind(
         ":events",

@@ -543,7 +543,45 @@ pub(super) fn header_hints(app: &App) -> Vec<Line<'static>> {
                 ],
             ),
         ],
-        "deployments" | "statefulsets" => vec![
+        "deployments" => vec![
+            hint_line(
+                app,
+                &[
+                    (Action::Open, "pods"),
+                    (Action::Logs, "logs"),
+                    (Action::Events, "events"),
+                ],
+            ),
+            hint_line(
+                app,
+                &[
+                    (Action::ShellOrScale, "scale"),
+                    (Action::RestartOrRefresh, "restart"),
+                    (Action::SetImage, "image"),
+                ],
+            ),
+            hint_line(
+                app,
+                &[
+                    (Action::Yaml, "yaml"),
+                    (Action::Describe, "describe"),
+                    (Action::Edit, "edit"),
+                ],
+            ),
+            hint_line(
+                app,
+                &[
+                    (Action::Explain, "explain"),
+                    (Action::Timeline, "timeline"),
+                    (Action::PortForward, "port-fwd"),
+                ],
+            ),
+            hint_line(
+                app,
+                &[(Action::RolloutPause, "pause"), (Action::Delete, "delete")],
+            ),
+        ],
+        "statefulsets" => vec![
             hint_line(
                 app,
                 &[

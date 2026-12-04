@@ -372,7 +372,8 @@ include those conditions. Row filters can search the route paths.
 - **Command palette** (`:`) - fuzzy search over the full resource catalog, your
   saved bookmarks and workspaces, and the built-in commands (`ctx`, `helm`,
   `workloads`, `ns-resources`, `api-resources`, `pulse`, `xray`, `explain`,
-  `timeline`, `rollout-history`, `gitops`, `argocd`, `adjacent`, `users`,
+  `timeline`, `rollout-history`, `rollout-pause`, `rollout-resume`, `taint`,
+  `label`, `annotate`, `gitops`, `argocd`, `adjacent`, `users`,
   `groups`, `policy`, `can-i`, `journal`, `debug`, `debug-clean`, `bundle`,
   `bundle-save`, `snapshot`, `snapshots`, `dir`, `diff`, `events`, `pf`,
   `notify`, `find`, `vlogs`, `rightsize`, `fleet`, `skin`, `mouse`, `layout`,
@@ -956,6 +957,24 @@ include those conditions. Row filters can search the route paths.
   `/scale`, including when a CRD stores replicas at a custom path. Marked rows
   can be scaled together. Custom resources do not show an assumed current count.
   The action requires patch permission on the scale subresource.
+- **Deployment rollout pause and resume** (`P`, `:rollout-pause`,
+  `:rollout-resume`) - toggle or explicitly set `spec.paused` on marked
+  Deployments or the selected Deployment. Confirmed before patching, with
+  managed-resource warnings, `rollout-pause` / `rollout-resume` guardrails, and
+  `:journal` logging.
+- **Node taints** (`:taint [spec]`, configurable table action `taint`) - add,
+  update, or remove taints on marked nodes or the selected node using
+  `kubectl taint` syntax (`key=value:Effect`, `key:Effect`, `key-`,
+  `key:Effect-`). Validates key format and effect (`NoSchedule`,
+  `PreferNoSchedule`, `NoExecute`), reads each live node, patches `spec.taints`
+  pinned to `resourceVersion` for conflict safety, and enforces read-only mode,
+  the `taint` guardrail, confirmation, and `:journal`.
+- **Bulk label and annotate** (`:label [pairs]`, `:annotate [pairs]`,
+  configurable table actions `label` and `annotate`) - set (`key=value`) or
+  remove (`key-`) labels or annotations on one or many marked resources using
+  JSON Merge Patch (`null` removes keys). Validates Kubernetes key syntax (and
+  label value syntax), enforces read-only mode, `label` / `annotate` guardrails,
+  confirmation, managed-resource warnings, and `:journal`.
 - **Managed-resource mutation warnings** - before you edit, delete, scale, or
   otherwise change an object Flux (or another controller) owns, sofka tells you
   the next reconcile will revert it or recreate it. Fix the source instead of
@@ -1085,10 +1104,16 @@ include those conditions. Row filters can search the route paths.
   events that are not `Normal` and adds `[faults]` to the title. Live updates
   keep the filter applied, and it stays on for later events views during the
   session. Press `Ctrl+Z` again to show every event.
-- **Edit from a document** - `e` in the YAML or describe view edits the
-  displayed resource with `kubectl edit`, so a table row that moved while the
-  watch was filling cannot change the target. The document is read again when
-  the editor closes.
+- **Native YAML edit** - `e` in a resource table, YAML view, or describe view
+  fetches the live object from the Kubernetes API, strips `managedFields` while
+  keeping `resourceVersion`, writes it to a private `0o600` temp file, and opens
+  `$KUBE_EDITOR` or `$EDITOR` without shelling out to `kubectl edit`. When the
+  editor closes, sofka validates the YAML (reopening with the error on top if
+  invalid), skips unchanged edits, shows a diff summary (redacting Secret
+  values) and any managed-resource warning for confirmation, and replaces the
+  object pinned to `resourceVersion` so concurrent edits fail cleanly with a 409
+  conflict. From YAML or describe views, the displayed document reloads after
+  the update lands.
 - **Edit decoded Secrets** - `e` in the decoded Secret view (`x`) opens the
   values as plain-text `stringData` in `$EDITOR`. sofka compares the result,
   base64-encodes it, and patches only the keys you changed, added, or removed,

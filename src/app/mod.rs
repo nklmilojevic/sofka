@@ -495,15 +495,39 @@ enum ConfirmAction {
         approve: bool,
         objs: Vec<DynamicObject>,
     },
-    /// Edit a Flux-managed object (`kubectl edit`) after warning that the edit
-    /// will be reverted on the next reconcile.
-    Edit { argv: Vec<String>, label: String },
+    /// Replace a resource via Kubernetes API after native YAML editing.
+    YamlEdit {
+        kind: Kind,
+        name: String,
+        ns: String,
+        object: Box<DynamicObject>,
+        from_document: bool,
+    },
     /// Patch the keys changed in the decoded Secret editor.
     SecretEdit {
         kind: Kind,
         name: String,
         ns: String,
         patch: Value,
+    },
+    /// Pause or resume Deployment rollouts (`spec.paused`).
+    RolloutPause {
+        kind: Kind,
+        targets: Vec<(String, String)>,
+        paused: bool,
+    },
+    /// Apply taint/untaint operations to one or more nodes.
+    Taint {
+        kind: Kind,
+        targets: Vec<String>,
+        ops: Vec<mutations::TaintOp>,
+    },
+    /// Patch `metadata.labels` or `metadata.annotations` on one or more objects.
+    MetadataPatch {
+        kind: Kind,
+        targets: Vec<(String, String)>,
+        field: mutations::MetadataField,
+        ops: Vec<mutations::MetadataOp>,
     },
     /// Shell into a pod, once a guardrail confirmation is satisfied.
     Exec {
@@ -755,6 +779,19 @@ enum PromptKind {
     RenameContext {
         old: String,
     },
+    /// Taint/untaint expression(s) for marked or selected nodes.
+    Taint {
+        kind: Kind,
+        targets: Vec<String>,
+        managed: Option<String>,
+    },
+    /// Bulk label or annotation `key=value` / `key-` pairs.
+    MetadataPatch {
+        kind: Kind,
+        targets: Vec<(String, String)>,
+        field: mutations::MetadataField,
+        managed: Option<String>,
+    },
 }
 
 impl PromptKind {
@@ -770,6 +807,8 @@ impl PromptKind {
                 | PromptKind::ChartVersion { .. }
                 | PromptKind::Debug { .. }
                 | PromptKind::Transfer { upload: true, .. }
+                | PromptKind::Taint { .. }
+                | PromptKind::MetadataPatch { .. }
         )
     }
 }
@@ -970,6 +1009,11 @@ enum PaletteAction {
     Find,
     Diff,
     RolloutHistory,
+    RolloutPause,
+    RolloutResume,
+    Taint,
+    Label,
+    Annotate,
     Events,
     PortForwards,
     ProviderLogs,
@@ -1003,6 +1047,11 @@ impl PaletteAction {
                 | PaletteAction::Rightsize
                 | PaletteAction::Diff
                 | PaletteAction::RolloutHistory
+                | PaletteAction::RolloutPause
+                | PaletteAction::RolloutResume
+                | PaletteAction::Taint
+                | PaletteAction::Label
+                | PaletteAction::Annotate
                 | PaletteAction::Notify
                 | PaletteAction::ProviderLogs
         )
@@ -1057,6 +1106,26 @@ const PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand {
         action: PaletteAction::RolloutHistory,
         names: &["rollout-history"],
+    },
+    PaletteCommand {
+        action: PaletteAction::RolloutPause,
+        names: &["rollout-pause"],
+    },
+    PaletteCommand {
+        action: PaletteAction::RolloutResume,
+        names: &["rollout-resume"],
+    },
+    PaletteCommand {
+        action: PaletteAction::Taint,
+        names: &["taint"],
+    },
+    PaletteCommand {
+        action: PaletteAction::Label,
+        names: &["label"],
+    },
+    PaletteCommand {
+        action: PaletteAction::Annotate,
+        names: &["annotate"],
     },
     PaletteCommand {
         action: PaletteAction::Adjacent,
@@ -2466,6 +2535,7 @@ pub struct App {
     document_reload_task: Option<JoinHandle<()>>,
     document_edit_task: Option<JoinHandle<()>>,
     document_edit_request: u64,
+    yaml_edit: Option<yaml_edit::YamlEdit>,
     secret_edit: Option<secret_edit::SecretEdit>,
     /// `:config edit` is waiting for the editor to close.
     config_edit: bool,
@@ -3128,6 +3198,7 @@ impl App {
             document_reload_task: None,
             document_edit_task: None,
             document_edit_request: 0,
+            yaml_edit: None,
             secret_edit: None,
             config_edit: false,
             reload_after_suspend: false,
@@ -3617,6 +3688,11 @@ impl App {
         self.clear_prompt_state(true);
         let had_cross_diff = self.cross_diff_task.is_some();
         self.cancel_cross_diff();
+        if let Some(task) = self.document_edit_task.take() {
+            task.abort();
+        }
+        self.yaml_edit = None;
+        self.secret_edit = None;
 
         let had_dir_preview = self.dir.preview.take().is_some();
 
@@ -3818,6 +3894,7 @@ mod logs;
 pub use logs::{JsonView, RecordPart, RecordSpan};
 mod metrics_history;
 mod mouse;
+mod mutations;
 mod namespace_patterns;
 pub use namespace_patterns::NamespacePatternAction;
 pub mod api_resources;
@@ -3843,6 +3920,7 @@ mod transfer;
 mod update;
 mod workloads;
 mod workspaces;
+mod yaml_edit;
 
 use helpers::*;
 pub use notify::notification_sequence;

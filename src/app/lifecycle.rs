@@ -1978,6 +1978,36 @@ impl App {
                 self.document_edit_task = None;
                 self.edit_document_object(result);
             }
+            Msg::ResourceEditRead {
+                generation,
+                epoch,
+                request,
+                claim,
+                kind,
+                result,
+            } if generation == self.generation
+                && epoch == self.context_epoch
+                && request == self.document_edit_request
+                && self.document_edit_task.is_some() =>
+            {
+                self.document_edit_task = None;
+                self.edit_table_object(claim, kind, result);
+            }
+            Msg::ResourceEditRead { claim, .. } => {
+                self.clear_claimed_status(claim);
+            }
+            Msg::YamlEditApplied {
+                generation,
+                claim,
+                from_document,
+                result,
+            } if generation == self.generation => {
+                self.yaml_edit_applied(claim, from_document, result);
+            }
+            Msg::YamlEditApplied {
+                result: Err(message),
+                ..
+            } => self.report_stale_failure(message),
             Msg::SecretEditApplied {
                 generation,
                 claim,
