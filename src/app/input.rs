@@ -79,6 +79,8 @@ impl App {
                     | Action::PreviousMatch
                     | Action::NextSection
                     | Action::PreviousSection
+                    | Action::PreviewScrollUp
+                    | Action::PreviewScrollDown
             )
         );
         if self.acts_on_row(&key) {
@@ -113,6 +115,11 @@ impl App {
             self.stop_plugins();
         }
         self.reconcile_overlays();
+        if self.overlay_host_mode() == Mode::Table {
+            self.sync_preview();
+        } else {
+            self.cancel_preview_fetch();
+        }
         result
     }
 
@@ -503,6 +510,15 @@ impl App {
             (Some(Action::InvertSort), _) => self.toggle_sort_dir(),
             // Wide mode: show wide-only columns (kubectl `-o wide`).
             (Some(Action::Wide), _) => self.toggle_wide(),
+            // Live preview split pane (`P`, `alt-m`, `alt-up`/`alt-down`).
+            (Some(Action::PreviewToggle), _) => self.toggle_preview(),
+            (Some(Action::PreviewCycle), _) => self.cycle_preview_mode(),
+            (Some(Action::PreviewScrollDown), _) => {
+                self.scroll_preview(preview::PREVIEW_SCROLL_STEP)
+            }
+            (Some(Action::PreviewScrollUp), _) => {
+                self.scroll_preview(-preview::PREVIEW_SCROLL_STEP)
+            }
             // `f`/Shift-F = port-forward.
             (Some(Action::PortForward), _) => self.request_port_forward(),
             (Some(Action::Namespaces), _) => self.open_namespaces(),
@@ -647,6 +663,7 @@ impl App {
             SuggestKind::Context => 1,
             SuggestKind::Layout => layout_word(&self.command).unwrap_or(1),
             SuggestKind::ConfigArg => config_edit::config_word(&self.command),
+            SuggestKind::PreviewArg => preview::preview_word(&self.command),
             _ => 0,
         };
         let span = self.command.split_whitespace().nth(slot).map(|word| {
@@ -809,6 +826,17 @@ impl App {
                 }
                 self.run_palette_command(&words.join(" "));
             }
+            Some(SuggestKind::PreviewArg) => {
+                let slot = preview::preview_word(&raw);
+                let mut words: Vec<&str> = raw.split_whitespace().collect();
+                if let Some(s) = picked.as_ref()
+                    && (words.len() > slot || navigated)
+                {
+                    words.truncate(slot);
+                    words.push(&s.label);
+                }
+                self.run_palette_command(&words.join(" "));
+            }
             // A name owned by a CRD resolves to the CRD even when a
             // built-in command shares it — the cluster's vocabulary
             // outranks ours, and the suggestion list already ranks the
@@ -855,7 +883,8 @@ impl App {
                         | SuggestKind::Bookmark
                         | SuggestKind::Workspace
                         | SuggestKind::Layout
-                        | SuggestKind::ConfigArg => {}
+                        | SuggestKind::ConfigArg
+                        | SuggestKind::PreviewArg => {}
                     }
                 } else if !head.is_empty() {
                     self.switch_kind_ns(&head, ns_arg);
@@ -965,6 +994,7 @@ impl App {
             PaletteAction::Reload => self.reload_config(),
             PaletteAction::Layout => self.open_layout_picker(),
             PaletteAction::ConfigInfo => self.open_config_info(),
+            PaletteAction::Preview => self.toggle_preview(),
         }
     }
 
@@ -1060,6 +1090,13 @@ impl App {
             if self.focus_action_row(PaletteAction::Diff) {
                 self.open_diff_command(args);
             }
+            return true;
+        }
+        // `:preview [on|off|toggle|yaml|describe|events|explain|right|bottom]`
+        if let Some((first, args)) = cmd.split_once(char::is_whitespace)
+            && first.eq_ignore_ascii_case("preview")
+        {
+            self.run_preview_command(args);
             return true;
         }
         // `:config edit [level]` opens a config file; bare `:config` shows
@@ -1186,6 +1223,10 @@ impl App {
             }
             if matches!(head.as_str(), "config" | "cfg") && self.cluster.resolve(&head).is_none() {
                 self.suggest_config_args();
+                return;
+            }
+            if head.eq_ignore_ascii_case("preview") && self.cluster.resolve(&head).is_none() {
+                self.suggest_preview_args();
                 return;
             }
             if head == "layout" && self.cluster.resolve(&head).is_none() {

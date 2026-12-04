@@ -369,6 +369,15 @@ include those conditions. Row filters can search the route paths.
   namespace (including all namespaces), skips kinds absent from API discovery,
   and follows the active workspace's views when one is open. `[` / `]` remain
   view history.
+- **Live preview split pane** (`alt-p` / `:preview`) - optional split pane
+  alongside the resource table on wide terminals (`right` or `bottom` layout,
+  configured under `[preview]`). Follows the selected row with instant in-memory
+  `yaml` (stripping `managedFields`) or debounced asynchronous `describe`,
+  `events`, and `explain` views. Cycle modes with `alt-m`, scroll with
+  `alt-up`/`alt-down` or the mouse wheel over the preview pane, or switch mode
+  and layout directly via `:preview yaml|describe|events|explain|right|bottom|on|off`.
+  Automatically hides cleanly below `min_width` columns without losing your
+  toggle preference.
 - **Command palette** (`:`) - fuzzy search over the full resource catalog, your
   saved bookmarks and workspaces, and the built-in commands (`ctx`, `helm`,
   `workloads`, `ns-resources`, `api-resources`, `pulse`, `xray`, `explain`,
@@ -376,7 +385,7 @@ include those conditions. Row filters can search the route paths.
   `label`, `annotate`, `gitops`, `argocd`, `adjacent`, `users`,
   `groups`, `policy`, `can-i`, `journal`, `debug`, `debug-clean`, `bundle`,
   `bundle-save`, `snapshot`, `snapshots`, `dir`, `diff`, `events`, `pf`,
-  `notify`, `find`, `vlogs`, `rightsize`, `fleet`, `skin`, `mouse`, `layout`,
+  `notify`, `find`, `vlogs`, `rightsize`, `fleet`, `skin`, `mouse`, `preview`, `layout`,
   `reload`, `config`, `info`, `check-update`, `pvc-explore`, `pvc-clean`,
   `plugin-activity`, `quit`). Use `:quit` (`:q`) to exit. `:` and `?` open the
   palette and help from every

@@ -573,6 +573,7 @@ impl App {
         self.stop_plugins();
         self.cancel_adjacent_request();
         self.cancel_rbac();
+        self.reset_preview();
         self.generation += 1;
         self.watch_polling = false;
         self.container_history = metrics_history::ContainerHistory::default();
@@ -642,6 +643,7 @@ impl App {
             self.rbac_allowed = None;
             self.refresh_rbac();
         }
+        self.sync_preview();
     }
 
     /// Stash the current store contents in the view cache under the running
@@ -1170,6 +1172,7 @@ impl App {
         self.stop_plugins();
         self.cancel_adjacent_request();
         self.cancel_rbac();
+        self.reset_preview();
         self.generation += 1;
         self.watch_polling = false;
         self.container_history = metrics_history::ContainerHistory::default();
@@ -1192,6 +1195,7 @@ impl App {
         if matches!(self.handle_msg_unrestored(msg), MessageSelection::Restore) && faults_active {
             self.restore_faults_selection(saved);
         }
+        self.sync_preview();
     }
 
     /// Apply a batch of messages and restore the faults filter selection once.
@@ -1214,6 +1218,7 @@ impl App {
         if restore && faults_active && generation == self.generation {
             self.restore_faults_selection(saved);
         }
+        self.sync_preview();
     }
 
     fn handle_msg_unrestored(&mut self, msg: Msg) -> MessageSelection {
@@ -2413,6 +2418,15 @@ impl App {
             }
             Msg::PortForwardUpdate => {
                 self.reap_port_forwards();
+            }
+            Msg::PreviewReady {
+                epoch,
+                generation,
+                request,
+                mode,
+                content,
+            } => {
+                self.receive_preview(epoch, generation, request, mode, content);
             }
             _ => {} // stale generation, drop
         }

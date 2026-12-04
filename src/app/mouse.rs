@@ -85,12 +85,29 @@ impl App {
             return Ok(());
         }
         match m.kind {
+            MouseEventKind::ScrollUp
+                if self.mode == Mode::Table && self.preview_contains(m.column, m.row) =>
+            {
+                let step = i32::from(self.mouse_scroll_lines);
+                self.scroll_preview(-step);
+                self.scrollbar_activity = Some(std::time::Instant::now());
+                Ok(())
+            }
+            MouseEventKind::ScrollDown
+                if self.mode == Mode::Table && self.preview_contains(m.column, m.row) =>
+            {
+                let step = i32::from(self.mouse_scroll_lines);
+                self.scroll_preview(step);
+                self.scrollbar_activity = Some(std::time::Instant::now());
+                Ok(())
+            }
             MouseEventKind::ScrollUp => self.wheel(KeyCode::Up),
             MouseEventKind::ScrollDown => self.wheel(KeyCode::Down),
             MouseEventKind::Down(MouseButton::Left) if self.mode == Mode::Table => {
                 self.range_selection = None;
                 self.table_click(m.column, m.row);
                 self.drop_moved_filter_reselect();
+                self.sync_preview();
                 Ok(())
             }
             _ => Ok(()),

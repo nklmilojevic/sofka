@@ -1923,6 +1923,7 @@ impl App {
         // Running forwards keep running; config updates only refresh saved definitions.
         self.forwards_cfg = cfg.forwards;
         self.notify_cfg = cfg.notify;
+        self.apply_preview_config(cfg.preview, mode);
 
         warnings.extend(self.configure_keys(&cfg.keys));
 

@@ -37,6 +37,14 @@ pub enum RefreshContent {
     },
 }
 
+/// Content delivered asynchronously for the live preview split pane.
+#[derive(Debug)]
+pub enum PreviewContent {
+    Document(Vec<String>),
+    Events(Vec<EventLine>),
+    Explain(Vec<crate::explain::Finding>),
+}
+
 /// What a failed watch request ran into.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WatchFailure {
@@ -353,6 +361,16 @@ pub enum Msg {
         generation: u64,
         title: String,
         lines: Vec<EventLine>,
+    },
+    /// Asynchronously gathered content for the live preview split pane.
+    /// Tagged with `epoch`, `generation`, and `request` so stale fetches
+    /// from another context, view, or cursor position are discarded.
+    PreviewReady {
+        epoch: u64,
+        generation: u64,
+        request: u64,
+        mode: crate::config::PreviewMode,
+        content: PreviewContent,
     },
     /// How far a background `kubectl cp` has got: bytes that have landed at
     /// the destination, and the source's total when anything could measure

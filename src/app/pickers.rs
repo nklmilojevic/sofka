@@ -957,6 +957,7 @@ impl App {
         // being left: nothing in the new one can serve it.
         self.leave_pvc_explore();
         self.cancel_pending_modals();
+        self.reset_preview();
         self.bump_generation();
         self.context_switch_target = Some((self.generation, name.clone()));
         self.set_flash(format!("switching to {name}…"));
@@ -996,6 +997,7 @@ impl App {
         self.context_epoch += 1;
         self.leave_pvc_explore();
         self.cancel_pending_modals();
+        self.reset_preview();
         self.pending_rediscovery = None;
         self.last_rediscovery = None;
         // Tracked debuggers belong to the previous cluster/context.

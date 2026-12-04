@@ -297,6 +297,10 @@ pub(crate) fn build_help(app: &App, width: usize) -> (Vec<Line<'static>>, String
         "switch mouse capture on/off for text selection",
     ));
     lines.push(bind(
+        ":preview [yaml|describe|events|explain|right|bottom|on|off]",
+        "toggle or configure the live preview split pane in wide terminals",
+    ));
+    lines.push(bind(
         ":reload · :config · :info",
         "reload config · config sources + warnings · runtime diagnostics",
     ));

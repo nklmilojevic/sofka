@@ -37,6 +37,7 @@ mod panics_perf;
 mod pin_columns;
 mod plugin_form;
 mod popup_wrapping;
+mod preview;
 mod proxy;
 mod rbac;
 mod rediscovery;
