@@ -967,8 +967,9 @@ include those conditions. Row filters can search the route paths.
   `kubectl taint` syntax (`key=value:Effect`, `key:Effect`, `key-`,
   `key:Effect-`). Validates key format and effect (`NoSchedule`,
   `PreferNoSchedule`, `NoExecute`), reads each live node, patches `spec.taints`
-  pinned to `resourceVersion` for conflict safety, and enforces read-only mode,
-  the `taint` guardrail, confirmation, and `:journal`.
+  using an RFC 6902 JSON Patch with a `/metadata/resourceVersion` `test`
+  operation for conflict safety, and enforces read-only mode, the `taint`
+  guardrail, confirmation, and `:journal`.
 - **Bulk label and annotate** (`:label [pairs]`, `:annotate [pairs]`,
   configurable table actions `label` and `annotate`) - set (`key=value`) or
   remove (`key-`) labels or annotations on one or many marked resources using

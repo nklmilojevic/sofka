@@ -620,19 +620,25 @@ async fn node_taint_prompt_live_read_patch_conflict_guardrails_and_epoch() {
     assert_eq!(get.method, http::Method::GET);
     assert_eq!(get.path, "/api/v1/nodes/worker-1");
 
-    let patch = tokio::time::timeout(Duration::from_secs(2), reqs.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(patch.method, http::Method::PATCH);
+    let patch = next_req(&mut reqs, http::Method::PATCH).await;
     assert_eq!(patch.path, "/api/v1/nodes/worker-1");
-    let body: Value = serde_json::from_slice(&patch.body).unwrap();
-    assert_eq!(body["metadata"]["resourceVersion"], "11");
     assert_eq!(
-        body["spec"]["taints"],
+        patch.content_type.as_deref(),
+        Some("application/json-patch+json")
+    );
+    let body: Value = serde_json::from_slice(&patch.body).unwrap();
+    assert_eq!(
+        body,
         json!([
-            {"key": "keep", "effect": "PreferNoSchedule"},
-            {"key": "dedicated", "value": "gpu", "effect": "NoSchedule"}
+            {"op": "test", "path": "/metadata/resourceVersion", "value": "11"},
+            {
+                "op": "replace",
+                "path": "/spec/taints",
+                "value": [
+                    {"key": "keep", "effect": "PreferNoSchedule"},
+                    {"key": "dedicated", "value": "gpu", "effect": "NoSchedule"}
+                ]
+            }
         ])
     );
     assert_eq!(app.journal.len(), 1);
@@ -642,43 +648,134 @@ async fn node_taint_prompt_live_read_patch_conflict_guardrails_and_epoch() {
     })
     .await;
 
-    // 409 Conflict from live patch is reported clearly.
-    let conflict_count = Arc::new(Mutex::new(0usize));
-    let cc = conflict_count.clone();
-    let mut reqs = mock_client(&mut app, move |method, _, _| match *method {
+    // Removing the last taint sends RFC 6902 `test` + `remove /spec/taints`.
+    let mut reqs = mock_client(&mut app, |method, _, _| match *method {
         http::Method::GET => (
             200,
             json!({
                 "apiVersion": "v1",
                 "kind": "Node",
-                "metadata": {"name": "worker-1", "resourceVersion": "12"},
-                "spec": {"taints": []}
+                "metadata": {"name": "worker-1", "resourceVersion": "11b"},
+                "spec": {"taints": [{"key": "only", "effect": "NoSchedule"}]}
+            }),
+        ),
+        http::Method::PATCH => (200, json!({"status": "Success"})),
+        _ => (500, json!({})),
+    });
+    run_palette(&mut app, "taint only-");
+    assert_eq!(app.mode, Mode::Confirm);
+    app.handle_key(press(KeyCode::Char('y'))).unwrap();
+    let patch = next_req(&mut reqs, http::Method::PATCH).await;
+    assert_eq!(
+        patch.content_type.as_deref(),
+        Some("application/json-patch+json")
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&patch.body).unwrap(),
+        json!([
+            {"op": "test", "path": "/metadata/resourceVersion", "value": "11b"},
+            {"op": "remove", "path": "/spec/taints"}
+        ])
+    );
+    recv_msg_matching(&mut app, &mut rx, |app| {
+        app.flash.contains("tainted node worker-1")
+    })
+    .await;
+
+    // Adding a taint to a node with no `spec.taints` sends `test` + `add /spec/taints`,
+    // and both HTTP 422 (RFC 6902 test failure) and HTTP 409 report a clean conflict.
+    for (status_code, reason, message) in [
+        (
+            422u16,
+            "Invalid",
+            "the server rejected our request due to an error in our request: test operation failed",
+        ),
+        (409u16, "Conflict", "conflict"),
+    ] {
+        let conflict_count = Arc::new(Mutex::new(0usize));
+        let cc = conflict_count.clone();
+        let mut reqs = mock_client(&mut app, move |method, _, _| match *method {
+            http::Method::GET => (
+                200,
+                json!({
+                    "apiVersion": "v1",
+                    "kind": "Node",
+                    "metadata": {"name": "worker-1", "resourceVersion": "12"},
+                    "spec": {}
+                }),
+            ),
+            http::Method::PATCH => {
+                *cc.lock().unwrap() += 1;
+                (
+                    status_code,
+                    json!({
+                        "apiVersion": "v1",
+                        "kind": "Status",
+                        "status": "Failure",
+                        "message": message,
+                        "reason": reason,
+                        "code": status_code
+                    }),
+                )
+            }
+            _ => (500, json!({})),
+        });
+        run_palette(&mut app, "taint gpu:NoExecute");
+        assert_eq!(app.mode, Mode::Confirm);
+        app.handle_key(press(KeyCode::Char('y'))).unwrap();
+        let patch = next_req(&mut reqs, http::Method::PATCH).await;
+        assert_eq!(
+            patch.content_type.as_deref(),
+            Some("application/json-patch+json")
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&patch.body).unwrap(),
+            json!([
+                {"op": "test", "path": "/metadata/resourceVersion", "value": "12"},
+                {
+                    "op": "add",
+                    "path": "/spec/taints",
+                    "value": [{"key": "gpu", "effect": "NoExecute"}]
+                }
+            ])
+        );
+        let code_str = format!("conflict ({status_code})");
+        recv_msg_matching(&mut app, &mut rx, |app| {
+            app.flash.contains(&code_str) && app.flash.contains("retry")
+        })
+        .await;
+        assert!(app.flash_err);
+        assert_eq!(*conflict_count.lock().unwrap(), 1);
+    }
+
+    // Missing metadata.resourceVersion fails closed without sending a PATCH.
+    let patch_sent = Arc::new(Mutex::new(false));
+    let ps = patch_sent.clone();
+    let _reqs = mock_client(&mut app, move |method, _, _| match *method {
+        http::Method::GET => (
+            200,
+            json!({
+                "apiVersion": "v1",
+                "kind": "Node",
+                "metadata": {"name": "worker-1"},
+                "spec": {}
             }),
         ),
         http::Method::PATCH => {
-            *cc.lock().unwrap() += 1;
-            (
-                409,
-                json!({
-                    "apiVersion": "v1",
-                    "kind": "Status",
-                    "status": "Failure",
-                    "message": "conflict",
-                    "reason": "Conflict",
-                    "code": 409
-                }),
-            )
+            *ps.lock().unwrap() = true;
+            (200, json!({"status": "Success"}))
         }
         _ => (500, json!({})),
     });
-    run_palette(&mut app, "taint gpu:NoExecute");
+    run_palette(&mut app, "taint gpu:NoSchedule");
     assert_eq!(app.mode, Mode::Confirm);
     app.handle_key(press(KeyCode::Char('y'))).unwrap();
-    let _ = reqs.recv().await.unwrap();
-    let _ = reqs.recv().await.unwrap();
-    recv_msg_matching(&mut app, &mut rx, |app| app.flash.contains("conflict")).await;
+    recv_msg_matching(&mut app, &mut rx, |app| {
+        app.flash.contains("missing metadata.resourceVersion")
+    })
+    .await;
     assert!(app.flash_err);
-    assert_eq!(*conflict_count.lock().unwrap(), 1);
+    assert!(!*patch_sent.lock().unwrap());
 
     // Context switch invalidates an open taint prompt.
     run_palette(&mut app, "taint");

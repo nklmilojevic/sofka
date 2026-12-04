@@ -233,6 +233,113 @@ pub(super) fn apply_taint_ops(existing: &[Value], ops: &[TaintOp]) -> (Vec<Value
     (taints, changed)
 }
 
+/// Build an RFC 6902 JSON Patch for updating `spec.taints` on `live`, guarded
+/// by an atomic `test` operation on `/metadata/resourceVersion`. Fails closed
+/// when the live node has no `resourceVersion` or a non-object `spec`.
+pub(super) fn taint_json_patch(
+    live: &DynamicObject,
+    next_taints: Vec<Value>,
+) -> Result<Value, String> {
+    let rv = live
+        .metadata
+        .resource_version
+        .as_deref()
+        .filter(|rv| !rv.is_empty())
+        .ok_or_else(|| "node is missing metadata.resourceVersion".to_string())?;
+    let mut ops = vec![json!({
+        "op": "test",
+        "path": "/metadata/resourceVersion",
+        "value": rv,
+    })];
+    match live.data.get("spec") {
+        Some(Value::Object(spec)) => {
+            let has_taints = spec.contains_key("taints");
+            if has_taints {
+                if next_taints.is_empty() {
+                    ops.push(json!({
+                        "op": "remove",
+                        "path": "/spec/taints",
+                    }));
+                } else {
+                    ops.push(json!({
+                        "op": "replace",
+                        "path": "/spec/taints",
+                        "value": next_taints,
+                    }));
+                }
+            } else if !next_taints.is_empty() {
+                ops.push(json!({
+                    "op": "add",
+                    "path": "/spec/taints",
+                    "value": next_taints,
+                }));
+            }
+        }
+        None | Some(Value::Null) => {
+            if !next_taints.is_empty() {
+                ops.push(json!({
+                    "op": "add",
+                    "path": "/spec",
+                    "value": {},
+                }));
+                ops.push(json!({
+                    "op": "add",
+                    "path": "/spec/taints",
+                    "value": next_taints,
+                }));
+            }
+        }
+        Some(_) => return Err("node spec is not an object".into()),
+    }
+    Ok(Value::Array(ops))
+}
+
+fn build_json_patch_request(
+    resource_url: &str,
+    name: &str,
+    patch: &Value,
+) -> Result<http::Request<Vec<u8>>, String> {
+    if name.is_empty() || matches!(name, "." | "..") || name.contains(['/', '?', '#', '%']) {
+        return Err(format!("invalid node name '{name}'"));
+    }
+    let body = serde_json::to_vec(patch).map_err(|e| format!("serialize patch: {e}"))?;
+    let mut req = http::Request::patch(format!("{resource_url}/{name}"))
+        .header(http::header::ACCEPT, "application/json")
+        .header(http::header::CONTENT_TYPE, "application/json-patch+json")
+        .body(body)
+        .map_err(|e| format!("build patch request: {e}"))?;
+    req.extensions_mut().insert("patch");
+    Ok(req)
+}
+
+fn format_taint_api_error(name: &str, error: kube::Error) -> String {
+    match error {
+        kube::Error::Api(status) if status.code == 409 => {
+            format!("taint {name} failed: conflict (409) — node changed since it was read; retry")
+        }
+        kube::Error::Api(status) if status.code == 422 => {
+            let lower = status.message.to_ascii_lowercase();
+            let is_test_conflict = status.message.is_empty()
+                || lower.contains("test")
+                || lower.contains("resourceversion")
+                || lower.contains("does not match")
+                || lower.contains("not equal")
+                || lower.contains("conflict");
+            if is_test_conflict {
+                format!(
+                    "taint {name} failed: conflict (422) — node changed since it was read; retry"
+                )
+            } else {
+                format!(
+                    "taint {name} failed (422 — node may have changed since it was read): {}",
+                    status.message
+                )
+            }
+        }
+        e => format!("taint {name} failed: {e}"),
+    }
+}
+
 /// Whether we are patching `metadata.labels` or `metadata.annotations`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum MetadataField {
@@ -689,7 +796,8 @@ impl App {
         let tx = self.tx.clone();
         let genr = self.generation;
         tokio::spawn(async move {
-            let api: Api<DynamicObject> = Api::all_with(client, &kind.ar);
+            let api: Api<DynamicObject> = Api::all_with(client.clone(), &kind.ar);
+            let resource_url = api.resource_url().to_string();
             let total = targets.len();
             let mut updated = 0usize;
             let mut unchanged = 0usize;
@@ -713,23 +821,23 @@ impl App {
                     unchanged += 1;
                     continue;
                 }
-                let mut patch = json!({ "spec": { "taints": next_taints } });
-                if let Some(rv) = live.metadata.resource_version.filter(|rv| !rv.is_empty()) {
-                    patch["metadata"] = json!({ "resourceVersion": rv });
-                }
-                match api
-                    .patch(name, &PatchParams::default(), &Patch::Merge(&patch))
-                    .await
-                {
-                    Ok(_) => updated += 1,
-                    Err(kube::Error::Api(status)) if status.code == 409 => {
-                        errors.push(format!(
-                            "taint {name} failed: conflict (node changed since it was read)"
-                        ));
-                    }
+                let patch = match taint_json_patch(&live, next_taints) {
+                    Ok(patch) => patch,
                     Err(e) => {
                         errors.push(format!("taint {name} failed: {e}"));
+                        continue;
                     }
+                };
+                let req = match build_json_patch_request(&resource_url, name, &patch) {
+                    Ok(req) => req,
+                    Err(e) => {
+                        errors.push(format!("taint {name} failed: {e}"));
+                        continue;
+                    }
+                };
+                match client.request::<Value>(req).await {
+                    Ok(_) => updated += 1,
+                    Err(e) => errors.push(format_taint_api_error(name, e)),
                 }
             }
             let (message, err) = if !errors.is_empty() {
@@ -1051,6 +1159,82 @@ mod tests {
         // Removing nonexistent key is a no-op.
         let (_, changed) = apply_taint_ops(&existing, &parse_taint_ops("absent-").unwrap());
         assert!(!changed);
+    }
+
+    #[test]
+    fn taint_json_patch_pins_resource_version_and_handles_add_replace_remove() {
+        let node = |v: Value| serde_json::from_value::<DynamicObject>(v).unwrap();
+        let taint = json!({"key": "gpu", "value": "true", "effect": "NoSchedule"});
+
+        // Fails closed when metadata.resourceVersion is missing or empty.
+        let no_rv = node(json!({
+            "apiVersion": "v1",
+            "kind": "Node",
+            "metadata": {"name": "n1"},
+            "spec": {}
+        }));
+        assert!(taint_json_patch(&no_rv, vec![taint.clone()]).is_err());
+
+        // Existing spec without taints -> test rv + add /spec/taints.
+        let no_taints = node(json!({
+            "apiVersion": "v1",
+            "kind": "Node",
+            "metadata": {"name": "n1", "resourceVersion": "42"},
+            "spec": {"podCIDR": "10.0.0.0/24"}
+        }));
+        assert_eq!(
+            taint_json_patch(&no_taints, vec![taint.clone()]).unwrap(),
+            json!([
+                {"op": "test", "path": "/metadata/resourceVersion", "value": "42"},
+                {"op": "add", "path": "/spec/taints", "value": [taint]},
+            ])
+        );
+
+        // Existing spec.taints -> replace when non-empty, remove when emptied.
+        let with_taints = node(json!({
+            "apiVersion": "v1",
+            "kind": "Node",
+            "metadata": {"name": "n1", "resourceVersion": "43"},
+            "spec": {"taints": [{"key": "old", "effect": "NoSchedule"}]}
+        }));
+        assert_eq!(
+            taint_json_patch(&with_taints, vec![taint.clone()]).unwrap(),
+            json!([
+                {"op": "test", "path": "/metadata/resourceVersion", "value": "43"},
+                {"op": "replace", "path": "/spec/taints", "value": [taint]},
+            ])
+        );
+        assert_eq!(
+            taint_json_patch(&with_taints, vec![]).unwrap(),
+            json!([
+                {"op": "test", "path": "/metadata/resourceVersion", "value": "43"},
+                {"op": "remove", "path": "/spec/taints"},
+            ])
+        );
+
+        // Missing spec -> test rv + add /spec {} + add /spec/taints.
+        let no_spec = node(json!({
+            "apiVersion": "v1",
+            "kind": "Node",
+            "metadata": {"name": "n1", "resourceVersion": "44"}
+        }));
+        assert_eq!(
+            taint_json_patch(&no_spec, vec![taint.clone()]).unwrap(),
+            json!([
+                {"op": "test", "path": "/metadata/resourceVersion", "value": "44"},
+                {"op": "add", "path": "/spec", "value": {}},
+                {"op": "add", "path": "/spec/taints", "value": [taint]},
+            ])
+        );
+
+        // Non-object spec fails closed.
+        let bad_spec = node(json!({
+            "apiVersion": "v1",
+            "kind": "Node",
+            "metadata": {"name": "n1", "resourceVersion": "45"},
+            "spec": "corrupt"
+        }));
+        assert!(taint_json_patch(&bad_spec, vec![]).is_err());
     }
 
     #[test]
