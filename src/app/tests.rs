@@ -17,6 +17,7 @@ mod delete;
 mod dir;
 mod discovery;
 mod exec_auth;
+mod explain_extended;
 mod flux;
 mod guardrails_hardening;
 mod k8s_network;
@@ -7982,6 +7983,7 @@ async fn explain_findings_clear_the_progress_flash() {
     // Nothing else replaces this one, and `expire_flash` won't time a `…` out,
     // so the handler has to clear it — as the `Msg::Gitops` arm does.
     app.handle_msg(Msg::Explain {
+        epoch: app.context_epoch,
         generation: app.generation,
         request: app.explain_request,
         claim,
@@ -8046,6 +8048,7 @@ async fn a_finished_report_only_clears_its_own_status_claim() {
         err: true,
     });
     app.handle_msg(Msg::Explain {
+        epoch: app.context_epoch,
         generation: app.generation,
         request: app.explain_request,
         claim: explain_claim,
@@ -14022,6 +14025,7 @@ async fn explain_pod_finding_logs_stream_the_annotated_container_and_a_toggles_a
     app.handle_key(press(KeyCode::Char('X'))).unwrap();
     assert_eq!(app.mode, Mode::Explain);
     app.handle_msg(Msg::Explain {
+        epoch: app.context_epoch,
         generation: app.generation,
         claim: current_claim(&app),
         title: app.explain_title.clone(),
@@ -30336,6 +30340,7 @@ fn explain_selected_with_pure_evidence(app: &mut App) {
     app.handle_key(press(KeyCode::Char('X'))).unwrap();
     assert_eq!(app.mode, Mode::Explain);
     let source = app.explain_source.as_ref().unwrap();
+    let extra = crate::explain::ExtraEvidence::default();
     let findings = crate::explain::explain(&crate::explain::Evidence {
         kind: &app.kind.as_ref().unwrap().ar.kind,
         plural: &app.kind_plural,
@@ -30347,8 +30352,10 @@ fn explain_selected_with_pure_evidence(app: &mut App) {
         storage_classes: None,
         events: &[],
         events_v1: false,
+        extra: &extra,
     });
     app.handle_msg(Msg::Explain {
+        epoch: app.context_epoch,
         generation: app.generation,
         claim: current_claim(app),
         title: app.explain_title.clone(),
@@ -30616,6 +30623,7 @@ async fn a_new_report_at_the_scrolled_position_shows_its_finding_from_the_top() 
     app.handle_key(press(KeyCode::Home)).unwrap();
     let report = |app: &mut App, text: String| {
         app.handle_msg(Msg::Explain {
+            epoch: app.context_epoch,
             generation: app.generation,
             claim: current_claim(app),
             title: app.explain_title.clone(),
@@ -36077,6 +36085,7 @@ async fn palette_navigation_cancels_pending_health_reports() {
                     }
                 } else {
                     Msg::Explain {
+                        epoch: app.context_epoch,
                         generation: app.generation,
                         request,
                         claim,

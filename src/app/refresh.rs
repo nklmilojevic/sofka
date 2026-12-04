@@ -12,19 +12,12 @@ pub(super) struct RefreshSource {
 
 #[derive(Clone)]
 pub(super) enum RefreshView {
-    Yaml {
-        managed_fields: bool,
-    },
+    Yaml { managed_fields: bool },
     DecodedSecret,
     Describe(Vec<String>),
     NativeDescribe,
-    Diff {
-        baseline: String,
-    },
-    Explain {
-        pods: Option<Box<Kind>>,
-        events: Option<Box<Kind>>,
-    },
+    Diff { baseline: String },
+    Explain { kinds: Box<explain::ExplainKinds> },
 }
 
 impl RefreshSource {
@@ -47,9 +40,8 @@ impl RefreshSource {
     }
 
     async fn refresh(&self) -> Result<RefreshContent, String> {
-        if let RefreshView::Explain { pods, events } = &self.view {
-            let explained =
-                explain::gather_explain(self, pods.as_deref(), events.as_deref()).await?;
+        if let RefreshView::Explain { kinds } = &self.view {
+            let explained = explain::gather_explain(self, kinds).await?;
             if let Some(warning) = explained.warning {
                 return Err(warning);
             }

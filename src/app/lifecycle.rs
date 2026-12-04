@@ -1657,6 +1657,7 @@ impl App {
                     .select(Some(keep.min(self.xray_items.len().saturating_sub(1))));
             }
             Msg::Explain {
+                epoch,
                 generation,
                 request,
                 claim,
@@ -1664,7 +1665,10 @@ impl App {
                 source,
                 findings,
                 pods,
-            } if generation == self.generation && request == self.explain_request => {
+            } if epoch == self.context_epoch
+                && generation == self.generation
+                && request == self.explain_request =>
+            {
                 self.explain_claim = None;
                 self.explain_pods = pods;
                 self.explain_task = None;

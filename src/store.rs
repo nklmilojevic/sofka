@@ -175,6 +175,7 @@ pub enum Msg {
     },
     /// Findings for the explain-unhealthy view, gathered off-thread.
     Explain {
+        epoch: u64,
         generation: u64,
         request: u64,
         claim: StatusClaim,
