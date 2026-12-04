@@ -85,7 +85,7 @@ const LOKI_POLL_MAX_INTERVAL: std::time::Duration = std::time::Duration::from_se
 const LOKI_POLL_CATCHUP_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
 const LOKI_TAIL_OVERLAP_NS: i128 = 5_000_000_000;
 const LOKI_TAIL_IDLE_LOOKBACK_NS: i128 = 30_000_000_000;
-const LOKI_MAX_SEEN_AT_CURSOR: usize = 1024;
+const LOKI_MAX_SEEN_ENTRIES: usize = 8_192;
 const LOKI_MAX_CONSECUTIVE_ERRORS: u32 = 5;
 
 /// Which log backend protocol [`LogProvider`] speaks.
@@ -1342,8 +1342,9 @@ impl LogProvider {
                 poll_start,
                 // Backfill already emitted everything up to `since_nanos`, so
                 // any entry at or before `since_nanos` is skipped strictly.
-                last_emitted_nanos: since_nanos.map_or(i128::MIN, |s| s.saturating_add(1)),
-                seen_at_cursor: std::collections::HashMap::new(),
+                min_nanos: since_nanos.map_or(i128::MIN, |s| s.saturating_add(1)),
+                newest_emitted_nanos: since_nanos.unwrap_or(i128::MIN),
+                seen: std::collections::BTreeMap::new(),
                 poll_interval: LOKI_POLL_MIN_INTERVAL,
                 next_poll,
                 consecutive_errors: 0,
@@ -1723,17 +1724,24 @@ enum TailSource {
     LokiPoll(Box<LokiPollState>),
 }
 
-type LokiDedupKey = (String, String, String);
+type LokiDedupKey = (i128, String, String, String);
 
 struct LokiPollState {
     provider: LogProvider,
     query: String,
     limit: usize,
     poll_start: i128,
-    last_emitted_nanos: i128,
-    /// Counts of `(pod, container, msg)` already emitted at `last_emitted_nanos`,
-    /// bounded to [`LOKI_MAX_SEEN_AT_CURSOR`] distinct keys.
-    seen_at_cursor: std::collections::HashMap<LokiDedupKey, usize>,
+    /// Strict lower bound for emitted entries (set to `backfill_max + 1` after
+    /// backfill, or raised if the seen cache evicts an older timestamp).
+    min_nanos: i128,
+    /// Newest timestamp emitted so far; `poll_start` trails this by
+    /// [`LOKI_TAIL_OVERLAP_NS`] so late-arriving entries from slower streams
+    /// within the overlap window are still picked up.
+    newest_emitted_nanos: i128,
+    /// Counts of `(nanos, pod, container, msg)` already emitted in the active
+    /// overlap window, bounded to [`LOKI_MAX_SEEN_ENTRIES`] distinct keys and
+    /// pruned whenever `poll_start` advances.
+    seen: std::collections::BTreeMap<LokiDedupKey, usize>,
     poll_interval: std::time::Duration,
     next_poll: tokio::time::Instant,
     consecutive_errors: u32,
@@ -1800,9 +1808,11 @@ impl LokiPollState {
         Ok(())
     }
 
-    /// Deduplicate `entries` against `last_emitted_nanos` / `seen_at_cursor`,
-    /// push new entries onto `pending`, advance `poll_start`, and return the
-    /// delay until the next poll.
+    /// Deduplicate `entries` against the bounded overlap-window cache, push
+    /// new entries onto `pending`, advance `poll_start` (trailing
+    /// `newest_emitted_nanos` by [`LOKI_TAIL_OVERLAP_NS`] so late-arriving
+    /// entries from slower streams are not dropped), and return the delay until
+    /// the next poll.
     fn filter_and_advance(
         &mut self,
         entries: Vec<LogEntry>,
@@ -1811,58 +1821,51 @@ impl LokiPollState {
     ) -> std::time::Duration {
         let raw_count = entries.len();
         let mut emitted = 0usize;
-        let mut batch_at_prev_cursor: std::collections::HashMap<LokiDedupKey, usize> =
+        let mut batch_max_nanos: Option<i128> = None;
+        let mut batch_counts: std::collections::HashMap<LokiDedupKey, usize> =
             std::collections::HashMap::new();
-        let prev_cursor = self.last_emitted_nanos;
 
         for entry in entries {
             if let Some(n) = entry.nanos {
-                if n < self.last_emitted_nanos {
+                batch_max_nanos = Some(batch_max_nanos.map_or(n, |m| m.max(n)));
+                if n < self.min_nanos {
                     continue;
                 }
-                if n == self.last_emitted_nanos {
-                    let key = (
-                        entry.pod.clone(),
-                        entry.container.clone(),
-                        entry.msg.clone(),
-                    );
-                    if n == prev_cursor {
-                        let seen_in_batch = batch_at_prev_cursor.entry(key.clone()).or_insert(0);
-                        *seen_in_batch += 1;
-                        let already = self.seen_at_cursor.get(&key).copied().unwrap_or(0);
-                        if *seen_in_batch <= already {
-                            continue;
-                        }
-                        if self.seen_at_cursor.contains_key(&key)
-                            || self.seen_at_cursor.len() < LOKI_MAX_SEEN_AT_CURSOR
-                        {
-                            self.seen_at_cursor.insert(key, *seen_in_batch);
-                        }
-                    } else if self.seen_at_cursor.contains_key(&key)
-                        || self.seen_at_cursor.len() < LOKI_MAX_SEEN_AT_CURSOR
-                    {
-                        *self.seen_at_cursor.entry(key).or_insert(0) += 1;
-                    }
-                } else {
-                    self.last_emitted_nanos = n;
-                    self.seen_at_cursor.clear();
-                    self.seen_at_cursor.insert(
-                        (
-                            entry.pod.clone(),
-                            entry.container.clone(),
-                            entry.msg.clone(),
-                        ),
-                        1,
-                    );
+                let key = (
+                    n,
+                    entry.pod.clone(),
+                    entry.container.clone(),
+                    entry.msg.clone(),
+                );
+                let seen_in_batch = batch_counts.entry(key.clone()).or_insert(0);
+                *seen_in_batch += 1;
+                let already = self.seen.get(&key).copied().unwrap_or(0);
+                if *seen_in_batch <= already {
+                    continue;
                 }
+                if !self.seen.contains_key(&key) {
+                    while self.seen.len() >= LOKI_MAX_SEEN_ENTRIES {
+                        let Some(((evicted_ns, _, _, _), _)) = self.seen.pop_first() else {
+                            break;
+                        };
+                        let floor = evicted_ns.saturating_add(1);
+                        self.poll_start = self.poll_start.max(floor);
+                        self.min_nanos = self.min_nanos.max(floor);
+                    }
+                }
+                self.seen.insert(key, *seen_in_batch);
+                self.newest_emitted_nanos = self.newest_emitted_nanos.max(n);
             }
             pending.push_back(entry);
             emitted += 1;
         }
 
-        if emitted > 0 {
-            if self.last_emitted_nanos != i128::MIN {
-                self.poll_start = self.poll_start.max(self.last_emitted_nanos);
+        let delay = if emitted > 0 {
+            if self.newest_emitted_nanos != i128::MIN {
+                self.poll_start = self.poll_start.max(
+                    self.newest_emitted_nanos
+                        .saturating_sub(LOKI_TAIL_OVERLAP_NS),
+                );
             }
             self.poll_interval = LOKI_POLL_MIN_INTERVAL;
             if raw_count >= self.limit {
@@ -1870,11 +1873,15 @@ impl LokiPollState {
             } else {
                 self.poll_interval
             }
-        } else if raw_count >= self.limit && self.last_emitted_nanos != i128::MIN {
-            // Every entry in a full page was already emitted at the cursor:
-            // step forward by 1ns so polling cannot stall on a saturated timestamp.
-            self.poll_start = self.last_emitted_nanos.saturating_add(1);
-            self.seen_at_cursor.clear();
+        } else if raw_count >= self.limit {
+            // Every entry in a full page was already emitted: advance past the
+            // batch's newest timestamp so polling cannot stall on saturated
+            // or already-seen history.
+            if let Some(advance) = batch_max_nanos
+                .or((self.newest_emitted_nanos != i128::MIN).then_some(self.newest_emitted_nanos))
+            {
+                self.poll_start = self.poll_start.max(advance.saturating_add(1));
+            }
             LOKI_POLL_CATCHUP_INTERVAL
         } else {
             self.poll_start = self
@@ -1882,7 +1889,12 @@ impl LokiPollState {
                 .max(now_ns.saturating_sub(LOKI_TAIL_IDLE_LOOKBACK_NS));
             self.poll_interval = (self.poll_interval * 2).min(LOKI_POLL_MAX_INTERVAL);
             self.poll_interval
-        }
+        };
+
+        self.seen =
+            self.seen
+                .split_off(&(self.poll_start, String::new(), String::new(), String::new()));
+        delay
     }
 }
 
@@ -4112,9 +4124,10 @@ mod tests {
             query: r#"{namespace="prod"}"#.into(),
             limit: 2,
             poll_start: 1_000,
-            last_emitted_nanos: 1_000,
-            seen_at_cursor: std::collections::HashMap::from([(
-                ("api".into(), "app".into(), "dup".into()),
+            min_nanos: 1_000,
+            newest_emitted_nanos: 1_000,
+            seen: std::collections::BTreeMap::from([(
+                (1_000, "api".into(), "app".into(), "dup".into()),
                 1,
             )]),
             poll_interval: LOKI_POLL_MIN_INTERVAL,
@@ -4129,7 +4142,7 @@ mod tests {
             container: "app".into(),
         };
 
-        // Overlap at cursor 1000: first "dup" skipped, second identical "dup" and new "next" kept.
+        // Entry before min_nanos is skipped; at 1000, first "dup" is skipped and second identical "dup" is kept.
         let mut pending = std::collections::VecDeque::new();
         let delay = state.filter_and_advance(
             vec![entry(900, "old"), entry(1_000, "dup"), entry(1_000, "dup")],
@@ -4142,7 +4155,7 @@ mod tests {
         assert_eq!(delay, LOKI_POLL_CATCHUP_INTERVAL);
         assert_eq!(state.poll_start, 1_000);
 
-        // Saturated cursor: a full page where every entry was already seen advances poll_start by 1ns.
+        // Saturated cursor: a full page where every entry was already seen advances poll_start by 1ns and prunes seen.
         let delay = state.filter_and_advance(
             vec![entry(1_000, "dup"), entry(1_000, "dup")],
             100_000_000_000,
@@ -4150,6 +4163,7 @@ mod tests {
         );
         assert!(pending.is_empty());
         assert_eq!(state.poll_start, 1_001);
+        assert!(state.seen.is_empty());
         assert_eq!(delay, LOKI_POLL_CATCHUP_INTERVAL);
 
         // Idle polls back off up to LOKI_POLL_MAX_INTERVAL and bound idle lookback.
@@ -4164,15 +4178,100 @@ mod tests {
         let d3 = state.filter_and_advance(vec![], 100_000_000_000, &mut pending);
         assert_eq!(d3, LOKI_POLL_MAX_INTERVAL);
 
-        // New entry resets backoff to min interval and advances cursor.
+        // New entry resets backoff to min interval, advances newest_emitted_nanos, and keeps overlap window.
         let d4 = state.filter_and_advance(
             vec![entry(100_000_000_500, "fresh")],
             100_000_001_000,
             &mut pending,
         );
         assert_eq!(d4, LOKI_POLL_MIN_INTERVAL);
-        assert_eq!(state.last_emitted_nanos, 100_000_000_500);
+        assert_eq!(state.newest_emitted_nanos, 100_000_000_500);
+        assert_eq!(state.poll_start, 100_000_000_500 - LOKI_TAIL_OVERLAP_NS);
         assert_eq!(pending.pop_front().unwrap().msg, "fresh");
+    }
+
+    #[test]
+    fn loki_poll_state_emits_late_arriving_entries_in_overlap_window_without_duplicating() {
+        let p = compile(Some(&cfg(
+            "type = \"loki\"\nurl = \"https://loki.example.com\"\nlimit = 100",
+        )))
+        .0
+        .unwrap();
+        let base: i128 = 1_700_000_000_000_000_000;
+        let sec: i128 = 1_000_000_000;
+        let mut state = LokiPollState {
+            provider: p,
+            query: r#"{namespace="prod"}"#.into(),
+            limit: 100,
+            poll_start: base,
+            min_nanos: base,
+            newest_emitted_nanos: i128::MIN,
+            seen: std::collections::BTreeMap::new(),
+            poll_interval: LOKI_POLL_MIN_INTERVAL,
+            next_poll: tokio::time::Instant::now(),
+            consecutive_errors: 0,
+        };
+        let entry = |ns: i128, pod: &str, msg: &str| LogEntry {
+            time: String::new(),
+            nanos: Some(ns),
+            msg: msg.into(),
+            pod: pod.into(),
+            container: "app".into(),
+        };
+
+        let mut pending = std::collections::VecDeque::new();
+        // Poll 1: faster stream A emits an entry at T+3s.
+        state.filter_and_advance(
+            vec![entry(base + 3 * sec, "stream-a", "a-at-3")],
+            base + 4 * sec,
+            &mut pending,
+        );
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending.pop_front().unwrap().msg, "a-at-3");
+        // poll_start trails newest_emitted_nanos by LOKI_TAIL_OVERLAP_NS (clamped at base).
+        assert_eq!(state.poll_start, base);
+
+        // Poll 2: slower stream B's entry at T+1s arrives late alongside re-queried stream A at T+3s.
+        state.filter_and_advance(
+            vec![
+                entry(base + sec, "stream-b", "b-late-at-1"),
+                entry(base + 3 * sec, "stream-a", "a-at-3"),
+            ],
+            base + 5 * sec,
+            &mut pending,
+        );
+        assert_eq!(pending.len(), 1);
+        let late = pending.pop_front().unwrap();
+        assert_eq!(late.pod, "stream-b");
+        assert_eq!(late.msg, "b-late-at-1");
+        assert_eq!(late.nanos, Some(base + sec));
+
+        // Poll 3: re-querying both emits nothing (no duplicates).
+        state.filter_and_advance(
+            vec![
+                entry(base + sec, "stream-b", "b-late-at-1"),
+                entry(base + 3 * sec, "stream-a", "a-at-3"),
+            ],
+            base + 6 * sec,
+            &mut pending,
+        );
+        assert!(pending.is_empty());
+
+        // Poll 4: advancing past T+10s slides poll_start to T+5s and prunes older seen entries.
+        state.filter_and_advance(
+            vec![entry(base + 10 * sec, "stream-a", "a-at-10")],
+            base + 11 * sec,
+            &mut pending,
+        );
+        assert_eq!(pending.pop_front().unwrap().msg, "a-at-10");
+        assert_eq!(state.poll_start, base + 5 * sec);
+        assert_eq!(state.seen.len(), 1);
+        assert!(
+            state
+                .seen
+                .keys()
+                .all(|(ns, _, _, _)| *ns >= state.poll_start)
+        );
     }
 
     #[tokio::test]
