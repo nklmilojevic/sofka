@@ -249,8 +249,8 @@ pub(crate) fn build_help(app: &App, width: usize) -> (Vec<Line<'static>>, String
         "discovered API resources, CRDs, and aliases; ⏎ opens one · r refreshes discovery",
     ));
     lines.push(bind(
-        ":xray · :diff",
-        "hierarchical tree · live-vs-last-applied diff",
+        ":xray · :diff [@ctx [ns]]",
+        "hierarchical tree · live-vs-last-applied diff, 2 marked rows, or cross-context diff",
     ));
     lines.push(bind(
         ":explain · :timeline",

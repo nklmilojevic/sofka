@@ -1,4 +1,16 @@
 use super::*;
+use crate::store::CrossDiffOutcome;
+
+/// Maximum wall-clock budget for a cross-context `:diff` fetch (connect +
+/// discovery + GET), so an unreachable cluster fails cleanly instead of
+/// hanging the loading view forever.
+const CROSS_DIFF_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CrossDiffTarget {
+    pub context: String,
+    pub namespace: Option<String>,
+}
 
 impl App {
     // ----- detail / describe --------------------------------------------
@@ -247,7 +259,26 @@ impl App {
     /// (k9s-style), or — when that annotation is absent, as it is for every
     /// Flux/Helm-managed object — against the previous revision this session's
     /// watch saw, so "what just changed?" has an answer on GitOps clusters.
+    ///
+    /// When two visible rows are marked with `space`, compares those two rows
+    /// directly instead (including decoded Helm revisions in `helmhistory`).
     pub fn open_diff(&mut self) {
+        if !self.marked.is_empty() {
+            let marked: Vec<DynamicObject> = self
+                .rows()
+                .into_iter()
+                .filter(|o| self.marked.contains(&self.key_of(o)))
+                .cloned()
+                .collect();
+            if marked.len() > 2 {
+                self.flash_warn("mark exactly two rows to compare with :diff");
+                return;
+            }
+            if marked.len() == 2 {
+                self.open_two_object_diff(marked[0].clone(), marked[1].clone());
+                return;
+            }
+        }
         self.set_return_mode();
         let Some(obj) = self.selected() else {
             return;
@@ -302,6 +333,497 @@ impl App {
         };
         self.document_source = source;
         self.mode = Mode::Diff;
+    }
+
+    /// Compare two marked rows directly as a static unified diff.
+    fn open_two_object_diff(&mut self, first: DynamicObject, second: DynamicObject) {
+        if matches!(self.kind_plural.as_str(), "helm" | "helmhistory") {
+            let (Some(mut left), Some(mut right)) =
+                (crate::helm::decode(&first), crate::helm::decode(&second))
+            else {
+                self.flash_warn("could not decode Helm release revision");
+                return;
+            };
+            let mut left_ns = first.metadata.namespace.clone().unwrap_or_default();
+            let mut right_ns = second.metadata.namespace.clone().unwrap_or_default();
+            if left.name == right.name && left_ns == right_ns && left.revision > right.revision {
+                std::mem::swap(&mut left, &mut right);
+                std::mem::swap(&mut left_ns, &mut right_ns);
+            }
+            let show_ns = left_ns != right_ns || (!left_ns.is_empty() && self.all_namespaces());
+            let format_helm = |ns: &str, rel: &crate::helm::Release, with_ns: bool| {
+                if with_ns && !ns.is_empty() {
+                    format!("{ns}/{} v{}", rel.name, rel.revision)
+                } else {
+                    format!("{} v{}", rel.name, rel.revision)
+                }
+            };
+            let left_label = format_helm(&left_ns, &left, show_ns);
+            let right_label = format_helm(&right_ns, &right, show_ns);
+            let left_header = format_helm(&left_ns, &left, !left_ns.is_empty());
+            let right_header = format_helm(&right_ns, &right, !right_ns.is_empty());
+            let title = if left.name == right.name && left_ns == right_ns {
+                format!(
+                    "{} — diff (v{} → v{})",
+                    left.name, left.revision, right.revision
+                )
+            } else {
+                format!("diff ({left_label} → {right_label})")
+            };
+            let (lines, identical) = unified_diff_lines(
+                &left_header,
+                &right_header,
+                &helm_diffable_doc(&left),
+                &helm_diffable_doc(&right),
+            );
+            self.set_return_mode();
+            self.detail = Scrollable {
+                wrap: self.detail.wrap,
+                title,
+                lines: lines.into(),
+                ..Default::default()
+            };
+            self.mode = Mode::Diff;
+            if identical {
+                self.set_flash(format!("no diff: {left_label} matches {right_label}"));
+            }
+            return;
+        }
+
+        let mut left = first;
+        let mut right = second;
+        if self.workloads.is_none()
+            && let Some(kind) = &self.kind
+        {
+            stamp_type_meta(&mut left, kind);
+            stamp_type_meta(&mut right, kind);
+        }
+        let left_ns = left.metadata.namespace.as_deref().unwrap_or("");
+        let right_ns = right.metadata.namespace.as_deref().unwrap_or("");
+        let mixed_kinds = left.types.as_ref().map(|t| t.kind.as_str())
+            != right.types.as_ref().map(|t| t.kind.as_str());
+        let show_ns = left_ns != right_ns || (!left_ns.is_empty() && self.all_namespaces());
+        let left_label = object_diff_label(&left, show_ns, mixed_kinds);
+        let right_label = object_diff_label(&right, show_ns, mixed_kinds);
+        let left_header = object_diff_label(&left, !left_ns.is_empty(), mixed_kinds);
+        let right_header = object_diff_label(&right, !right_ns.is_empty(), mixed_kinds);
+        let title = format!("diff ({left_label} → {right_label})");
+        let (lines, identical) = unified_diff_lines(
+            &left_header,
+            &right_header,
+            &diffable_yaml(left),
+            &diffable_yaml(right),
+        );
+        self.set_return_mode();
+        self.detail = Scrollable {
+            wrap: self.detail.wrap,
+            title,
+            lines: lines.into(),
+            ..Default::default()
+        };
+        self.mode = Mode::Diff;
+        if identical {
+            self.set_flash(format!("no diff: {left_label} matches {right_label}"));
+        }
+    }
+
+    /// `:diff @<context> [namespace]` — fetch the selected object's counterpart
+    /// from another kubeconfig context (or another namespace in the current
+    /// context) off-thread and render a static unified diff.
+    pub(super) fn open_diff_command(&mut self, args: &str) {
+        let target = match parse_cross_diff_args(args) {
+            Ok(target) => target,
+            Err(message) => {
+                self.flash_warn(message);
+                return;
+            }
+        };
+        let Some(obj) = self.selected() else {
+            self.flash_warn("no selection to diff");
+            return;
+        };
+        let current_ctx = self.cluster.context.clone();
+        let same_context = target.context == current_ctx;
+        if !same_context && !self.all_contexts.iter().any(|c| c == &target.context) {
+            self.flash_warn(&format!("unknown context '{}'", target.context));
+            return;
+        }
+
+        if matches!(self.kind_plural.as_str(), "helm" | "helmhistory") {
+            self.open_cross_diff_helm(obj, target, same_context);
+            return;
+        }
+
+        let Some(kind) = self.kind.clone() else {
+            self.flash_warn("no resource kind to diff");
+            return;
+        };
+        let name = obj.metadata.name.clone().unwrap_or_default();
+        if name.is_empty() {
+            self.flash_warn("selected object has no name");
+            return;
+        }
+        let (local_ns, target_ns) = if kind.namespaced {
+            let local_ns = obj.metadata.namespace.clone().unwrap_or_default();
+            let target_ns = target.namespace.clone().unwrap_or_else(|| local_ns.clone());
+            if target_ns.is_empty() {
+                self.flash_warn(
+                    "selected object has no namespace; pass :diff @<context> <namespace>",
+                );
+                return;
+            }
+            (local_ns, target_ns)
+        } else {
+            if target.namespace.is_some() {
+                self.flash_warn(&format!(
+                    "{} is cluster-scoped; omit the namespace",
+                    kind.ar.kind
+                ));
+                return;
+            }
+            (String::new(), String::new())
+        };
+        if same_context && (!kind.namespaced || target_ns == local_ns) {
+            self.flash_warn(&format!(
+                "already viewing {name} in '{}'; specify another context or namespace",
+                target.context
+            ));
+            return;
+        }
+
+        let local_label = context_object_label(&current_ctx, &local_ns, &name);
+        let remote_label = context_object_label(&target.context, &target_ns, &name);
+        let title = format!("{name} — diff ({local_label} → {remote_label})");
+        let mut local_obj = obj;
+        stamp_type_meta(&mut local_obj, &kind);
+        let local_yaml = diffable_yaml(local_obj);
+
+        self.set_return_mode();
+        self.cross_diff_request = self.cross_diff_request.wrapping_add(1);
+        let request = self.cross_diff_request;
+        let epoch = self.context_epoch;
+        let generation = self.generation;
+        let claim = self.claim_status(format!("diffing {name} against {}…", target.context));
+        self.cross_diff_claim = Some(claim);
+        self.detail = Scrollable {
+            wrap: self.detail.wrap,
+            title: format!("{title} (loading…)"),
+            lines: vec![format!("Fetching {remote_label}…")].into(),
+            ..Default::default()
+        };
+        self.mode = Mode::Diff;
+
+        let tx = self.tx.clone();
+        let target_ctx = target.context;
+        let allow_v1_client_cert = self.cluster.allow_v1_client_cert;
+        let no_tls_resumption = self.cluster.no_tls_resumption;
+        let local_client = same_context.then(|| self.cluster.client.clone());
+        #[cfg(test)]
+        let connector = self.cross_diff_connector.clone();
+
+        self.cross_diff_task = Some(tokio::spawn(async move {
+            let fut = async {
+                let (client, remote_kind) = match local_client {
+                    Some(client) => (client, kind.clone()),
+                    None => {
+                        let remote_cluster = {
+                            #[cfg(test)]
+                            {
+                                match connector {
+                                    Some(connect) => connect(target_ctx.clone()).await,
+                                    None => {
+                                        Cluster::connect_context(
+                                            &target_ctx,
+                                            allow_v1_client_cert,
+                                            no_tls_resumption,
+                                        )
+                                        .await
+                                    }
+                                }
+                            }
+                            #[cfg(not(test))]
+                            {
+                                Cluster::connect_context(
+                                    &target_ctx,
+                                    allow_v1_client_cert,
+                                    no_tls_resumption,
+                                )
+                                .await
+                            }
+                        }
+                        .map_err(|e| {
+                            format!(
+                                "connecting to {target_ctx} failed: {}",
+                                sanitize_diff_error(&format!("{e:#}"))
+                            )
+                        })?;
+                        let remote_kind = resolve_counterpart_kind(&remote_cluster, &kind)
+                            .ok_or_else(|| {
+                                format!("{} not found in context '{target_ctx}'", kind.title())
+                            })?;
+                        (remote_cluster.client, remote_kind)
+                    }
+                };
+                let api = remote_kind.api(client, &target_ns);
+                let mut remote_obj = api.get(&name).await.map_err(|e| match &e {
+                    kube::Error::Api(status) if status.code == 404 => {
+                        format!("{remote_label} not found")
+                    }
+                    _ => format!(
+                        "reading {remote_label} failed: {}",
+                        sanitize_diff_error(&e.to_string())
+                    ),
+                })?;
+                stamp_type_meta(&mut remote_obj, &remote_kind);
+                let remote_yaml = diffable_yaml(remote_obj);
+                let (lines, identical) =
+                    unified_diff_lines(&local_label, &remote_label, &local_yaml, &remote_yaml);
+                let summary = format!("no diff: {local_label} matches {remote_label}");
+                Ok(CrossDiffOutcome {
+                    lines,
+                    identical,
+                    summary,
+                })
+            };
+            let result = match tokio::time::timeout(CROSS_DIFF_TIMEOUT, fut).await {
+                Ok(res) => res,
+                Err(_) => Err(format!("timed out reading {remote_label}")),
+            };
+            let _ = tx
+                .send(Msg::CrossDiff {
+                    epoch,
+                    generation,
+                    request,
+                    claim,
+                    title,
+                    result,
+                })
+                .await;
+        }));
+    }
+
+    fn open_cross_diff_helm(
+        &mut self,
+        obj: DynamicObject,
+        target: CrossDiffTarget,
+        same_context: bool,
+    ) {
+        let Some(local_rel) = crate::helm::decode(&obj) else {
+            self.flash_warn("could not decode this Helm release revision");
+            return;
+        };
+        let release_name = if !local_rel.name.is_empty() {
+            local_rel.name.clone()
+        } else {
+            crate::helm::release_name(&obj)
+                .unwrap_or_default()
+                .to_string()
+        };
+        if release_name.is_empty() || release_name.contains([',', '=', ' ', '\t', '\n', '\r']) {
+            self.flash_warn("selected Helm release has no valid name");
+            return;
+        }
+        let local_ns = obj.metadata.namespace.clone().unwrap_or_default();
+        let target_ns = target.namespace.clone().unwrap_or_else(|| local_ns.clone());
+        if target_ns.is_empty() {
+            self.flash_warn("selected release has no namespace; pass :diff @<context> <namespace>");
+            return;
+        }
+        if same_context && target_ns == local_ns && self.kind_plural == "helm" {
+            self.flash_warn(&format!(
+                "already viewing {release_name} in '{}'; specify another context or namespace",
+                target.context
+            ));
+            return;
+        }
+
+        let current_ctx = self.cluster.context.clone();
+        let local_label = format!(
+            "{}/{local_ns}/{} v{}",
+            current_ctx, release_name, local_rel.revision
+        );
+        let remote_target = format!("{}/{target_ns}/{release_name}", target.context);
+        let title = format!("{release_name} — diff ({local_label} → {remote_target})");
+        let local_doc = helm_diffable_doc(&local_rel);
+
+        self.set_return_mode();
+        self.cross_diff_request = self.cross_diff_request.wrapping_add(1);
+        let request = self.cross_diff_request;
+        let epoch = self.context_epoch;
+        let generation = self.generation;
+        let claim = self.claim_status(format!(
+            "diffing {release_name} against {}…",
+            target.context
+        ));
+        self.cross_diff_claim = Some(claim);
+        self.detail = Scrollable {
+            wrap: self.detail.wrap,
+            title: format!("{title} (loading…)"),
+            lines: vec![format!("Fetching {remote_target}…")].into(),
+            ..Default::default()
+        };
+        self.mode = Mode::Diff;
+
+        let tx = self.tx.clone();
+        let target_ctx = target.context;
+        let allow_v1_client_cert = self.cluster.allow_v1_client_cert;
+        let no_tls_resumption = self.cluster.no_tls_resumption;
+        let local_client =
+            same_context.then(|| (self.cluster.client.clone(), self.cluster.resolve("secrets")));
+        #[cfg(test)]
+        let connector = self.cross_diff_connector.clone();
+
+        self.cross_diff_task = Some(tokio::spawn(async move {
+            let fut = async {
+                let (client, secrets_kind) = match local_client {
+                    Some((client, Some(kind))) => (client, kind),
+                    Some((_, None)) => return Err("secrets kind unavailable".to_string()),
+                    None => {
+                        let remote_cluster = {
+                            #[cfg(test)]
+                            {
+                                match connector {
+                                    Some(connect) => connect(target_ctx.clone()).await,
+                                    None => {
+                                        Cluster::connect_context(
+                                            &target_ctx,
+                                            allow_v1_client_cert,
+                                            no_tls_resumption,
+                                        )
+                                        .await
+                                    }
+                                }
+                            }
+                            #[cfg(not(test))]
+                            {
+                                Cluster::connect_context(
+                                    &target_ctx,
+                                    allow_v1_client_cert,
+                                    no_tls_resumption,
+                                )
+                                .await
+                            }
+                        }
+                        .map_err(|e| {
+                            format!(
+                                "connecting to {target_ctx} failed: {}",
+                                sanitize_diff_error(&format!("{e:#}"))
+                            )
+                        })?;
+                        let secrets_kind = remote_cluster.resolve("secrets").ok_or_else(|| {
+                            format!("secrets not found in context '{target_ctx}'")
+                        })?;
+                        (remote_cluster.client, secrets_kind)
+                    }
+                };
+                let api = secrets_kind.api(client, &target_ns);
+                let params = ListParams::default()
+                    .labels(&format!("owner=helm,name={release_name}"))
+                    .fields("type=helm.sh/release.v1");
+                let list = api.list(&params).await.map_err(|e| {
+                    format!(
+                        "reading {remote_target} failed: {}",
+                        sanitize_diff_error(&e.to_string())
+                    )
+                })?;
+                let latest = list
+                    .items
+                    .into_iter()
+                    .max_by_key(|s| crate::helm::revision(s).unwrap_or(0))
+                    .ok_or_else(|| {
+                        format!(
+                            "Helm release '{release_name}' not found in {target_ctx}/{target_ns}"
+                        )
+                    })?;
+                let remote_rel = crate::helm::decode(&latest)
+                    .ok_or_else(|| format!("could not decode Helm release in {remote_target}"))?;
+                let remote_label = format!(
+                    "{target_ctx}/{target_ns}/{} v{}",
+                    release_name, remote_rel.revision
+                );
+                let remote_doc = helm_diffable_doc(&remote_rel);
+                let (lines, identical) =
+                    unified_diff_lines(&local_label, &remote_label, &local_doc, &remote_doc);
+                let summary = format!("no diff: {local_label} matches {remote_label}");
+                let resolved_title =
+                    format!("{release_name} — diff ({local_label} → {remote_label})");
+                Ok((
+                    resolved_title,
+                    CrossDiffOutcome {
+                        lines,
+                        identical,
+                        summary,
+                    },
+                ))
+            };
+            let (final_title, result) = match tokio::time::timeout(CROSS_DIFF_TIMEOUT, fut).await {
+                Ok(Ok((resolved_title, outcome))) => (resolved_title, Ok(outcome)),
+                Ok(Err(error)) => (title, Err(error)),
+                Err(_) => (title, Err(format!("timed out reading {remote_target}"))),
+            };
+            let _ = tx
+                .send(Msg::CrossDiff {
+                    epoch,
+                    generation,
+                    request,
+                    claim,
+                    title: final_title,
+                    result,
+                })
+                .await;
+        }));
+    }
+
+    pub(super) fn cancel_cross_diff(&mut self) {
+        self.cross_diff_request = self.cross_diff_request.wrapping_add(1);
+        if let Some(task) = self.cross_diff_task.take() {
+            task.abort();
+        }
+        if let Some(claim) = self.cross_diff_claim.take() {
+            self.clear_claimed_status(claim);
+        }
+    }
+
+    pub(super) fn finish_cross_diff(
+        &mut self,
+        epoch: u64,
+        generation: u64,
+        request: u64,
+        claim: StatusClaim,
+        title: String,
+        result: Result<CrossDiffOutcome, String>,
+    ) {
+        if epoch != self.context_epoch
+            || generation != self.generation
+            || request != self.cross_diff_request
+            || !self.mode_or_under_overlay(Mode::Diff)
+        {
+            self.clear_claimed_status(claim);
+            return;
+        }
+        self.cross_diff_task = None;
+        self.cross_diff_claim = None;
+        match result {
+            Ok(CrossDiffOutcome {
+                lines,
+                identical,
+                summary,
+            }) => {
+                self.detail.title = title;
+                self.detail.replace_lines(lines.into());
+                if identical {
+                    self.set_claimed_status(claim, summary, false);
+                } else {
+                    self.clear_claimed_status(claim);
+                }
+            }
+            Err(error) => {
+                self.detail.title = title;
+                self.detail
+                    .replace_lines(vec![format!("Diff failed: {error}")].into());
+                self.set_claimed_status(claim, error, true);
+            }
+        }
     }
 
     /// Live Events for the selected object, filtered by object UID when
@@ -487,6 +1009,139 @@ pub(super) fn diff_lines(before: &str, after: &str) -> Vec<String> {
             format!("{sign}{}", change.value().trim_end_matches('\n'))
         })
         .collect()
+}
+
+/// Unified-diff lines prefixed with `---`/`+++` headers, plus whether the two
+/// documents were byte-identical.
+pub(super) fn unified_diff_lines(
+    left_header: &str,
+    right_header: &str,
+    before: &str,
+    after: &str,
+) -> (Vec<String>, bool) {
+    let body = diff_lines(before, after);
+    let identical = body.iter().all(|l| l.starts_with(' '));
+    let mut lines = Vec::with_capacity(body.len() + 2);
+    lines.push(format!("--- {left_header}"));
+    lines.push(format!("+++ {right_header}"));
+    lines.extend(body);
+    (lines, identical)
+}
+
+/// Render a decoded Helm release revision as a diffable document containing
+/// both its user-supplied values and its rendered manifest.
+fn helm_diffable_doc(rel: &crate::helm::Release) -> String {
+    let mut out = String::new();
+    out.push_str("# values\n");
+    let values = if rel.config.is_null() {
+        "{}\n".to_string()
+    } else {
+        serde_yaml::to_string(&rel.config).unwrap_or_default()
+    };
+    out.push_str(values.trim_end());
+    out.push_str("\n\n# manifest\n");
+    if !rel.manifest.trim().is_empty() {
+        out.push_str(rel.manifest.trim_end());
+        out.push('\n');
+    }
+    out
+}
+
+fn stamp_type_meta(obj: &mut DynamicObject, kind: &Kind) {
+    if obj.types.is_none() {
+        obj.types = Some(TypeMeta {
+            api_version: kind.ar.api_version.clone(),
+            kind: kind.ar.kind.clone(),
+        });
+    }
+}
+
+fn object_diff_label(obj: &DynamicObject, include_namespace: bool, include_kind: bool) -> String {
+    let name = obj.metadata.name.as_deref().unwrap_or("<unnamed>");
+    let base = match obj
+        .metadata
+        .namespace
+        .as_deref()
+        .filter(|ns| !ns.is_empty())
+    {
+        Some(ns) if include_namespace => format!("{ns}/{name}"),
+        _ => name.to_string(),
+    };
+    if include_kind
+        && let Some(kind) = obj
+            .types
+            .as_ref()
+            .map(|t| t.kind.as_str())
+            .filter(|k| !k.is_empty())
+    {
+        format!("{kind}/{base}")
+    } else {
+        base
+    }
+}
+
+fn context_object_label(context: &str, namespace: &str, name: &str) -> String {
+    if namespace.is_empty() {
+        format!("{context}/{name}")
+    } else {
+        format!("{context}/{namespace}/{name}")
+    }
+}
+
+pub(super) fn parse_cross_diff_args(args: &str) -> Result<CrossDiffTarget, &'static str> {
+    let words: Vec<&str> = args.split_whitespace().collect();
+    let Some(first) = words.first().copied() else {
+        return Err("usage: :diff @<context> [namespace]");
+    };
+    let Some(context) = first.strip_prefix('@').filter(|c| !c.is_empty()) else {
+        return Err("usage: :diff @<context> [namespace]");
+    };
+    if words.len() > 2 {
+        return Err("usage: :diff @<context> [namespace]");
+    }
+    let namespace = match words.get(1).copied() {
+        None => None,
+        Some(ns) if ns.starts_with('@') => {
+            return Err("usage: :diff @<context> [namespace]");
+        }
+        Some(ns) if ns.eq_ignore_ascii_case("all") || ns == "*" => {
+            return Err("specify a concrete namespace for :diff @<context> <namespace>");
+        }
+        Some(ns) => Some(ns.to_string()),
+    };
+    Ok(CrossDiffTarget {
+        context: context.to_string(),
+        namespace,
+    })
+}
+
+fn resolve_counterpart_kind(target: &Cluster, local: &Kind) -> Option<Kind> {
+    let mut matches: Vec<&Kind> = target
+        .discovered_resources()
+        .iter()
+        .map(|r| &r.kind)
+        .filter(|k| {
+            k.ar.group.eq_ignore_ascii_case(&local.ar.group)
+                && k.ar.plural.eq_ignore_ascii_case(&local.ar.plural)
+        })
+        .collect();
+    if let Some(exact) = matches
+        .iter()
+        .find(|k| k.ar.version.eq_ignore_ascii_case(&local.ar.version))
+    {
+        return Some((*exact).clone());
+    }
+    if let Some(first) = matches.pop() {
+        return Some(first.clone());
+    }
+    target.resolve_in_group(&local.ar.kind, &local.ar.group)
+}
+
+fn sanitize_diff_error(raw: &str) -> String {
+    let redacted = crate::redact::text(raw);
+    let clean = crate::diagnostics::printable(&redacted);
+    let first = clean.lines().next().unwrap_or(&clean).trim();
+    crate::text::ellipsize(first, 200)
 }
 
 /// Render one Secret `data` entry as stringData-style YAML lines: single-line

@@ -1089,12 +1089,16 @@ include those conditions. Row filters can search the route paths.
 - **Managed fields in YAML** - `m` shows or hides `metadata.managedFields` in the
   YAML view. Fields are hidden when a document opens. Showing them reads the
   full resource from the API. Automatic refresh keeps the current choice.
-- **Diff on GitOps clusters** - `:diff` shows a unified diff of the live object
-  against its `last-applied-configuration`. When that annotation is missing - as
-  it is for every Flux- or Helm-managed object, which nothing ever
-  `kubectl apply`s - sofka diffs against the previous revision this session's
-  watch saw, so "what just changed?" has an answer. The last revision of up to
-  256 changed objects is kept in memory.
+- **Diff (GitOps, two objects, and cross-context)** - `:diff` shows a unified
+  diff of the live object against its `last-applied-configuration`, or against
+  the previous revision this session's watch saw when that annotation is missing
+  (Flux-, ArgoCD-, or Helm-managed objects; up to 256 changed objects kept in
+  memory). Mark two visible rows with `space` and run `:diff` to compare them
+  directly — including two Helm revisions in `helmhistory`, which diffs their
+  decoded values and manifests. Run `:diff @<context> [namespace]` to compare
+  the selected object against another kubeconfig context without switching
+  contexts (`@context` fuzzy-completes). Two-object and cross-context diffs open
+  as static documents (`○ static`).
 
 Automatic refresh is available in these resource views:
 

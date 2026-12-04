@@ -78,11 +78,30 @@ initialization is complete.
 
 ## Diff (`:diff`)
 
-A unified diff of the live object against its `last-applied-configuration`. When
-that annotation is missing - as it is for every Flux-, ArgoCD-, or Helm-managed object,
-which nothing ever `kubectl apply`s - sofka diffs against the previous revision
-this session's watch saw instead, so "what just changed?" has an answer on GitOps
-clusters. The last revision of up to 256 changed objects is kept in memory.
+`:diff` supports three comparison modes:
+
+- **Single object (`:diff`)**: a unified diff of the live object against its
+  `last-applied-configuration`. When that annotation is missing - as it is for
+  every Flux-, ArgoCD-, or Helm-managed object, which nothing ever
+  `kubectl apply`s - sofka diffs against the previous revision this session's
+  watch saw instead, so "what just changed?" has an answer on GitOps clusters.
+  The last revision of up to 256 changed objects is kept in memory. Single-object
+  diffs support automatic refresh (`r`) and baseline reset (`R`).
+- **Two marked rows (`space` + `:diff`)**: mark exactly two visible rows in any
+  table and run `:diff` to compare them directly (with `---`/`+++` headers and
+  table order). In `helmhistory` (or `:helm`), marking two revisions compares
+  their decoded values and rendered manifests directly, ordered from the older
+  revision to the newer one. Marking more than two visible rows warns instead of
+  guessing. Two-object diffs are static (`○ static`).
+- **Cross-context diff (`:diff @<context> [namespace]`)**: compares the selected
+  object against its counterpart in another kubeconfig context without changing
+  the active context. Context names fuzzy-complete after `@` (with Tab/Shift-Tab
+  or Down/Up, matching `:resource @context`). Omit the namespace to use the
+  selected object's namespace; pass a concrete namespace to compare across
+  namespaces (including another namespace in the same context). Secret data is
+  kept in the same base64-encoded YAML form as single-object `:diff`. Cross-context
+  diffs fetch asynchronously with a timeout, cancel if you navigate away or
+  switch contexts, and render as static diffs (`○ static`).
 
 ## Notifications
 

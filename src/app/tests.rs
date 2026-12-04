@@ -13,6 +13,7 @@ mod cluster_ops;
 mod config_apply;
 mod context_badge;
 mod credentials;
+mod cross_diff;
 mod delete;
 mod dir;
 mod discovery;
