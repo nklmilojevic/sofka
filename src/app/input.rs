@@ -510,7 +510,7 @@ impl App {
             (Some(Action::InvertSort), _) => self.toggle_sort_dir(),
             // Wide mode: show wide-only columns (kubectl `-o wide`).
             (Some(Action::Wide), _) => self.toggle_wide(),
-            // Live preview split pane (`P`, `alt-m`, `alt-up`/`alt-down`).
+            // Live preview split pane (`alt-p`, `alt-m`, `alt-up`/`alt-down`).
             (Some(Action::PreviewToggle), _) => self.toggle_preview(),
             (Some(Action::PreviewCycle), _) => self.cycle_preview_mode(),
             (Some(Action::PreviewScrollDown), _) => {

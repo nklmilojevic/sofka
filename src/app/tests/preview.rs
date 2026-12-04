@@ -439,3 +439,93 @@ async fn preview_follows_live_filter_and_handles_empty_selection_and_catalog_vie
         app.preview.doc.lines
     );
 }
+
+#[tokio::test]
+async fn preview_resource_version_bump_updates_yaml_without_refetching_async_modes() {
+    let (mut app, mut rx) = test_app();
+    app.switch_kind("pods");
+    apply(&mut app, pod_json("api-0", "1", "Running", "uid-1"));
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_cb = Arc::clone(&calls);
+    app.preview.debounce = Duration::ZERO;
+    app.preview.fetcher = Some(Arc::new(move |mode, target| {
+        let calls = Arc::clone(&calls_cb);
+        Box::pin(async move {
+            calls.fetch_add(1, Ordering::SeqCst);
+            match mode {
+                PreviewMode::Events => PreviewContent::Events(vec![
+                    EventLine::status("LAST SEEN TYPE REASON COUNT MESSAGE"),
+                    EventLine {
+                        text: format!("1m Normal Started 1 {}", target.name),
+                        normal: true,
+                    },
+                ]),
+                PreviewMode::Describe => {
+                    PreviewContent::Document(vec![format!("Name: {}", target.name)])
+                }
+                _ => PreviewContent::Document(vec![]),
+            }
+        })
+    }));
+
+    async fn recv_preview_ready(rx: &mut Receiver<Msg>) -> Msg {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let msg = rx.recv().await.expect("channel open");
+                if matches!(msg, Msg::PreviewReady { .. }) {
+                    return msg;
+                }
+            }
+        })
+        .await
+        .expect("preview fetch should complete")
+    }
+
+    // Open preview in YAML mode: a resourceVersion bump updates YAML immediately.
+    app.handle_key(alt(KeyCode::Char('p'))).unwrap();
+    assert_eq!(app.preview.mode, PreviewMode::Yaml);
+    apply(&mut app, pod_json("api-0", "2", "Running", "uid-1"));
+    assert!(
+        app.preview
+            .doc
+            .lines
+            .iter()
+            .any(|line| line.contains("nginx:2")),
+        "YAML preview should update immediately on resourceVersion bump"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    // Switch to Events mode (`alt-m` twice: YAML -> Describe -> Events) and wait for completion.
+    app.preview.debounce = Duration::from_secs(10);
+    app.handle_key(alt(KeyCode::Char('m'))).unwrap();
+    assert_eq!(app.preview.mode, PreviewMode::Describe);
+    app.preview.debounce = Duration::ZERO;
+    app.handle_key(alt(KeyCode::Char('m'))).unwrap();
+    assert_eq!(app.preview.mode, PreviewMode::Events);
+    let ev_msg = recv_preview_ready(&mut rx).await;
+    app.handle_msg(ev_msg);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(!app.preview.loading);
+    let completed_req = app.preview.request;
+
+    // A resourceVersion-only watch update for the same object must NOT trigger a refetch.
+    apply(&mut app, pod_json("api-0", "3", "Running", "uid-1"));
+    assert!(!app.preview.loading);
+    assert!(app.preview.task.is_none());
+    assert_eq!(app.preview.request, completed_req);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // Also verify an in-flight async fetch is NOT cancelled by a resourceVersion bump.
+    app.preview.debounce = Duration::from_secs(10);
+    palette(&mut app, "preview describe");
+    assert!(app.preview.loading);
+    assert!(app.preview.task.is_some());
+    let inflight_req = app.preview.request;
+    apply(&mut app, pod_json("api-0", "4", "Running", "uid-1"));
+    assert!(
+        app.preview.loading && app.preview.task.is_some(),
+        "in-flight async preview fetch must not be cancelled by a resourceVersion bump"
+    );
+    assert_eq!(app.preview.request, inflight_req);
+}

@@ -251,7 +251,7 @@ impl App {
         visible
     }
 
-    /// Toggle the live preview split pane on or off (`P` / `:preview`).
+    /// Toggle the live preview split pane on or off (`alt-p` / `:preview`).
     pub(super) fn toggle_preview(&mut self) {
         self.preview.enabled = !self.preview.enabled;
         if self.preview.enabled {
@@ -459,6 +459,7 @@ impl App {
             .unwrap_or_else(|| self.kind_plural.clone());
         let target = PreviewTarget::from_object(&row_plural, row_kind.as_ref(), &obj);
         let mode = self.preview.mode;
+        let is_helm = matches!(self.kind_plural.as_str(), "helm" | "helmhistory");
 
         if self.preview.target.as_ref() == Some(&target) && self.preview.fetched_mode == Some(mode)
         {
@@ -472,6 +473,15 @@ impl App {
             .is_some_and(|prev| prev.same_object(&target))
             && self.preview.fetched_mode == Some(mode);
 
+        // Async modes (Describe / Events / Explain) keep the already-fetched or
+        // in-flight result when only `resourceVersion` bumps on the same object,
+        // avoiding watch-driven refetch churn on busy clusters. YAML (and
+        // synchronous Helm decodes) re-render immediately from memory.
+        if same_object && !is_helm && mode != PreviewMode::Yaml {
+            self.preview.target = Some(target);
+            return;
+        }
+
         self.cancel_preview_fetch();
         self.preview.target = Some(target.clone());
         self.preview.fetched_mode = Some(mode);
@@ -482,7 +492,7 @@ impl App {
         };
 
         // Helm storage Secrets are decoded synchronously in-memory.
-        if matches!(self.kind_plural.as_str(), "helm" | "helmhistory") {
+        if is_helm {
             self.render_helm_preview(&obj, mode, same_object);
             return;
         }
@@ -494,7 +504,7 @@ impl App {
                 self.preview.set_doc_lines(lines, same_object);
             }
             PreviewMode::Describe | PreviewMode::Events | PreviewMode::Explain => {
-                self.schedule_async_preview(target, row_kind, obj, mode, same_object);
+                self.schedule_async_preview(target, row_kind, obj, mode);
             }
         }
     }
@@ -583,7 +593,6 @@ impl App {
         row_kind: Option<Kind>,
         obj: DynamicObject,
         mode: PreviewMode,
-        same_object: bool,
     ) {
         self.cancel_preview_fetch();
         self.preview.fetched_mode = Some(mode);
@@ -594,17 +603,15 @@ impl App {
         let tx = self.tx.clone();
 
         self.preview.loading = true;
-        if !same_object {
-            let placeholder = match mode {
-                PreviewMode::Describe => "loading describe…",
-                PreviewMode::Events => "loading events…",
-                PreviewMode::Explain => "gathering explain evidence…",
-                PreviewMode::Yaml => "",
-            }
-            .to_string();
-            self.preview.body = PreviewBody::Loading(placeholder.clone());
-            self.preview.set_doc_lines(vec![placeholder], false);
+        let placeholder = match mode {
+            PreviewMode::Describe => "loading describe…",
+            PreviewMode::Events => "loading events…",
+            PreviewMode::Explain => "gathering explain evidence…",
+            PreviewMode::Yaml => "",
         }
+        .to_string();
+        self.preview.body = PreviewBody::Loading(placeholder.clone());
+        self.preview.set_doc_lines(vec![placeholder], false);
 
         #[cfg(test)]
         if let Some(fetcher) = self.preview.fetcher.clone() {

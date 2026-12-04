@@ -1758,11 +1758,16 @@ async fn preview_renders_explain_severity_events_and_scroll_indicator() {
     assert!(text.contains("[Explain]"), "{text}");
     assert!(text.contains("OOMKilled container"), "{text}");
 
-    // Verify Critical finding renders in red.
+    // Verify Critical finding renders in red, matching by cell column rather
+    // than UTF-8 byte offset so multi-byte box-drawing borders cannot shift x.
+    let needle: Vec<String> = "OOMKilled".chars().map(|c| c.to_string()).collect();
     let mut found_red = false;
     for y in 0..buf.area.height {
-        let row: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
-        if let Some(col) = row.find("OOMKilled") {
+        let cells: Vec<&str> = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
+        if let Some(col) = cells
+            .windows(needle.len())
+            .position(|win| win.iter().zip(&needle).all(|(cell, ch)| *cell == ch))
+        {
             assert_eq!(buf[(col as u16, y)].fg, theme::red());
             found_red = true;
         }
