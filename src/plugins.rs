@@ -1004,8 +1004,17 @@ async fn read_limited(
     }
 }
 
+const PLUGIN_FORWARD_READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
 async fn forward(
     spec: &Forward,
+) -> std::io::Result<(u16, Option<crate::k8s::portforward::PortForwardHandle>)> {
+    forward_with_timeout(spec, PLUGIN_FORWARD_READY_TIMEOUT).await
+}
+
+async fn forward_with_timeout(
+    spec: &Forward,
+    ready_timeout: std::time::Duration,
 ) -> std::io::Result<(u16, Option<crate::k8s::portforward::PortForwardHandle>)> {
     if let Some(port) = spec.local {
         return Ok((port, None));
@@ -1030,7 +1039,7 @@ async fn forward(
         crate::k8s::portforward::ForwardTiming::default(),
         None,
     )?;
-    if let Err(detail) = handle.wait_until_ready().await {
+    if let Err(detail) = handle.wait_until_ready(ready_timeout).await {
         drop(handle);
         return Err(std::io::Error::other(if detail.is_empty() {
             "port-forward failed before becoming ready".to_string()
@@ -2110,13 +2119,16 @@ default = "false"
         .unwrap();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
 
-        let err = forward(&Forward {
-            backend: failing_backend,
-            namespace: "default".into(),
-            target: "pod/missing".into(),
-            remote: 80,
-            local: None,
-        })
+        let err = forward_with_timeout(
+            &Forward {
+                backend: failing_backend,
+                namespace: "default".into(),
+                target: "pod/missing".into(),
+                remote: 80,
+                local: None,
+            },
+            std::time::Duration::from_millis(80),
+        )
         .await
         .err()
         .unwrap();

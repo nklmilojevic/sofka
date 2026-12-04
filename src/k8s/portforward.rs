@@ -2,8 +2,9 @@
 //! target re-resolution and reconnect.
 //!
 //! Each forward owns one or more local TCP listeners (kept bound across
-//! reconnects so callers do not lose the port while a rollout swaps pods) and
-//! a supervisor task that:
+//! reconnects and recoverable API errors until the forward is explicitly
+//! stopped or dropped, so callers never lose their local port during a
+//! rollout or credential refresh) and a supervisor task that:
 //! - resolves Pods, Services (via `EndpointSlice`, `Endpoints`, or selector),
 //!   and workloads (`Deployment`, `StatefulSet`, `DaemonSet`, `ReplicaSet`),
 //!   including `Service.spec.ports[].targetPort` and named container ports;
@@ -28,7 +29,7 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelector;
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 use kube::Client;
 use kube::api::{Api, ListParams};
-use tokio::io::{AsyncRead, AsyncWrite, copy_bidirectional};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
@@ -1155,21 +1156,43 @@ impl PortForwardHandle {
         }
     }
 
-    /// Wait until this forward reaches `Active` or fails before becoming ready.
-    /// Used by managed plugin forwards so the adapter only launches once the
-    /// tunnel is ready.
-    pub async fn wait_until_ready(&self) -> Result<(), String> {
+    /// Wait until this forward reaches `Active` or fails with a terminal
+    /// `ForwardState::Error` (or task shutdown), up to `timeout`.
+    ///
+    /// Transient `ForwardState::Reconnecting` states keep waiting instead of
+    /// failing on the first attempt; if `timeout` elapses first, the error
+    /// includes the latest reconnect reason.
+    pub async fn wait_until_ready(&self, timeout: Duration) -> Result<(), String> {
         let mut rx = self.state.clone();
+        let mut last_reason: Option<String> = None;
+        let deadline = tokio::time::sleep(timeout);
+        tokio::pin!(deadline);
         loop {
             let current = rx.borrow_and_update().clone();
             match current {
                 ForwardState::Active { .. } => return Ok(()),
                 ForwardState::Error(msg) => return Err(msg),
-                ForwardState::Reconnecting { reason, .. } => return Err(reason),
-                ForwardState::Connecting => {
-                    if rx.changed().await.is_err() {
-                        return Err("port-forward task stopped before becoming ready".into());
+                ForwardState::Reconnecting { reason, .. } => {
+                    if !reason.is_empty() {
+                        last_reason = Some(reason);
                     }
+                }
+                ForwardState::Connecting => {}
+            }
+            tokio::select! {
+                biased;
+                changed = rx.changed() => {
+                    if changed.is_err() {
+                        return Err(last_reason.unwrap_or_else(|| {
+                            "port-forward task stopped before becoming ready".into()
+                        }));
+                    }
+                }
+                _ = &mut deadline => {
+                    return Err(match last_reason {
+                        Some(reason) => format!("timed out waiting for port-forward: {reason}"),
+                        None => "timed out waiting for port-forward to become ready".into(),
+                    });
                 }
             }
         }
@@ -1313,17 +1336,23 @@ async fn run_supervisor(mut cfg: SupervisorConfig) {
     let mut backoff = cfg.timing.initial_backoff;
     let mut attempt: u32 = 0;
     let mut suspended = false;
-    let mut fatal = false;
+    let mut in_error = false;
     let mut next_resolve_at = Instant::now();
     let mut next_health_at = Instant::now() + cfg.timing.health_interval;
 
+    // Invariant: bound `cfg.listeners` stay open for the entire supervisor
+    // lifetime and are only dropped on explicit shutdown (`shutdown_rx`).
+    // Entering `in_error` (e.g. a 403 during a rollout or before exec
+    // credential renewal) keeps the local port reserved so a subsequent
+    // `ControlMsg::Resume` recovers onto the same port without losing it.
     loop {
         if *cfg.shutdown_rx.borrow() {
             break;
         }
 
-        // Phase 1: Suspended or Fatal error — wait for shutdown or Resume.
-        if suspended || fatal {
+        // Phase 1: Suspended or Error — keep listeners bound and wait for
+        // shutdown or Resume (e.g. `fg`, sleep wake, or credential renewal).
+        if suspended || in_error {
             tokio::select! {
                 biased;
                 _ = cfg.shutdown_rx.changed() => {
@@ -1335,19 +1364,27 @@ async fn run_supervisor(mut cfg: SupervisorConfig) {
                     match ctrl {
                         ControlMsg::Suspend => {
                             suspended = true;
+                            bump_cancel(&conn_cancel_tx);
                         }
                         ControlMsg::Resume => {
                             suspended = false;
-                            if !fatal {
-                                current = None;
-                                avoid_pod = None;
-                                backoff = cfg.timing.initial_backoff;
-                                attempt = 0;
-                                next_resolve_at = Instant::now();
-                                let _ = endpoint_tx.send(None);
-                                bump_cancel(&conn_cancel_tx);
-                            }
+                            in_error = false;
+                            current = None;
+                            avoid_pod = None;
+                            backoff = cfg.timing.initial_backoff;
+                            attempt = 0;
+                            next_resolve_at = Instant::now();
+                            let _ = endpoint_tx.send(None);
+                            bump_cancel(&conn_cancel_tx);
                         }
+                    }
+                }
+                // Drain incoming connections while parked in `in_error` so
+                // callers fail fast instead of hanging in the listen queue.
+                accepted = accept_any(&cfg.listeners), if in_error && !suspended && !cfg.listeners.is_empty() => {
+                    match accepted {
+                        Ok((stream, _)) => drop(stream),
+                        Err(_) => tokio::time::sleep(ACCEPT_ERROR_PAUSE).await,
                     }
                 }
                 Some(_) = connections.join_next(), if !connections.is_empty() => {}
@@ -1531,9 +1568,9 @@ async fn run_supervisor(mut cfg: SupervisorConfig) {
                     backoff = backoff.saturating_mul(2).min(cfg.timing.max_backoff);
                 }
                 Err(ResolveError::Fatal(reason)) => {
-                    fatal = true;
+                    in_error = true;
                     let _ = endpoint_tx.send(None);
-                    cfg.listeners.clear();
+                    bump_cancel(&conn_cancel_tx);
                     publish_state(
                         &cfg.state_tx,
                         &cfg.on_state_change,
@@ -1731,10 +1768,10 @@ async fn run_supervisor(mut cfg: SupervisorConfig) {
                         next_resolve_at = Instant::now();
                     }
                     Err(ResolveError::Fatal(reason)) => {
-                        fatal = true;
+                        in_error = true;
                         current = None;
                         let _ = endpoint_tx.send(None);
-                        cfg.listeners.clear();
+                        bump_cancel(&conn_cancel_tx);
                         publish_state(
                             &cfg.state_tx,
                             &cfg.on_state_change,
@@ -1812,7 +1849,7 @@ fn spawn_connection(
 
 #[allow(clippy::too_many_arguments)]
 async fn handle_connection(
-    mut local: TcpStream,
+    local: TcpStream,
     backend: Arc<dyn PortForwardBackend>,
     namespace: String,
     mut endpoint_rx: watch::Receiver<Option<ResolvedEndpoint>>,
@@ -1885,58 +1922,170 @@ async fn handle_connection(
     };
 
     let err_rx = upstream.error.take();
-    let err_fut = async move {
-        match err_rx {
-            Some(rx) => rx.await.ok(),
-            None => std::future::pending::<Option<String>>().await,
-        }
-    };
-    tokio::pin!(err_fut);
+    let UpstreamStream {
+        io: upstream_io,
+        mut driver,
+        ..
+    } = upstream;
 
     let mut proxy_error: Option<String> = None;
     let mut cancelled = false;
-    tokio::select! {
-        biased;
-        _ = wait_shutdown(&mut shutdown_rx) => {
-            cancelled = true;
-        }
-        _ = wait_cancel_bump(&mut conn_cancel_rx, initial_cancel) => {
-            cancelled = true;
-        }
-        err = &mut err_fut => {
-            if let Some(msg) = err {
-                proxy_error = Some(msg);
+    {
+        let err_fut = async move {
+            match err_rx {
+                Some(rx) => rx.await.ok(),
+                None => std::future::pending::<Option<String>>().await,
             }
-        }
-        res = copy_bidirectional(&mut local, &mut upstream.io) => {
-            if let Err(e) = res {
-                // Only treat unexpected broken-pipe/reset errors on the
-                // upstream side as potential pod failures; normal EOF is fine.
-                if !matches!(
-                    e.kind(),
-                    std::io::ErrorKind::NotConnected
-                        | std::io::ErrorKind::ConnectionAborted
-                        | std::io::ErrorKind::UnexpectedEof
-                ) {
-                    proxy_error = Some(sanitize_reason(&e.to_string()));
+        };
+        let proxy_fut = proxy_bidirectional(local, upstream_io);
+        tokio::pin!(err_fut);
+        tokio::pin!(proxy_fut);
+
+        tokio::select! {
+            biased;
+            _ = wait_shutdown(&mut shutdown_rx) => {
+                cancelled = true;
+            }
+            _ = wait_cancel_bump(&mut conn_cancel_rx, initial_cancel) => {
+                cancelled = true;
+            }
+            err = &mut err_fut => {
+                if let Some(msg) = err {
+                    proxy_error = Some(msg);
+                }
+            }
+            outcome = &mut proxy_fut => {
+                if let ProxyOutcome::UpstreamError(msg) = outcome {
+                    proxy_error = Some(msg);
                 }
             }
         }
+        // `proxy_fut` (and the split upstream duplex halves) drop here before
+        // `pf.join()` so `kube::api::Portforwarder::to_pod_loop` sees EOF.
     }
 
     if let Some(err) = proxy_error {
         let _ = failure_tx.send((active_ep.pod_name, err));
     }
 
-    // Close the duplex side first so `kube::api::Portforwarder` sees EOF on
-    // `to_pod_loop`, then give the WebSocket driver a brief grace period to
-    // finish cleanly unless we were cancelled.
-    let UpstreamStream { io, mut driver, .. } = upstream;
-    drop(io);
     if !cancelled && let Some(pf) = driver.take_kube() {
         let _ = tokio::time::timeout(UPSTREAM_JOIN_GRACE, pf.join()).await;
     }
     // Otherwise `driver` drops here and `UpstreamDriver::drop` calls `pf.abort()`.
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ProxyOutcome {
+    /// Clean EOF or local-side disconnect/reset — never indicates a pod failure.
+    Closed,
+    /// I/O error originating on the upstream pod stream.
+    UpstreamError(String),
+}
+
+enum ProxySideError {
+    Local,
+    Upstream(std::io::Error),
+}
+
+async fn copy_half<R, W>(
+    mut reader: R,
+    mut writer: W,
+    reader_is_upstream: bool,
+) -> Result<(), ProxySideError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let n = match reader.read(&mut buf).await {
+            Ok(0) => {
+                if reader_is_upstream {
+                    let _ = writer.shutdown().await;
+                } else if let Err(e) = writer.shutdown().await {
+                    return Err(ProxySideError::Upstream(e));
+                }
+                return Ok(());
+            }
+            Ok(n) => n,
+            Err(e) => {
+                return Err(if reader_is_upstream {
+                    ProxySideError::Upstream(e)
+                } else {
+                    ProxySideError::Local
+                });
+            }
+        };
+        if let Err(e) = writer.write_all(&buf[..n]).await {
+            return Err(if reader_is_upstream {
+                ProxySideError::Local
+            } else {
+                ProxySideError::Upstream(e)
+            });
+        }
+    }
+}
+
+/// Copy bytes bidirectionally between `local` and `upstream` while tracking
+/// which side produced any I/O error. Local client resets or broken pipes
+/// close the connection cleanly without triggering pod failover.
+async fn proxy_bidirectional<L, U>(local: L, upstream: U) -> ProxyOutcome
+where
+    L: AsyncRead + AsyncWrite + Unpin,
+    U: AsyncRead + AsyncWrite + Unpin,
+{
+    let (local_r, local_w) = tokio::io::split(local);
+    let (upstream_r, upstream_w) = tokio::io::split(upstream);
+
+    let c2s = copy_half(local_r, upstream_w, false);
+    let s2c = copy_half(upstream_r, local_w, true);
+    tokio::pin!(c2s);
+    tokio::pin!(s2c);
+
+    let mut c2s_done = false;
+    let mut s2c_done = false;
+
+    while !c2s_done || !s2c_done {
+        tokio::select! {
+            res = &mut c2s, if !c2s_done => {
+                c2s_done = true;
+                match res {
+                    Ok(()) | Err(ProxySideError::Local) => {
+                        if res.is_err() {
+                            return ProxyOutcome::Closed;
+                        }
+                    }
+                    Err(ProxySideError::Upstream(e)) => {
+                        // If upstream already closed cleanly with EOF, a late
+                        // client write hitting BrokenPipe is normal teardown.
+                        if s2c_done
+                            && matches!(
+                                e.kind(),
+                                std::io::ErrorKind::BrokenPipe
+                                    | std::io::ErrorKind::NotConnected
+                                    | std::io::ErrorKind::ConnectionReset
+                            )
+                        {
+                            return ProxyOutcome::Closed;
+                        }
+                        return ProxyOutcome::UpstreamError(sanitize_reason(&e.to_string()));
+                    }
+                }
+            }
+            res = &mut s2c, if !s2c_done => {
+                s2c_done = true;
+                match res {
+                    Ok(()) => {}
+                    Err(ProxySideError::Local) => return ProxyOutcome::Closed,
+                    Err(ProxySideError::Upstream(e)) => {
+                        return ProxyOutcome::UpstreamError(sanitize_reason(&e.to_string()));
+                    }
+                }
+            }
+        }
+    }
+
+    ProxyOutcome::Closed
 }
 
 async fn open_upstream_raced(
@@ -2725,12 +2874,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fatal_error_surfaces_error_state_and_releases_listener() {
-        let backend = MockBackend::new(Err(ResolveError::Fatal("forbidden: 403".into())));
-        let handle = start(
-            backend,
+    async fn fatal_error_keeps_listener_bound_and_recovers_on_resume() {
+        let backend = MockBackend::new(Ok(ResolvedEndpoint {
+            pod_name: "api-v1".into(),
+            pod_uid: Some("uid-1".into()),
+            container_port: 8080,
+        }));
+        let mut handle = start(
+            Arc::clone(&backend) as Arc<dyn PortForwardBackend>,
             "default".into(),
-            ForwardTarget::Pod("secret".into()),
+            ForwardTarget::Service("api".into()),
             PortSpec {
                 local_port: 0,
                 remote_port: RemotePort::Number(80),
@@ -2741,12 +2894,221 @@ mod tests {
         )
         .unwrap();
 
+        wait_state(&handle, ForwardState::is_active).await;
+        let port = handle.local_port();
+        assert_eq!(roundtrip(port, b"before").await, "api-v1:8080:before");
+
+        // Simulate a 403 Forbidden during a rollout / credential expiry.
+        backend.set_healthy(false);
+        backend.set_endpoint(Err(ResolveError::Fatal("forbidden: 403".into())));
         let st = wait_state(&handle, ForwardState::is_error).await;
         assert_eq!(st, ForwardState::Error("forbidden: 403".into()));
 
-        // Listener was released so the local port can be bound again.
-        let port = handle.local_port();
+        // Local listener MUST remain bound while parked in Error so the port
+        // cannot be stolen by another process during rollout or token refresh.
+        assert!(
+            std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_err(),
+            "local listener must stay bound on Fatal resolve error"
+        );
+        // Incoming connections fail fast (immediate EOF) instead of hanging.
+        let mut conn = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+            .await
+            .expect("listener still accepts while parked in Error");
+        let mut buf = Vec::new();
+        tokio::time::timeout(Duration::from_secs(1), conn.read_to_end(&mut buf))
+            .await
+            .expect("connection should close promptly while in Error")
+            .unwrap();
+        assert!(buf.is_empty());
+
+        // Credential renewal / Resume recovers onto the new pod on the SAME port.
+        backend.set_healthy(true);
+        backend.set_endpoint(Ok(ResolvedEndpoint {
+            pod_name: "api-v2".into(),
+            pod_uid: Some("uid-2".into()),
+            container_port: 8080,
+        }));
+        handle.resume();
+        wait_state(
+            &handle,
+            |s| matches!(s, ForwardState::Active { pod, .. } if pod == "api-v2"),
+        )
+        .await;
+        assert_eq!(roundtrip(port, b"recovered").await, "api-v2:8080:recovered");
+
+        // Stopping releases the listener cleanly.
+        handle.stop();
+        tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok());
+    }
+
+    #[tokio::test]
+    async fn local_client_reset_does_not_trigger_failover() {
+        use std::task::{Context, Poll};
+
+        struct FailReadStream(std::io::ErrorKind);
+        impl AsyncRead for FailReadStream {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Err(std::io::Error::new(self.0, "simulated reset")))
+            }
+        }
+        impl AsyncWrite for FailReadStream {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        // 1. Direct proxy_bidirectional check: local reset -> Closed (not UpstreamError).
+        let (upstream_a, _upstream_b) = tokio::io::duplex(1024);
+        let outcome = proxy_bidirectional(
+            FailReadStream(std::io::ErrorKind::ConnectionReset),
+            upstream_a,
+        )
+        .await;
+        assert_eq!(outcome, ProxyOutcome::Closed);
+
+        // 2. Direct proxy_bidirectional check: upstream reset -> UpstreamError.
+        let (local_a, _local_b) = tokio::io::duplex(1024);
+        let outcome =
+            proxy_bidirectional(local_a, FailReadStream(std::io::ErrorKind::ConnectionReset)).await;
+        assert!(matches!(outcome, ProxyOutcome::UpstreamError(_)));
+
+        // 3. End-to-end supervisor check: abrupt local disconnect with unread
+        //    response bytes leaves the forward Active on the same pod with zero
+        //    re-resolves.
+        let backend = MockBackend::new(Ok(ResolvedEndpoint {
+            pod_name: "web-0".into(),
+            pod_uid: Some("uid-1".into()),
+            container_port: 8080,
+        }));
+        let handle = start(
+            Arc::clone(&backend) as Arc<dyn PortForwardBackend>,
+            "default".into(),
+            ForwardTarget::Service("web".into()),
+            PortSpec {
+                local_port: 0,
+                remote_port: RemotePort::Number(80),
+            },
+            BindMode::Ipv4Only,
+            ForwardTiming {
+                initial_backoff: Duration::from_millis(15),
+                max_backoff: Duration::from_millis(60),
+                health_interval: Duration::from_secs(60),
+                connect_grace: Duration::from_secs(2),
+            },
+            None,
+        )
+        .unwrap();
+
+        wait_state(&handle, ForwardState::is_active).await;
+        let port = handle.local_port();
+        assert_eq!(backend.resolve_calls.load(Ordering::SeqCst), 1);
+
+        // Trigger abrupt local disconnect while echoed bytes are in flight.
+        for _ in 0..3 {
+            let mut conn = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+                .await
+                .unwrap();
+            conn.write_all(&vec![b'x'; 2048]).await.unwrap();
+            drop(conn);
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        assert_eq!(
+            handle.state(),
+            ForwardState::Active {
+                pod: "web-0".into(),
+                remote_port: 8080,
+            }
+        );
+        assert_eq!(
+            backend.resolve_calls.load(Ordering::SeqCst),
+            1,
+            "local disconnect must not trigger pod failover"
+        );
+        assert_eq!(
+            roundtrip(port, b"still-here").await,
+            "web-0:8080:still-here"
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_until_ready_survives_reconnecting_and_reports_reason_on_timeout() {
+        // 1. Starts with a transient retryable error -> enters Reconnecting ->
+        //    becomes Ready -> wait_until_ready succeeds.
+        let backend = MockBackend::new(Err(ResolveError::Retryable(
+            "no ready pods for svc/api".into(),
+        )));
+        let handle = start(
+            Arc::clone(&backend) as Arc<dyn PortForwardBackend>,
+            "default".into(),
+            ForwardTarget::Service("api".into()),
+            PortSpec {
+                local_port: 0,
+                remote_port: RemotePort::Number(80),
+            },
+            BindMode::Ipv4Only,
+            fast_timing(),
+            None,
+        )
+        .unwrap();
+
+        wait_state(&handle, |s| matches!(s, ForwardState::Reconnecting { .. })).await;
+        let backend_bg = Arc::clone(&backend);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            backend_bg.set_endpoint(Ok(ResolvedEndpoint {
+                pod_name: "api-0".into(),
+                pod_uid: Some("uid-1".into()),
+                container_port: 8080,
+            }));
+        });
+        handle
+            .wait_until_ready(Duration::from_secs(2))
+            .await
+            .expect("wait_until_ready should succeed once pod becomes Ready");
+
+        // 2. Stays in Reconnecting past timeout -> error includes the last reason.
+        let stuck = MockBackend::new(Err(ResolveError::Retryable("waiting for rollout".into())));
+        let stuck_handle = start(
+            stuck,
+            "default".into(),
+            ForwardTarget::Service("api".into()),
+            PortSpec {
+                local_port: 0,
+                remote_port: RemotePort::Number(80),
+            },
+            BindMode::Ipv4Only,
+            fast_timing(),
+            None,
+        )
+        .unwrap();
+        let err = stuck_handle
+            .wait_until_ready(Duration::from_millis(60))
+            .await
+            .unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+        assert!(err.contains("waiting for rollout"), "{err}");
     }
 
     #[tokio::test]
