@@ -282,7 +282,17 @@ fn restore(terminal: &mut ratatui::DefaultTerminal, captured: bool) {
     if captured {
         let _ = crossterm::execute!(io::stdout(), EnableMouseCapture);
     }
-    let _ = terminal.clear();
+    let _ = reset_screen(terminal);
+}
+
+/// Invalidate the fullscreen viewport without querying the terminal cursor.
+pub(crate) fn reset_screen<B: ratatui::backend::Backend>(
+    terminal: &mut ratatui::Terminal<B>,
+) -> Result<(), B::Error> {
+    // `clear()` queries the cursor before invalidating the back buffer. A
+    // missing cursor reply would leave unchanged cells invisible after resume.
+    let area = terminal.get_frame().area();
+    terminal.resize(area)
 }
 
 const ERROR_LIMIT: usize = 16 * 1024;

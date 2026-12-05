@@ -2,6 +2,94 @@ use super::*;
 use crossterm::event::{KeyEventKind, KeyEventState};
 
 #[tokio::test]
+async fn editor_return_redraws_the_whole_screen_without_a_cursor_reply() {
+    use ratatui::backend::{Backend, ClearType, TestBackend, WindowSize};
+    use ratatui::buffer::Cell;
+    use ratatui::layout::{Position, Size};
+    use std::io;
+
+    struct NoCursorReply(TestBackend);
+
+    impl Backend for NoCursorReply {
+        type Error = io::Error;
+
+        fn draw<'a, I>(&mut self, content: I) -> io::Result<()>
+        where
+            I: Iterator<Item = (u16, u16, &'a Cell)>,
+        {
+            self.0.draw(content).unwrap();
+            Ok(())
+        }
+
+        fn hide_cursor(&mut self) -> io::Result<()> {
+            self.0.hide_cursor().unwrap();
+            Ok(())
+        }
+
+        fn show_cursor(&mut self) -> io::Result<()> {
+            self.0.show_cursor().unwrap();
+            Ok(())
+        }
+
+        fn get_cursor_position(&mut self) -> io::Result<Position> {
+            Err(io::Error::new(io::ErrorKind::TimedOut, "no cursor reply"))
+        }
+
+        fn set_cursor_position<P: Into<Position>>(&mut self, position: P) -> io::Result<()> {
+            self.0.set_cursor_position(position).unwrap();
+            Ok(())
+        }
+
+        fn clear(&mut self) -> io::Result<()> {
+            self.0.clear().unwrap();
+            Ok(())
+        }
+
+        fn clear_region(&mut self, clear_type: ClearType) -> io::Result<()> {
+            self.0.clear_region(clear_type).unwrap();
+            Ok(())
+        }
+
+        fn size(&self) -> io::Result<Size> {
+            Ok(self.0.size().unwrap())
+        }
+
+        fn window_size(&mut self) -> io::Result<WindowSize> {
+            Ok(self.0.window_size().unwrap())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let (mut app, _rx) = app_with_pod();
+    let mut terminal = ratatui::Terminal::new(NoCursorReply(TestBackend::new(100, 30))).unwrap();
+    terminal
+        .draw(|frame| crate::ui::draw(frame, &mut app))
+        .unwrap();
+
+    for (width, height) in [(100, 30), (80, 24)] {
+        let path = open_table_yaml_editor(&mut app);
+        terminal.backend_mut().0.resize(width, height);
+        terminal.backend_mut().clear().unwrap();
+        close_yaml_editor(&mut app, &path, "");
+        assert_eq!(app.mode, Mode::Table);
+
+        let mut expected = ratatui::Terminal::new(TestBackend::new(width, height)).unwrap();
+        expected
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+
+        crate::terminal::reset_screen(&mut terminal).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        assert_eq!(terminal.backend().0.buffer(), expected.backend().buffer());
+    }
+}
+
+#[tokio::test]
 async fn repeat_key_events_scroll_the_table_through_handle_key() {
     let (mut app, _rx) = test_app();
     app.switch_kind("pods");
