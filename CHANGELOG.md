@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.42.1 - 2026-12-05
+
+This release fixes a blank screen problem. sofka now redraws the full screen when you return from an external editor.
+
+### Fixes
+
+- sofka now redraws the full screen after you exit an external editor. Before, headers and rows could stay blank.
+
 ## v0.42.0 - 2026-12-04
 
 This release adds more `Explain` coverage, a Grafana Loki log source, cross-context `:diff`, and a built-in YAML editor. It also adds an optional live preview pane for wide terminals.
