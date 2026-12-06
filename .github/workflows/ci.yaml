@@ -104,7 +104,7 @@ jobs:
       - name: Install coverage tool
         uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
         with:
-          tool: cargo-llvm-cov@0.9.3
+          tool: cargo-llvm-cov@0.9.4
 
       - name: Generate coverage report
         run: cargo llvm-cov --locked --html
