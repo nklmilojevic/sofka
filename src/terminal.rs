@@ -166,13 +166,11 @@ struct ReaderWaitState {
 }
 
 struct ReaderTaskWaker {
-    shared: std::sync::Arc<(std::sync::Mutex<ReaderWaitState>, std::sync::Condvar)>,
+    shared: SharedReaderWait,
 }
 
 impl ReaderTaskWaker {
-    fn new(
-        shared: std::sync::Arc<(std::sync::Mutex<ReaderWaitState>, std::sync::Condvar)>,
-    ) -> std::sync::Arc<Self> {
+    fn new(shared: SharedReaderWait) -> std::sync::Arc<Self> {
         {
             let mut state = shared
                 .0
@@ -223,9 +221,23 @@ impl Drop for ReaderTaskWaker {
     }
 }
 
+const EVENT_READER_STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+type SharedReaderWait = std::sync::Arc<(std::sync::Mutex<ReaderWaitState>, std::sync::Condvar)>;
+
+fn new_reader_shared() -> SharedReaderWait {
+    std::sync::Arc::new((
+        std::sync::Mutex::new(ReaderWaitState {
+            active: 0,
+            inner: std::task::Waker::noop().clone(),
+        }),
+        std::sync::Condvar::new(),
+    ))
+}
+
 pub struct EventReader {
     stream: Option<crossterm::event::EventStream>,
-    shared: std::sync::Arc<(std::sync::Mutex<ReaderWaitState>, std::sync::Condvar)>,
+    shared: SharedReaderWait,
 }
 
 impl Default for EventReader {
@@ -238,41 +250,40 @@ impl EventReader {
     pub fn new() -> Self {
         Self {
             stream: Some(crossterm::event::EventStream::new()),
-            shared: std::sync::Arc::new((
-                std::sync::Mutex::new(ReaderWaitState {
-                    active: 0,
-                    inner: std::task::Waker::noop().clone(),
-                }),
-                std::sync::Condvar::new(),
-            )),
+            shared: new_reader_shared(),
         }
     }
 
     pub fn stop(&mut self) {
+        self.stop_with_timeout(EVENT_READER_STOP_TIMEOUT);
+    }
+
+    fn stop_with_timeout(&mut self, timeout: std::time::Duration) {
         // `crossterm::event::EventStream::drop` always fires the global reader
         // waker without joining its thread; on edge-triggered `mio` (`kqueue` /
         // `epoll`), a stray wake delivered alongside `TTY_TOKEN` makes
         // crossterm return `Interrupted` before reading the TTY and lose that
         // readiness edge. Only drop `EventStream` while its background task
-        // holds our waker, and wait for that task to consume the wake and exit
-        // `poll_internal`.
-        let mut state = self
-            .shared
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.active == 0 {
-            return;
-        }
-        state.inner = std::task::Waker::noop().clone();
-        self.stream.take();
-        while state.active > 0 {
-            state = self
+        // holds our waker, and wait (bounded) for that task to consume the
+        // wake and exit `poll_internal`.
+        {
+            let mut state = self
+                .shared
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.active == 0 {
+                return;
+            }
+            state.inner = std::task::Waker::noop().clone();
+            self.stream.take();
+            let _ = self
                 .shared
                 .1
-                .wait(state)
+                .wait_timeout_while(state, timeout, |s| s.active > 0)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
+        self.shared = new_reader_shared();
     }
 }
 
@@ -550,3 +561,40 @@ impl Drop for SignalGuard {
 
 #[cfg(all(test, unix))]
 mod tests;
+
+#[cfg(test)]
+mod reader_tests {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use super::{EventReader, ReaderTaskWaker, new_reader_shared};
+
+    #[test]
+    fn stop_unblocks_after_timeout_and_resets_shared_state() {
+        let mut reader = EventReader {
+            stream: None,
+            shared: new_reader_shared(),
+        };
+        let old_shared = Arc::clone(&reader.shared);
+        let leaked_waker = ReaderTaskWaker::new(Arc::clone(&old_shared));
+
+        let start = Instant::now();
+        reader.stop_with_timeout(Duration::from_millis(40));
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "stop did not unblock within timeout"
+        );
+        assert!(!Arc::ptr_eq(&reader.shared, &old_shared));
+        assert_eq!(old_shared.0.lock().unwrap().active, 1);
+        assert_eq!(reader.shared.0.lock().unwrap().active, 0);
+
+        let second_start = Instant::now();
+        reader.stop_with_timeout(Duration::from_secs(5));
+        assert!(
+            second_start.elapsed() < Duration::from_secs(1),
+            "subsequent stop should not wait on leaked waker from an earlier stream"
+        );
+        drop(leaked_waker);
+        assert_eq!(old_shared.0.lock().unwrap().active, 0);
+    }
+}
