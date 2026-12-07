@@ -1,44 +1,33 @@
-//! Repairs cursor-key escape sequences split at a read boundary.
-//!
-//! While mouse capture is released — document and log views release it so
-//! click-drag uses the terminal's native text selection (#133) — terminals
-//! translate the wheel into cursor-key escape sequences in the alternate
-//! screen ("alternate scroll"): `ESC [ A`/`ESC [ B`, or `ESC O A`/`ESC O B`
-//! in application cursor mode.
-//!
-//! Under a fast scroll burst a read can end exactly on the `ESC` byte. With
-//! nothing else buffered the parser has to commit, so it reports a bare `Esc`
-//! and then re-starts on the tail, which no longer looks like a sequence and
-//! comes through as plain `[` and `B` characters. In the log view that stray
-//! `Esc` closed the view and the tail then hit table bindings, landing on some
-//! unrelated resource (#152).
-//!
-//! [`Repair`] puts the sequence back together: an `Esc` is held back for one
-//! event (or a few milliseconds — see [`Repair::TIMEOUT`]), and if the
-//! introducer and a final letter follow, the three are turned back into the
-//! cursor key they came from.
+// Repairs cursor-key escape sequences split at a read boundary.
+//
+// While mouse capture is released — document and log views release it so
+// click-drag uses the terminal's native text selection (#133) — terminals
+// translate the wheel into cursor-key escape sequences in the alternate
+// screen ("alternate scroll"): `ESC [ A`/`ESC [ B`, or `ESC O A`/`ESC O B`
+// in application cursor mode.
+//
+// Under a fast scroll burst a read can end exactly on the `ESC` byte. With
+// nothing else buffered the parser has to commit, so it reports a bare `Esc`
+// and then re-starts on the tail, which no longer looks like a sequence and
+// comes through as plain `[` and `B` characters. In the log view that stray
+// `Esc` closed the view and the tail then hit table bindings, landing on some
+// unrelated resource (#152).
+//
+// [`Repair`] puts the sequence back together: an `Esc` is held back for one
+// event (or a few milliseconds — see [`Repair::TIMEOUT`]), and if the
+// introducer and a final letter follow, the three are turned back into the
+// cursor key they came from.
 
 use std::time::Duration;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-/// What the repair has consumed so far and is waiting to interpret.
 enum State {
-    /// Nothing held: keys pass straight through.
     Idle,
-    /// A bare `Esc` is held, waiting to see whether a sequence follows it.
     Esc(KeyEvent),
-    /// `Esc` plus the `[` or `O` introducer key that followed it; the next
-    /// letter finishes the sequence.
     Intro(KeyEvent, KeyEvent),
 }
 
-/// Escape-sequence reassembly for one input stream.
-///
-/// Feed every key press through [`push`](Self::push) and dispatch whatever it
-/// returns. When [`pending`](Self::pending) is true the caller must call
-/// [`flush`](Self::flush) after [`TIMEOUT`](Self::TIMEOUT) so a real `Esc`
-/// press is not held forever waiting for a sequence that will never arrive.
 pub struct Repair {
     state: State,
 }
@@ -50,20 +39,13 @@ impl Default for Repair {
 }
 
 impl Repair {
-    /// How long a held `Esc` may wait for the rest of a sequence. Split reads
-    /// arrive back-to-back, so this only has to outlast one poll — short
-    /// enough that a real `Esc` press still feels instant.
     pub const TIMEOUT: Duration = Duration::from_millis(15);
 
-    /// Whether an `Esc` is currently held back and needs a timeout flush.
     pub fn pending(&self) -> bool {
         !matches!(self.state, State::Idle)
     }
 
-    /// Feed one key press; returns the keys to dispatch, in order.
     pub fn push(&mut self, key: KeyEvent) -> Vec<KeyEvent> {
-        // Only the bare, unmodified forms below can come from a split
-        // sequence; anything carrying modifiers is a real chord.
         let plain = key.modifiers.is_empty();
         match std::mem::replace(&mut self.state, State::Idle) {
             State::Idle => {
@@ -83,7 +65,6 @@ impl Repair {
                     self.state = State::Intro(esc, key);
                     return Vec::new();
                 }
-                // A second `Esc` starts a fresh wait; the first one was real.
                 if plain && key.code == KeyCode::Esc {
                     self.state = State::Esc(key);
                     return vec![esc];
@@ -98,19 +79,15 @@ impl Repair {
                 {
                     return vec![KeyEvent::new(code, KeyModifiers::NONE)];
                 }
-                // A new `Esc` begins a fresh sequence wait while releasing the
-                // unfinished pair.
                 if plain && key.code == KeyCode::Esc {
                     self.state = State::Esc(key);
                     return vec![esc, intro];
                 }
-                // Not a sequence after all: replay the exact keys that were swallowed.
                 vec![esc, intro, key]
             }
         }
     }
 
-    /// Give up on a held `Esc` and release what was swallowed.
     pub fn flush(&mut self) -> Vec<KeyEvent> {
         match std::mem::replace(&mut self.state, State::Idle) {
             State::Idle => Vec::new(),
@@ -120,7 +97,6 @@ impl Repair {
     }
 }
 
-/// The cursor key a `CSI`/`SS3` final byte stands for.
 fn final_byte(code: KeyCode) -> Option<KeyCode> {
     match code {
         KeyCode::Char('A') => Some(KeyCode::Up),
@@ -282,7 +258,6 @@ mod tests {
         assert_eq!(r.flush(), vec![esc, shift_o]);
         assert!(!r.pending());
 
-        // Modified `Alt-O` is not an SS3 introducer.
         let alt_o = KeyEvent::new(KeyCode::Char('O'), KeyModifiers::ALT);
         assert!(r.push(esc).is_empty());
         assert_eq!(r.push(alt_o), vec![esc, alt_o]);

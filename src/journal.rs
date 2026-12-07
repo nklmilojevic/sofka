@@ -1,9 +1,3 @@
-//! Session-local action journal.
-//!
-//! A bounded session history with optional JSON Lines persistence.
-//! Entries record actions started, not confirmed results. Callers supply
-//! identifiers only. File output uses the standard redaction rules.
-
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
@@ -79,22 +73,16 @@ impl Drop for Sink {
     }
 }
 
-/// How many entries to keep before dropping the oldest.
 const MAX_ENTRIES: usize = 500;
 
-/// One recorded action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
-    /// Epoch seconds when the action was taken.
     pub at: i64,
     pub context: String,
-    /// The verb (`delete`, `scale to 3`, `shell`, `plugin: argocd-sync`, …).
     pub action: String,
-    /// The object(s) acted on (`pods/api in prod`, `3 deployments`, …).
     pub target: String,
 }
 
-/// The session's action log, newest last.
 #[derive(Default)]
 pub struct Journal {
     entries: VecDeque<Entry>,
@@ -127,10 +115,10 @@ impl Journal {
             .take()
     }
 
-    /// Record an action. Callers pass only identifiers — never secret input or
-    /// decoded Secret values.
     pub fn record(&mut self, context: &str, action: impl Into<String>, target: impl Into<String>) {
-        let (action, target) = (action.into(), target.into());
+        let context = crate::redact::credentials(context).into_owned();
+        let action = crate::redact::credentials(&action.into()).into_owned();
+        let target = crate::redact::credentials(&target.into()).into_owned();
         crate::log_info!(
             "action",
             context = context,
@@ -140,7 +128,7 @@ impl Journal {
         let now = Timestamp::now();
         let entry = Entry {
             at: now.as_second(),
-            context: context.to_string(),
+            context,
             action,
             target,
         };
@@ -181,7 +169,6 @@ impl Journal {
         self.entries.is_empty()
     }
 
-    /// The journal as display lines, newest first, with a header.
     pub fn lines(&self) -> Vec<String> {
         let mut out = vec![format!(
             "{:<19}  {:<24}  {:<18}  TARGET",
@@ -204,13 +191,12 @@ impl Journal {
     }
 }
 
-/// Format an epoch second as `MM-DD HH:MM:SS` (UTC, like the events view).
 fn clock(at: i64) -> String {
     match Timestamp::from_second(at) {
         Ok(ts) => {
-            let s = ts.to_string(); // 2026-07-13T08:45:12Z
+            let s = ts.to_string();
             let date = s.split('T').next().unwrap_or("");
-            let day = date.get(5..).unwrap_or(date); // MM-DD
+            let day = date.get(5..).unwrap_or(date);
             let time = s
                 .split_once('T')
                 .map(|(_, t)| t.split(['.', 'Z']).next().unwrap_or(t))
@@ -250,6 +236,9 @@ mod tests {
         assert_eq!(text.lines().count(), 1);
         assert!(!text.contains("password"));
         assert!(!text.contains("secret-token"));
+        let rendered = journal.lines().join("\n");
+        assert!(!rendered.contains("password"));
+        assert!(!rendered.contains("secret-token"));
         let entry: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(entry["action"], "plugin: test\nnext");
         std::fs::remove_dir_all(cfg.path().parent().unwrap()).unwrap();
@@ -301,7 +290,6 @@ mod tests {
         j.record("prod", "scale to 3", "deployments/api in prod");
         assert_eq!(j.len(), 2);
         let lines = j.lines();
-        // Header, then newest first.
         assert!(lines[0].contains("ACTION"));
         assert!(lines[1].contains("scale to 3"), "{:?}", lines);
         assert!(lines[2].contains("delete"), "{:?}", lines);
@@ -314,7 +302,6 @@ mod tests {
             j.record("c", "delete", format!("pods/p{i}"));
         }
         assert_eq!(j.len(), MAX_ENTRIES);
-        // Oldest dropped: the newest is p<max+24>.
         assert!(j.lines()[1].contains(&format!("p{}", MAX_ENTRIES + 24)));
     }
 
@@ -331,16 +318,12 @@ mod tests {
         let mut journal = Journal::default();
         journal.configure(&cfg1).unwrap();
         journal.record("prod", "delete", "pods/a");
-        // Trigger a sink error (oversized entry) before reconfiguring.
         journal.record("prod", "edit", "x".repeat(cfg1.max_bytes() as usize));
 
-        // Reconfiguring to a new enabled journal must install the new sink even
-        // while reporting the previous sink's error.
         let err = journal.configure(&cfg2).unwrap_err();
         assert!(err.contains("exceeds the file size limit"), "{err}");
         journal.record("prod", "scale", "deployments/api");
 
-        // Disabling journaling flushes and stops writing to disk.
         let disabled = JournalConfig {
             enabled: false,
             file: cfg2.file.clone(),
@@ -378,8 +361,6 @@ mod tests {
             error: Arc::clone(&error),
             max_bytes: 1024,
         };
-        // Dropping while `_done_tx` stays alive hits the timeout error path
-        // inside `Sink::drop` and must recover from the poisoned mutex cleanly.
         drop(sink);
         assert!(
             error

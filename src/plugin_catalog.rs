@@ -1,5 +1,3 @@
-//! Plugin catalog metadata, selection, caching, and downloads.
-
 mod sources;
 pub use sources::{Source, load_selected};
 pub(crate) use sources::{configured_sources, load_sources};
@@ -24,10 +22,6 @@ const CATALOG_MAX_BYTES: usize = 10 * 1024 * 1024;
 pub const ARTIFACT_MAX_BYTES: usize = 50 * 1024 * 1024;
 const REDIRECT_LIMIT: usize = 5;
 
-/// How long a download may run, and how long it may make no progress at all.
-/// One budget cannot serve both callers: metadata is a few kilobytes of JSON,
-/// while an artifact runs to `ARTIFACT_MAX_BYTES`, where a total budget tight
-/// enough to catch a dead connection also strangles an ordinary slow link.
 #[derive(Clone, Copy, Debug)]
 struct Budget {
     total: Duration,
@@ -39,9 +33,6 @@ const METADATA_BUDGET: Budget = Budget {
     stall: Duration::from_secs(30),
 };
 
-/// 50 MiB needs roughly 14 Mbit/s to land inside the metadata budget, which is
-/// more than a plugin install can assume. The stall budget, not the total, is
-/// what ends a download that has actually died.
 const ARTIFACT_BUDGET: Budget = Budget {
     total: Duration::from_secs(900),
     stall: Duration::from_secs(30),
@@ -576,8 +567,6 @@ impl Catalog {
                 )
             ));
         }
-        // `Catalog` and its fields are public, so this cannot assume the value
-        // came through `parse`, which is the only thing that validates it.
         let requirement = VersionReq::parse(&release.sofka).map_err(|e| {
             format!(
                 "plugin {id} version {} has an invalid compatibility requirement: {e}",
@@ -614,8 +603,6 @@ impl Catalog {
     }
 }
 
-/// This build's own version and target, parsed once. Selection asks for both
-/// once per release record, and a catalog holds many.
 fn current_version() -> Option<&'static Version> {
     static CURRENT: std::sync::OnceLock<Option<Version>> = std::sync::OnceLock::new();
     CURRENT
@@ -649,8 +636,6 @@ impl CatalogPlugin {
     }
 }
 
-/// Case-insensitive substring search that allocates nothing. `needle` is already
-/// lowercase; every plugin field would otherwise be copied once per search.
 fn contains_folded(haystack: &str, needle: &str) -> bool {
     if needle.is_empty() {
         return true;
@@ -682,8 +667,6 @@ pub fn validate_id(id: &str) -> Result<(), String> {
     }
 }
 
-/// The targets the catalog builds for. A package declares the subset it
-/// supports; an artifact names exactly one of them, or `any`.
 pub const SUPPORTED_PLATFORMS: &[&str] = &[
     "x86_64-unknown-linux-gnu",
     "aarch64-unknown-linux-gnu",
@@ -920,8 +903,6 @@ fn finish_load(
     })
 }
 
-/// The cached catalog when one is readable, for commands that must work
-/// without the network and without failing when nothing has been fetched yet.
 pub fn cached() -> Option<CatalogSnapshot> {
     cached_selected(None)
 }
@@ -1140,8 +1121,6 @@ fn write_temporary_artifact(bytes: &[u8]) -> std::io::Result<PathBuf> {
     }))
 }
 
-/// Published bytes must match the catalog exactly. A truncated or interrupted
-/// download fails the length check before its digest is ever considered.
 fn verify_artifact(artifact: &Artifact, bytes: &[u8]) -> Result<(), String> {
     if bytes.len() as u64 != artifact.size {
         return Err(format!(
@@ -1160,7 +1139,6 @@ fn verify_artifact(artifact: &Artifact, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// BLAKE3 over the whole slice as lowercase hexadecimal.
 pub fn digest(bytes: &[u8]) -> String {
     blake3::hash(bytes).to_hex().to_string()
 }
@@ -1180,18 +1158,17 @@ type HttpClient = hyper_util::client::legacy::Client<
     Full<Bytes>,
 >;
 
-/// One client for the whole command. Building it parses the system trust store,
-/// which costs more than the request that follows, and every command makes at
-/// least two requests — the commit, then the index, then any artifacts.
 fn client(allow_http: bool) -> Result<HttpClient, String> {
-    // Loading the system TLS roots blocks for hundreds of milliseconds, and
-    // the caller's request budget is already running, so load them once.
-    // Custom HTTP catalogs and the loopback test server use the HTTP client.
-    static CLIENTS: [std::sync::OnceLock<Result<HttpClient, String>>; 2] =
-        [const { std::sync::OnceLock::new() }; 2];
-    CLIENTS[usize::from(allow_http)]
-        .get_or_init(|| build_client(allow_http))
-        .clone()
+    static HTTPS_CLIENT: std::sync::OnceLock<Result<HttpClient, String>> =
+        std::sync::OnceLock::new();
+    static HTTP_OR_HTTPS_CLIENT: std::sync::OnceLock<Result<HttpClient, String>> =
+        std::sync::OnceLock::new();
+    let slot = if allow_http {
+        &HTTP_OR_HTTPS_CLIENT
+    } else {
+        &HTTPS_CLIENT
+    };
+    slot.get_or_init(|| build_client(allow_http)).clone()
 }
 
 fn build_client(allow_http: bool) -> Result<HttpClient, String> {
@@ -1335,11 +1312,6 @@ async fn get_inner(
     unreachable!()
 }
 
-/// Resolve a `Location` against the URL it came from. RFC 7231 allows a
-/// relative reference, and one used to fail the next scheme check as "catalog
-/// downloads require HTTPS" — a message about the wrong problem. Whatever this
-/// produces still goes through `validate_http_uri`, so a redirect can no more
-/// leave the allowed hosts than an absolute one can.
 fn resolve_redirect(base: &http::Uri, location: &str) -> Result<String, String> {
     let location = location.trim();
     if location.is_empty() {
@@ -1355,7 +1327,6 @@ fn resolve_redirect(base: &http::Uri, location: &str) -> Result<String, String> 
         return Ok(location.to_string());
     }
     let scheme = base.scheme_str().unwrap_or("https");
-    // Scheme-relative: the target names its own authority.
     if let Some(rest) = location.strip_prefix("//") {
         return Ok(format!("{scheme}://{rest}"));
     }
@@ -1365,7 +1336,6 @@ fn resolve_redirect(base: &http::Uri, location: &str) -> Result<String, String> 
     if location.starts_with('/') {
         return Ok(format!("{scheme}://{authority}{location}"));
     }
-    // Relative to the base's directory, as a browser would read it.
     let path = base.path();
     let directory = &path[..path.rfind('/').map_or(0, |slash| slash + 1)];
     Ok(format!("{scheme}://{authority}{directory}{location}"))
@@ -1436,8 +1406,6 @@ mod tests {
         format!("http://{address}/fixture")
     }
 
-    /// A budget whose total and stall are the same, so a test that wants one
-    /// deadline does not have to reason about two.
     fn budget(total: Duration) -> Budget {
         Budget {
             total,
@@ -1445,8 +1413,6 @@ mod tests {
         }
     }
 
-    /// Sends the head and then stops. Only a stall budget ends a download whose
-    /// body never arrives.
     fn silent_after_head(head: Vec<u8>) -> String {
         use std::io::{Read as _, Write as _};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1974,7 +1940,6 @@ mod tests {
         artifact.size = bytes.len() as u64;
         artifact.blake3 = digest(bytes);
         verify_artifact(&artifact, bytes).unwrap();
-        // An upper-case digest in the catalog is the same digest.
         let mut folded = artifact.clone();
         folded.blake3 = artifact.blake3.to_ascii_uppercase();
         verify_artifact(&folded, bytes).unwrap();
@@ -2006,7 +1971,6 @@ mod tests {
             .join("artifacts")
             .join(format!("{}.tar.zst", artifact.blake3));
 
-        // Nothing cached: offline is an error that says how to recover.
         let error = artifact_from(&cache, &artifact, true, &source)
             .await
             .unwrap_err();
@@ -2019,7 +1983,6 @@ mod tests {
             .unwrap();
         assert_eq!(cached.path(), path);
 
-        // A half-written cache entry is removed rather than trusted.
         std::fs::write(&path, b"interrupted").unwrap();
         let error = artifact_from(&cache, &artifact, true, &source)
             .await
@@ -2027,7 +1990,6 @@ mod tests {
         assert!(error.contains("not cached"), "{error}");
         assert!(!path.exists());
 
-        // The URL allowlist applies before anything is read or fetched.
         let mut foreign = artifact;
         foreign.url = "https://example.com/package.tar.zst".into();
         assert!(
@@ -2102,8 +2064,6 @@ mod tests {
             let uri: http::Uri = url.parse().unwrap();
             assert!(validate_http_uri(&uri, false).is_err(), "accepted {url}");
         }
-        // Non-HTTP schemes are refused by the parser or the allowlist; either
-        // way they never become a request.
         for url in ["file:///etc/passwd", "ftp://example.com/x", "not a url"] {
             let refused = url
                 .parse::<http::Uri>()
@@ -2120,7 +2080,6 @@ mod tests {
             let uri: http::Uri = url.parse().unwrap();
             validate_http_uri(&uri, false).unwrap();
         }
-        // The test escape hatch stays pinned to loopback.
         let loopback: http::Uri = "http://127.0.0.1:1/x".parse().unwrap();
         validate_http_uri(&loopback, true).unwrap();
         let remote: http::Uri = "http://10.0.0.1/x".parse().unwrap();
@@ -2134,7 +2093,6 @@ mod tests {
         assert_eq!(age(now - 90), "1m");
         assert_eq!(age(now - 3 * 3600), "3h");
         assert_eq!(age(now - 5 * 86_400), "5d");
-        // A clock that moved backwards reports no age rather than panicking.
         assert_eq!(age(now + 600), "0s");
     }
 
@@ -2202,13 +2160,10 @@ mod tests {
         let base: http::Uri = "https://github.com/owner/repo/releases/download/v1/pkg.tar.zst"
             .parse()
             .unwrap();
-        // Absolute, and left exactly as sent.
         assert_eq!(
             resolve_redirect(&base, "https://objects.githubusercontent.com/x?t=1").unwrap(),
             "https://objects.githubusercontent.com/x?t=1"
         );
-        // Root-relative and scheme-relative both used to fail the next scheme
-        // check as "catalog downloads require HTTPS".
         assert_eq!(
             resolve_redirect(&base, "/moved?t=1").unwrap(),
             "https://github.com/moved?t=1"
@@ -2217,13 +2172,11 @@ mod tests {
             resolve_redirect(&base, "//objects.githubusercontent.com/x").unwrap(),
             "https://objects.githubusercontent.com/x"
         );
-        // Relative to the base's directory, not its file.
         assert_eq!(
             resolve_redirect(&base, "other.tar.zst").unwrap(),
             "https://github.com/owner/repo/releases/download/v1/other.tar.zst"
         );
         assert!(resolve_redirect(&base, "   ").is_err());
-        // Resolution never widens the allowlist: the host is still checked.
         let resolved = resolve_redirect(&base, "//evil.example/x").unwrap();
         let error = validate_http_uri(&resolved.parse().unwrap(), false).unwrap_err();
         assert!(error.contains("untrusted host"), "{error}");
@@ -2231,15 +2184,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_download_that_stops_delivering_ends_on_the_stall_budget() {
-        // A generous total budget is what lets an artifact take its time; the
-        // stall budget is what still ends a connection that has died. Both
-        // halves of a request need it.
         let stalling = |stall| Budget {
             total: Duration::from_secs(30),
             stall,
         };
 
-        // Nothing at all comes back.
         let url = server(
             b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec(),
             Duration::from_secs(5),
@@ -2249,9 +2198,6 @@ mod tests {
             .unwrap_err();
         assert!(error.contains("no response"), "{error}");
 
-        // The head arrives and the body never does. The budget is wide enough
-        // that a loaded machine still gets the head inside it, so the failure
-        // this asserts can only come from the body.
         let url = silent_after_head(b"HTTP/1.1 200 OK\r\nContent-Length: 64\r\n\r\n".to_vec());
         let error = get_with(&url, 100, stalling(Duration::from_millis(500)), true)
             .await
@@ -2261,8 +2207,6 @@ mod tests {
 
     #[test]
     fn selecting_from_an_unvalidated_catalog_is_an_error_not_a_panic() {
-        // `Catalog` and its fields are public, so a caller can hand `select` a
-        // value that never went through `parse`.
         let mut catalog = catalog();
         catalog.plugins[0].versions[0].sofka = "not a requirement".into();
         let error = catalog.select("resource-summary@0.1.0").unwrap_err();
@@ -2324,7 +2268,6 @@ mod tests {
 
     #[tokio::test]
     async fn http_rate_limit_header_accept_header_and_error_sanitization() {
-        // 403 with non-zero X-RateLimit-Remaining is NOT a rate limit.
         let denied_body = "\x1b[31m\u{202e}denied";
         let url = server(
             format!(
@@ -2344,7 +2287,6 @@ mod tests {
             "{error}"
         );
 
-        // 429 Too Many Requests is reported as a rate limit.
         let url = server(
             b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n".to_vec(),
             Duration::ZERO,
@@ -2354,7 +2296,6 @@ mod tests {
             .unwrap_err();
         assert!(error.contains("rate limit"), "{error}");
 
-        // Custom catalog requests must NOT send GitHub's Accept header.
         use std::io::{Read as _, Write as _};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();

@@ -236,7 +236,7 @@ fn log_viewport(c: &mut Criterion) {
     let mut g = c.benchmark_group("log_viewport");
     let lines = bs::log_lines(10_000);
 
-    for (label, wrap_width) in [("nowrap", 0usize), ("wrap", 120)] {
+    for (label, wrap_width) in [("nowrap", None), ("wrap", std::num::NonZeroUsize::new(120))] {
         // Steady state: the buffer is unchanged between frames.
         let mut logs = LogsView::default();
         logs.view.lines.extend(lines.iter().cloned());

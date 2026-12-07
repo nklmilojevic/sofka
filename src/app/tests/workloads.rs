@@ -13,8 +13,6 @@ fn workloads_app() -> (App, Receiver<Msg>) {
     (app, rx)
 }
 
-/// Feed one object through the path a workloads watch takes: tagged with
-/// its kind's partition, keyed by plural.
 fn apply_workload(app: &mut App, value: Value) {
     let o = obj(value);
     let partition = crate::app::workloads::group_plural(&o)
@@ -317,7 +315,6 @@ async fn row_actions_use_the_row_kind_and_skip_marks_of_other_kinds() {
         "{}",
         app.confirm_label
     );
-    // Toggling force and cascade rebuilds the label; the note stays.
     for key in ['f', 'c', 'f', 'c'] {
         app.handle_key(press(KeyCode::Char(key))).unwrap();
         assert!(
@@ -327,8 +324,6 @@ async fn row_actions_use_the_row_kind_and_skip_marks_of_other_kinds() {
             app.confirm_label
         );
     }
-    // A watch update can move the cursor onto the same-named Deployment
-    // while the dialog is open; the answer still deletes the Pod.
     app.table_state
         .select(Some(position(&app, "Deployment", "web")));
     app.handle_key(press(KeyCode::Char('y'))).unwrap();
@@ -340,8 +335,6 @@ async fn row_actions_use_the_row_kind_and_skip_marks_of_other_kinds() {
     }
     assert_eq!(app.kind_plural, "workloads");
 
-    // Scale is kind-specific: with both marked again, only the Deployment
-    // is scaled and the prompt says the Pod is skipped.
     assert!(app.marked.is_empty());
     for (kind, name) in [("Pod", "web"), ("Deployment", "web")] {
         app.table_state.select(Some(position(&app, kind, name)));
@@ -448,8 +441,6 @@ async fn workloads_watches_stamp_each_kind_on_rows_of_the_same_name() {
     use hyper::body::{Bytes, Frame};
     use std::convert::Infallible;
 
-    // Watch events wait for the test to open this gate, so the rows of the
-    // initial lists can be checked before anything changes them.
     let (open_gate, gate) = tokio::sync::watch::channel(false);
     let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
         let mut gate = gate.clone();
@@ -465,7 +456,6 @@ async fn workloads_watches_stamp_each_kind_on_rows_of_the_same_name() {
                     .to_string(),
                 )
             } else if query.contains("watch=true") {
-                // After the list: the Deployment changes and the Pod goes away.
                 let meta = json!({"name": "web", "namespace": "default", "resourceVersion": "2"});
                 let event = match uri.path().rsplit('/').next() {
                     Some("deployments") => Some(json!({"type": "MODIFIED", "object": {
@@ -531,8 +521,6 @@ async fn workloads_watches_stamp_each_kind_on_rows_of_the_same_name() {
         kinds.sort();
         kinds
     };
-    // Every kind's list returned an object named `web`; none overwrote
-    // another.
     assert_eq!(
         kinds(&app),
         [
@@ -560,7 +548,6 @@ async fn workloads_watches_stamp_each_kind_on_rows_of_the_same_name() {
     );
 }
 
-/// The READY cell of the Deployment row, if there is one.
 fn ready_of(app: &App) -> Option<String> {
     app.rows()
         .iter()
@@ -583,8 +570,6 @@ async fn palette_commands_and_timeline_follow_the_selected_row() {
             .unwrap()
     };
 
-    // The timeline records a Pod's phase change under the view, judged as
-    // a Pod.
     let mut running = pod("web", None);
     running["metadata"]["resourceVersion"] = json!("1");
     running["status"]["phase"] = json!("Pending");
@@ -606,7 +591,6 @@ async fn palette_commands_and_timeline_follow_the_selected_row() {
     app.handle_key(press(KeyCode::Esc)).unwrap();
     assert_eq!(app.kind_plural, "workloads");
 
-    // A view command keeps the view's identity, whatever row is selected.
     app.table_state.select(Some(position(&app, "Pod", "web")));
     type_resource_query(&mut app, "reload");
     assert_eq!(app.kind_plural, "workloads");
@@ -615,7 +599,6 @@ async fn palette_commands_and_timeline_follow_the_selected_row() {
         ["NAME", "KIND", "READY", "STATUS", "AGE"]
     );
 
-    // `:vlogs` opens the selected Pod's provider logs.
     type_resource_query(&mut app, "vlogs");
     assert_eq!(app.mode, Mode::Logs, "{}", app.flash);
     assert!(
@@ -626,7 +609,6 @@ async fn palette_commands_and_timeline_follow_the_selected_row() {
     app.handle_key(press(KeyCode::Esc)).unwrap();
     assert_eq!(app.kind_plural, "workloads");
 
-    // A row command from the palette acts on the selected Deployment.
     app.table_state
         .select(Some(position(&app, "Deployment", "web")));
     type_resource_query(&mut app, "rollout-history");
@@ -665,7 +647,6 @@ async fn notify_with_a_note_watches_the_selected_row_kind() {
     );
     assert_eq!(app.kind_plural, "workloads");
 
-    // Bare :notify on the same row finds the same watch and turns it off.
     type_resource_query(&mut app, "notify");
     assert!(app.notify_tasks.is_empty(), "{}", app.flash);
     assert!(app.notify_notes.is_empty());

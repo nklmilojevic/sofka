@@ -106,10 +106,6 @@ async fn next_req(
     .expect("timed out waiting for HTTP request")
 }
 
-// =========================================================================
-// 1. Native YAML `edit`
-// =========================================================================
-
 #[tokio::test]
 async fn native_yaml_edit_fetches_live_strips_managed_fields_and_replaces_with_rv() {
     let (mut app, mut rx) = test_app();
@@ -222,7 +218,6 @@ async fn native_yaml_edit_detects_noop_reopens_parse_error_and_reports_409_confl
     );
     app.table_state.select(Some(0));
 
-    // 1. Exact no-op & comment-only semantic no-op both skip confirmation and clean up temp dir.
     let path = open_table_yaml_editor(&mut app);
     let original_text = std::fs::read_to_string(&path).unwrap();
     close_yaml_editor(
@@ -236,8 +231,6 @@ async fn native_yaml_edit_detects_noop_reopens_parse_error_and_reports_409_confl
     assert_eq!(app.flash, "resource not changed");
     assert!(app.journal.is_empty());
 
-    // 2. Parse error reopens editor with `# error:` header on 0o600 temp file;
-    //    saving unchanged cancels cleanly and deletes temp dir.
     let path = open_table_yaml_editor(&mut app);
     close_yaml_editor(&mut app, &path, "apiVersion: [\n");
     assert!(app.flash_err);
@@ -257,7 +250,6 @@ async fn native_yaml_edit_detects_noop_reopens_parse_error_and_reports_409_confl
     assert!(!retry_path.parent().unwrap().exists());
     assert_eq!(app.flash, "resource not changed");
 
-    // 3. Editor failure drops temp dir without confirming.
     let path = open_table_yaml_editor(&mut app);
     std::fs::write(&path, "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cfg\n  namespace: default\n  resourceVersion: '5'\ndata:\n  k: new\n").unwrap();
     app.handle_command_result(None, Err(std::io::Error::other("exit 1")), None);
@@ -265,10 +257,8 @@ async fn native_yaml_edit_detects_noop_reopens_parse_error_and_reports_409_confl
     assert!(!path.parent().unwrap().exists());
     assert_eq!(app.mode, Mode::Table);
     assert!(app.flash.contains("editor failed"), "{}", app.flash);
-    // Dismiss the command-failure popup before starting the next edit.
     app.handle_key(press(KeyCode::Esc)).unwrap();
 
-    // 4. 409 Conflict from API server surfaces cleanly.
     let mut reqs = mock_client(&mut app, |_, _, _| {
         (
             409,
@@ -325,36 +315,28 @@ async fn native_yaml_edit_refuses_symlink_swap_and_cleans_up() {
 async fn native_yaml_edit_cancels_cleanly_on_context_switch_and_readonly() {
     let (mut app, _rx) = app_with_pod();
 
-    // Read-only rejects `e` before spawning any task.
     app.readonly = true;
     app.handle_key(press(KeyCode::Char('e'))).unwrap();
     assert!(app.document_edit_task.is_none());
     assert!(app.flash.contains("read-only"));
     app.readonly = false;
 
-    // Pending confirmation is cancelled when context_epoch advances.
     let path = open_table_yaml_editor(&mut app);
     let edited = touch_yaml_label(&path, "env", "prod");
     close_yaml_editor(&mut app, &path, &edited);
     assert_eq!(app.mode, Mode::Confirm);
 
-    // Simulate context epoch change before user hits y.
     app.context_epoch = app.context_epoch.wrapping_add(1);
     app.handle_key(press(KeyCode::Char('y'))).unwrap();
     assert!(app.flash.contains("context changed"), "{}", app.flash);
     assert!(app.journal.is_empty());
 
-    // `cancel_pending_modals` removes an active temp dir when context switches.
     let path = open_table_yaml_editor(&mut app);
     assert!(path.exists());
     app.cancel_pending_modals();
     assert!(!path.exists());
     assert!(!path.parent().unwrap().exists());
 }
-
-// =========================================================================
-// 2. Deployment rollout pause / resume
-// =========================================================================
 
 #[tokio::test]
 async fn rollout_pause_and_resume_toggle_bulk_guardrails_managed_and_epoch() {
@@ -387,7 +369,6 @@ async fn rollout_pause_and_resume_toggle_bulk_guardrails_managed_and_epoch() {
     );
     app.table_state.select(Some(0));
 
-    // Read-only rejects P and :rollout-pause.
     app.readonly = true;
     app.handle_key(press(KeyCode::Char('P'))).unwrap();
     assert_eq!(app.mode, Mode::Table);
@@ -397,7 +378,6 @@ async fn rollout_pause_and_resume_toggle_bulk_guardrails_managed_and_epoch() {
     assert!(app.flash.contains("read-only"));
     app.readonly = false;
 
-    // Guardrail deny & max_bulk block pause.
     app.guardrails = vec![crate::config::Guardrail {
         actions: vec!["rollout-pause".into()],
         deny: true,
@@ -409,7 +389,6 @@ async fn rollout_pause_and_resume_toggle_bulk_guardrails_managed_and_epoch() {
     assert!(app.flash.contains("blocked by guardrail"));
     assert!(app.flash.contains("managed by cd"));
 
-    // Mark both rows and enforce max_bulk = 1.
     app.guardrails = vec![crate::config::Guardrail {
         actions: vec!["rollout-pause".into()],
         max_bulk: Some(1),
@@ -422,7 +401,6 @@ async fn rollout_pause_and_resume_toggle_bulk_guardrails_managed_and_epoch() {
     assert_eq!(app.mode, Mode::Table);
     assert!(app.flash.contains("exceeds the max of 1"), "{}", app.flash);
 
-    // Allow bulk with plain confirm; verify Flux warning + Merge patch to both deployments.
     app.guardrails.clear();
     let mut reqs = mock_client(&mut app, |_, _, _| (200, json!({"status": "Success"})));
     app.handle_key(press(KeyCode::Char('P'))).unwrap();
@@ -464,9 +442,6 @@ async fn rollout_pause_and_resume_toggle_bulk_guardrails_managed_and_epoch() {
     })
     .await;
 
-    // Complete any watch reset buffered while draining messages, then mark "api"
-    // as paused in the store and test :rollout-pause (already paused) and
-    // :rollout-resume with typed guardrail confirmation.
     app.handle_msg(Msg::Synced {
         generation: app.generation,
     });
@@ -489,7 +464,6 @@ async fn rollout_pause_and_resume_toggle_bulk_guardrails_managed_and_epoch() {
         confirmation: Some("type-resource-name".into()),
         ..Default::default()
     }];
-    // `P` toggles a paused deployment to resume.
     app.handle_key(press(KeyCode::Char('P'))).unwrap();
     assert_eq!(app.mode, Mode::Prompt);
     assert!(
@@ -506,7 +480,6 @@ async fn rollout_pause_and_resume_toggle_bulk_guardrails_managed_and_epoch() {
     assert_eq!(app.journal.len(), 2);
     assert!(app.journal.lines()[1].contains("rollout-resume"));
 
-    // Context epoch change cancels a pending rollout confirmation.
     app.guardrails.clear();
     run_palette(&mut app, "rollout-resume");
     assert_eq!(app.mode, Mode::Confirm);
@@ -528,10 +501,6 @@ async fn rollout_pause_rejects_non_deployments() {
         app.flash
     );
 }
-
-// =========================================================================
-// 3. Node taint / untaint
-// =========================================================================
 
 #[tokio::test]
 async fn node_taint_prompt_live_read_patch_conflict_guardrails_and_epoch() {
@@ -562,14 +531,12 @@ async fn node_taint_prompt_live_read_patch_conflict_guardrails_and_epoch() {
     );
     app.table_state.select(Some(0));
 
-    // Read-only blocks :taint.
     app.readonly = true;
     run_palette(&mut app, "taint");
     assert_eq!(app.mode, Mode::Table);
     assert!(app.flash.contains("read-only"));
     app.readonly = false;
 
-    // Guardrail deny blocks before opening prompt.
     app.guardrails = vec![crate::config::Guardrail {
         actions: vec!["taint".into()],
         deny: true,
@@ -581,14 +548,12 @@ async fn node_taint_prompt_live_read_patch_conflict_guardrails_and_epoch() {
     assert!(app.flash.contains("nodes are immutable"));
     app.guardrails.clear();
 
-    // Interactive prompt validates syntax and keeps prompt open on error.
     run_palette(&mut app, "taint");
     assert_eq!(app.mode, Mode::Prompt);
     type_and_enter(&mut app, "gpu=true:InvalidEffect");
     assert_eq!(app.mode, Mode::Prompt, "invalid syntax keeps prompt open");
     assert!(app.flash_err && app.flash.contains("invalid taint effect"));
 
-    // Clear and submit valid add + remove.
     app.handle_key(ctrl(KeyCode::Char('u'))).unwrap();
     type_and_enter(&mut app, "dedicated=gpu:NoSchedule old-");
     assert_eq!(app.mode, Mode::Confirm);
@@ -648,7 +613,6 @@ async fn node_taint_prompt_live_read_patch_conflict_guardrails_and_epoch() {
     })
     .await;
 
-    // Removing the last taint sends RFC 6902 `test` + `remove /spec/taints`.
     let mut reqs = mock_client(&mut app, |method, _, _| match *method {
         http::Method::GET => (
             200,
@@ -682,8 +646,6 @@ async fn node_taint_prompt_live_read_patch_conflict_guardrails_and_epoch() {
     })
     .await;
 
-    // Adding a taint to a node with no `spec.taints` sends `test` + `add /spec/taints`,
-    // and both HTTP 422 (RFC 6902 test failure) and HTTP 409 report a clean conflict.
     for (status_code, reason, message) in [
         (
             422u16,
@@ -748,7 +710,6 @@ async fn node_taint_prompt_live_read_patch_conflict_guardrails_and_epoch() {
         assert_eq!(*conflict_count.lock().unwrap(), 1);
     }
 
-    // Missing metadata.resourceVersion fails closed without sending a PATCH.
     let patch_sent = Arc::new(Mutex::new(false));
     let ps = patch_sent.clone();
     let _reqs = mock_client(&mut app, move |method, _, _| match *method {
@@ -777,7 +738,6 @@ async fn node_taint_prompt_live_read_patch_conflict_guardrails_and_epoch() {
     assert!(app.flash_err);
     assert!(!*patch_sent.lock().unwrap());
 
-    // Context switch invalidates an open taint prompt.
     run_palette(&mut app, "taint");
     assert_eq!(app.mode, Mode::Prompt);
     app.context_epoch = app.context_epoch.wrapping_add(1);
@@ -803,7 +763,6 @@ async fn node_taint_respects_custom_keybinding_and_rejects_non_nodes() {
     app.handle_key(press(KeyCode::Esc)).unwrap();
     assert_eq!(app.mode, Mode::Table);
 
-    // On pods, `:taint` warns cleanly.
     app.switch_kind("pods");
     apply(
         &mut app,
@@ -814,10 +773,6 @@ async fn node_taint_respects_custom_keybinding_and_rejects_non_nodes() {
     assert_eq!(app.mode, Mode::Table);
     assert!(app.flash.contains("taint applies to nodes"));
 }
-
-// =========================================================================
-// 4. Bulk label / annotate
-// =========================================================================
 
 #[tokio::test]
 async fn bulk_label_and_annotate_merge_patch_guardrails_managed_and_epoch() {
@@ -847,7 +802,6 @@ async fn bulk_label_and_annotate_merge_patch_guardrails_managed_and_epoch() {
     );
     app.table_state.select(Some(0));
 
-    // Read-only rejects both.
     app.readonly = true;
     run_palette(&mut app, "label env=prod");
     assert!(app.flash.contains("read-only"));
@@ -855,12 +809,10 @@ async fn bulk_label_and_annotate_merge_patch_guardrails_managed_and_epoch() {
     assert!(app.flash.contains("read-only"));
     app.readonly = false;
 
-    // Mark both pods.
     app.handle_key(press(KeyCode::Char(' '))).unwrap();
     app.handle_key(press(KeyCode::Down)).unwrap();
     app.handle_key(press(KeyCode::Char(' '))).unwrap();
 
-    // Guardrail max_bulk blocks bulk label when exceeded.
     app.guardrails = vec![crate::config::Guardrail {
         actions: vec!["label".into()],
         max_bulk: Some(1),
@@ -870,7 +822,6 @@ async fn bulk_label_and_annotate_merge_patch_guardrails_managed_and_epoch() {
     assert_eq!(app.mode, Mode::Table);
     assert!(app.flash.contains("exceeds the max of 1"));
 
-    // Guardrail type-resource-name requires target count ("2") for bulk label.
     app.guardrails = vec![crate::config::Guardrail {
         actions: vec!["label".into()],
         confirmation: Some("type-resource-name".into()),
@@ -878,7 +829,6 @@ async fn bulk_label_and_annotate_merge_patch_guardrails_managed_and_epoch() {
     }];
     run_palette(&mut app, "label");
     assert_eq!(app.mode, Mode::Prompt);
-    // Invalid label key keeps prompt open.
     type_and_enter(&mut app, "bad/key/extra=1");
     assert_eq!(app.mode, Mode::Prompt);
     assert!(app.flash_err && app.flash.contains("invalid label key"));
@@ -928,7 +878,6 @@ async fn bulk_label_and_annotate_merge_patch_guardrails_managed_and_epoch() {
     })
     .await;
 
-    // Inline `:annotate` with quoted value containing spaces and key removal.
     app.guardrails.clear();
     app.table_state.select(Some(0));
     run_palette(
@@ -952,7 +901,6 @@ async fn bulk_label_and_annotate_merge_patch_guardrails_managed_and_epoch() {
     assert_eq!(app.journal.len(), 2);
     assert!(app.journal.lines()[1].contains("annotate"));
 
-    // Context switch cancels pending annotate prompt.
     let cfg: crate::config::Config = toml::from_str("[keys.table]\nannotate = \"M\"\n").unwrap();
     app.keymap = crate::keymap::Keymap::compile(&cfg.keys).unwrap();
     app.handle_key(press(KeyCode::Char('M'))).unwrap();

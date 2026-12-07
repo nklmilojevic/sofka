@@ -1,30 +1,11 @@
-//! Log providers that open the selection in a web log UI instead of querying
-//! a backend from sofka.
-//!
-//! `type = "gcp"` builds a Cloud Logging Logs Explorer link for GKE clusters,
-//! and is picked automatically when the kubeconfig cluster is named
-//! `gke_<project>_<location>_<cluster>` and no other log provider is set.
-//! `type = "link"` fills a URL template for any other log UI:
-//!
-//! ```toml
-//! [providers.logs]
-//! type = "link"
-//! url = "https://grafana.example.com/explore?left=...{namespace}...{pod}..."
-//! lookback = "1h"
-//! ```
-
 use serde_json::Value;
 
-/// A compiled link provider. Cheap to clone.
 #[derive(Clone, Debug, PartialEq)]
 pub enum LogLink {
-    /// Cloud Logging for GKE clusters.
     Gcp { lookback_secs: i64 },
-    /// A URL template with `{placeholder}`s filled from the selection.
     Template { url: String, lookback: String },
 }
 
-/// One pod-selector requirement of a workload or service.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Requirement {
     In(String, Vec<String>),
@@ -33,32 +14,24 @@ pub enum Requirement {
     DoesNotExist(String),
 }
 
-/// The selected row, as a link provider sees it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LinkTarget {
     pub context: String,
-    /// Kubeconfig cluster name.
     pub cluster: String,
-    /// Resource plural, e.g. `deployments`.
     pub resource: String,
     pub namespace: String,
     pub name: String,
-    /// Set when the link is for one container of a pod.
     pub container: Option<String>,
-    /// The pod selector of a workload or service. Empty for other kinds.
     pub selector: Vec<Requirement>,
 }
 
 impl LogLink {
-    /// The provider for a cluster with no `[providers.logs]`: Cloud Logging
-    /// when the kubeconfig cluster name is a GKE one.
     pub fn detect(cluster: &str) -> Option<Self> {
         gke_cluster(cluster).map(|_| LogLink::Gcp {
             lookback_secs: super::parse_lookback(super::DEFAULT_LOOKBACK).unwrap_or(3600),
         })
     }
 
-    /// The log UI link for `target`, or why there is none.
     pub fn url(&self, target: &LinkTarget) -> Result<String, String> {
         match self {
             LogLink::Gcp { lookback_secs } => gcp_url(target, *lookback_secs),
@@ -67,8 +40,6 @@ impl LogLink {
     }
 }
 
-/// The pod selector of `resource`, read from the object JSON. `None` for
-/// kinds without one; `Some(empty)` when the selector is empty.
 pub fn selector(resource: &str, obj: &Value) -> Option<Vec<Requirement>> {
     let value = obj.pointer("/spec/selector")?;
     match resource {
@@ -111,9 +82,9 @@ pub fn selector(resource: &str, obj: &Value) -> Option<Vec<Requirement>> {
     }
 }
 
-/// `(project, location, cluster)` of a gcloud-written GKE kubeconfig cluster
-/// name, `gke_<project>_<location>_<cluster>`. None of the parts can
-/// contain `_`.
+// `(project, location, cluster)` of a gcloud-written GKE kubeconfig cluster
+// name, `gke_<project>_<location>_<cluster>`. None of the parts can
+// contain `_`.
 fn gke_cluster(name: &str) -> Option<(&str, &str, &str)> {
     let mut parts = name.strip_prefix("gke_")?.split('_');
     let (project, location, cluster) = (parts.next()?, parts.next()?, parts.next()?);
@@ -199,8 +170,8 @@ fn gcp_url(target: &LinkTarget, lookback_secs: i64) -> Result<String, String> {
     ))
 }
 
-/// A pod-selector requirement as a Cloud Logging filter term. GKE records pod
-/// label `a.b/c` as log label `k8s-pod/a_b/c`.
+// A pod-selector requirement as a Cloud Logging filter term. GKE records pod
+// label `a.b/c` as log label `k8s-pod/a_b/c`.
 fn gcp_label_term(requirement: &Requirement) -> Result<String, String> {
     let field = |key: &str| {
         format!(
@@ -248,7 +219,6 @@ fn quote(value: &str) -> String {
     out
 }
 
-/// An ISO 8601 duration in the largest whole unit, e.g. `PT1H`, `P2D`.
 fn iso_duration(secs: i64) -> String {
     if secs % 86_400 == 0 {
         format!("P{}D", secs / 86_400)
@@ -261,8 +231,6 @@ fn iso_duration(secs: i64) -> String {
     }
 }
 
-/// Replace each known `{placeholder}` with its URL-encoded value. Unknown
-/// braces are left as they are, so templates can carry literal JSON.
 fn fill_template(template: &str, target: &LinkTarget, lookback: &str) -> String {
     let pod = if target.resource == "pods" {
         target.name.as_str()
@@ -298,7 +266,6 @@ fn fill_template(template: &str, target: &LinkTarget, lookback: &str) -> String 
     out
 }
 
-/// Percent-encode every byte outside the RFC 3986 unreserved set.
 fn encode(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for byte in value.bytes() {
@@ -332,7 +299,6 @@ mod tests {
         String::from_utf8(out).unwrap()
     }
 
-    /// The decoded Cloud Logging query of a GCP link.
     fn gcp_query(target: &LinkTarget) -> String {
         let url = LogLink::Gcp {
             lookback_secs: 3600,

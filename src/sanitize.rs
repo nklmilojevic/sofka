@@ -1,11 +1,3 @@
-//! The `:sanitize` core plugin: delete the pods a namespace has finished with.
-//!
-//! Runs as `sofka --plugin-adapter sanitize`, spawned by the plugin runner like
-//! any other package. It speaks the same request/report protocol over stdin and
-//! stdout, so guardrails, read-only mode, confirmation, and the report view all
-//! apply unchanged — the only difference from an external package is that the
-//! adapter ships inside the binary instead of needing a runtime on PATH.
-
 use anyhow::{Context, Result};
 use k8s_openapi::api::core::v1::Pod;
 use kube::Client;
@@ -15,7 +7,6 @@ use kube::api::{Api, ApiResource, DeleteParams, ListParams, Preconditions};
 use kube::core::DynamicObject;
 use serde_json::{Value, json};
 
-/// Statuses that mean the pod is finished and will not come back on its own.
 const TERMINAL: &[&str] = &[
     "Succeeded",
     "Failed",
@@ -23,16 +14,10 @@ const TERMINAL: &[&str] = &[
     "OOMKilled",
     "ContainerStatusUnknown",
 ];
-/// Terminal, plus the pods that are wedged and will not recover unaided.
 const STUCK: &[&str] = &["CrashLoopBackOff", "ImagePullBackOff", "ErrImagePull"];
-/// Everything above, plus pods that have not started. This is the k9s set;
-/// `Pending` covers a pod that is merely waiting for a node, so it is opt-in.
 const UNSTARTED: &[&str] = &["Pending"];
 
-/// Rows per report table. The runner caps captured output at 1 MiB.
 const MAX_ROWS: usize = 500;
-/// Pods fetched per list request. Sanitizing all namespaces on a large cluster
-/// is otherwise one unpaged response holding the entire pod inventory.
 const PAGE: u32 = 500;
 
 fn wanted(states: &str) -> Option<Vec<&'static str>> {
@@ -50,19 +35,6 @@ fn wanted(states: &str) -> Option<Vec<&'static str>> {
     Some(set)
 }
 
-/// Whether an application container is still running.
-///
-/// The STATUS column reports the reason of the last container that terminated,
-/// so a multi-container pod reads `OOMKilled` while a sibling still serves. That
-/// is right for a column and wrong for a delete. Readiness is deliberately not
-/// part of this: a container failing its readiness probe, or still inside its
-/// startup probe, is out of the load balancer and very much alive.
-///
-/// Restartable init containers (native sidecars) are deliberately not consulted.
-/// They are infrastructure for the workload rather than the workload, and
-/// counting them would make an identical crash-looping pod exempt from
-/// `states = stuck` purely because something injected a proxy into it. The
-/// cleanup rules keep this distinction even when table status becomes more detailed.
 fn running(pod: &DynamicObject) -> bool {
     pod.data
         .pointer("/status/containerStatuses")
@@ -70,8 +42,6 @@ fn running(pod: &DynamicObject) -> bool {
         .is_some_and(|cs| cs.iter().any(|c| c.pointer("/state/running").is_some()))
 }
 
-/// Cleanup uses application state and pod phase, not display-only reason labels.
-/// Init failures and numeric exit labels must not widen the deletion categories.
 fn matches_states(pod: &DynamicObject, wanted: &[&str]) -> bool {
     if pod.metadata.deletion_timestamp.is_some() || running(pod) {
         return false;
@@ -145,8 +115,6 @@ struct Target {
     status: String,
 }
 
-/// Read the request, sanitize, and write the report. Errors here are execution
-/// errors: the runner shows them and no report is produced.
 pub async fn run(allow_v1_client_cert: bool, no_tls_resumption: bool) -> Result<()> {
     let request: Value = serde_json::from_reader(std::io::stdin().lock())
         .context("reading the plugin request from stdin")?;
@@ -163,8 +131,6 @@ pub async fn run(allow_v1_client_cert: bool, no_tls_resumption: bool) -> Result<
     serde_json::to_writer(std::io::stdout().lock(), &report).context("writing the report")
 }
 
-/// The `[[guardrails]]` that apply to this run. The adapter is sofka, so it
-/// reads the same configuration the session did rather than being told.
 fn guardrails_for(request: &Value) -> Vec<crate::config::Guardrail> {
     let context = guardrail_context(request);
     let cluster = request
@@ -176,12 +142,10 @@ fn guardrails_for(request: &Value) -> Vec<crate::config::Guardrail> {
 }
 
 fn guardrail_context(request: &Value) -> &str {
-    // Cluster::connect uses this name for guardrails without a named context.
-    // Keep the request context null so client_for still uses config inference.
     request
         .get("context")
         .and_then(Value::as_str)
-        .unwrap_or("default")
+        .unwrap_or(crate::k8s::DEFAULT_CONTEXT)
 }
 
 async fn sanitize(
@@ -215,9 +179,6 @@ async fn sanitize(
         params = params.fields(f);
     }
 
-    // Paged, and only the few strings each target needs are kept. Listing every
-    // pod in a large cluster in one response and holding the objects is how this
-    // shape falls over.
     let mut targets = Vec::new();
     loop {
         let page = api.list(&params).await.context("listing pods")?;
@@ -247,10 +208,6 @@ async fn sanitize(
     let mut changed = 0usize;
     let mut gone = 0usize;
 
-    // The runner guards a context plugin before it knows what will match, so it
-    // can only weigh one placeholder target against `max_bulk`. Re-check here,
-    // where the real targets and namespaces are known, before anything is
-    // deleted.
     let context = guardrail_context(request);
     let scoped: Vec<(String, String)> = targets
         .iter()
@@ -316,10 +273,6 @@ async fn sanitize(
                 continue;
             }
 
-            // The version comes from the read just made, not from the scan, so
-            // the precondition is tight enough to be meaningful and short-lived
-            // enough not to be noise. With the UID it covers both a replacement
-            // wearing the same name and this object moving on.
             let params = DeleteParams {
                 preconditions: Some(Preconditions {
                     uid: Some(target.uid.clone()),
@@ -329,10 +282,6 @@ async fn sanitize(
             };
             match api.delete(&target.name, &params).await {
                 Ok(_) => deleted.push(target),
-                // A precondition can still fail in the gap between the read and
-                // this call; 404 means someone got there first. Neither is an
-                // error, and neither is a pod this run should claim to have
-                // deleted.
                 Err(kube::Error::Api(e)) if e.code == 409 => changed += 1,
                 Err(kube::Error::Api(e)) if e.code == 404 => gone += 1,
                 Err(e) => failed.push(vec![
@@ -426,15 +375,6 @@ fn table(title: &str, columns: &[&str], rows: Vec<Vec<String>>) -> Value {
     section
 }
 
-/// The label and field selectors the view filter implies.
-///
-/// `-l` and `-f` terms are already Kubernetes selectors, so they are sent with
-/// the list and narrow the scan exactly. The rest of the grammar — text terms
-/// and typed comparisons like `restarts>=5` — is evaluated against rendered
-/// table cells inside the app, and this adapter cannot reproduce it. Rather
-/// than silently sanitize a wider set than the table is showing, refuse: for a
-/// bulk delete, acting on a different scope than the one on screen is the one
-/// outcome worth failing over.
 fn selectors(filter: Option<&str>) -> Result<(Option<String>, Option<String>)> {
     let filter = filter.unwrap_or_default().trim();
     if filter.is_empty() {
@@ -451,8 +391,6 @@ fn selectors(filter: Option<&str>) -> Result<(Option<String>, Option<String>)> {
     Ok((parsed.labels, parsed.fields))
 }
 
-/// Build a client for the request's context. A null context means sofka had no
-/// explicit kubeconfig context name, so let the usual inference apply.
 async fn client_for(
     context: Option<&str>,
     allow_v1_client_cert: bool,
@@ -473,9 +411,6 @@ mod tests {
         serde_json::from_value(value).expect("pod fixture")
     }
 
-    /// A mock apiserver that answers each request in order and records the
-    /// method, path and body it saw. Enough to assert what the adapter sent,
-    /// which is the part that decides whether a live pod survives.
     async fn mock_api(
         responses: Vec<(&'static str, String)>,
     ) -> (
@@ -561,7 +496,6 @@ mod tests {
         )
     }
 
-    /// The same object, recovered: same UID, running and ready again.
     fn recovered(name: &str, uid: &str, version: &str) -> Value {
         let mut pod = pod_json(name, uid, version, json!({"running": {}}));
         pod["status"]["containerStatuses"][0]["ready"] = json!(true);
@@ -631,8 +565,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_pod_that_recovers_between_list_and_delete_survives() {
-        // Selected while crash-looping, ready again by the time its turn came.
-        // Same UID throughout, so only re-running the predicate catches it.
         let (client, seen) = mock_api(vec![
             ("200 OK", list_of(vec![crashing("web-0", "uid-1", "rv-10")])),
             ("200 OK", recovered("web-0", "uid-1", "rv-11").to_string()),
@@ -664,7 +596,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_replacement_wearing_the_same_name_survives() {
-        // A StatefulSet recreated `db-0`: the name matches, the identity does not.
         let (client, seen) = mock_api(vec![
             ("200 OK", list_of(vec![failed("db-0", "uid-old", "rv-10")])),
             ("200 OK", failed("db-0", "uid-new", "rv-1").to_string()),
@@ -679,8 +610,6 @@ mod tests {
 
     #[tokio::test]
     async fn churn_that_does_not_change_the_verdict_still_deletes() {
-        // The restart count moved and the version bumped, but the pod is just as
-        // dead. Pinning the scanned version would have skipped this one.
         let mut churned = failed("job-1", "uid-1", "rv-99");
         churned["status"]["containerStatuses"][0]["restartCount"] = json!(12);
         let (client, seen) = mock_api(vec![
@@ -794,8 +723,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_bulk_guardrail_is_measured_against_the_pods_to_delete() {
-        // The runner can only weigh one placeholder target for a context
-        // plugin, so without this check max_bulk would not restrain anything.
         let guardrail = crate::config::Guardrail {
             actions: vec!["plugin:sanitize".into()],
             max_bulk: Some(1),
@@ -1010,7 +937,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_filter_this_command_cannot_reproduce_refuses_to_run() {
-        // Typing `/web-` then `:sanitize` must not quietly sanitize everything.
         let (client, seen) = mock_api(vec![(
             "200 OK",
             list_of(vec![failed("job-1", "uid-1", "rv-10")]),
@@ -1030,7 +956,6 @@ mod tests {
         let (labels, fields) = selectors(Some("-l app=api -f spec.nodeName=n1")).unwrap();
         assert_eq!(labels.as_deref(), Some("app=api"));
         assert_eq!(fields.as_deref(), Some("spec.nodeName=n1"));
-        // Anything evaluated against rendered cells is refused, not ignored.
         assert!(selectors(Some("web-")).is_err());
         assert!(selectors(Some("restarts>=5")).is_err());
         assert!(selectors(Some("-l app=api web-")).is_err());
@@ -1051,8 +976,6 @@ mod tests {
 
     #[test]
     fn status_matches_the_pods_view() {
-        // The sets name what the STATUS column shows, not what k9s would print:
-        // a finished pod reads Succeeded here, never Completed.
         let finished = pod(json!({
             "metadata": {"name": "job", "namespace": "default"},
             "status": {"phase": "Succeeded", "containerStatuses": [
@@ -1085,8 +1008,6 @@ mod tests {
 
     #[test]
     fn a_running_container_protects_the_pod() {
-        // One container OOMKilled, one still running: STATUS reads OOMKilled and
-        // the set matches, so only the running check keeps the pod alive.
         let mixed = pod(json!({
             "metadata": {"name": "multi", "namespace": "default"},
             "status": {"phase": "Running", "containerStatuses": [
@@ -1098,7 +1019,6 @@ mod tests {
         assert!(wanted("terminal").unwrap().contains(&"OOMKilled"));
         assert!(running(&mixed), "a running sibling must protect the pod");
 
-        // Readiness must not matter: an unready but running container is alive.
         let unready = pod(json!({
             "metadata": {"name": "starting", "namespace": "default"},
             "status": {"phase": "Running", "containerStatuses": [
@@ -1111,10 +1031,6 @@ mod tests {
 
     #[test]
     fn a_native_sidecar_does_not_exempt_a_dead_workload() {
-        // A restartable init container keeps running for the pod's lifetime and
-        // lands in initContainerStatuses, not containerStatuses. Counting it as
-        // "running" would spare a crash-looping pod that an identical pod
-        // without a proxy would not be spared, so it is left out on purpose.
         let sidecar = json!({"name": "proxy", "restartPolicy": "Always"});
         let crashing = pod(json!({
             "metadata": {"name": "wedged", "namespace": "default"},
@@ -1133,8 +1049,6 @@ mod tests {
             "a proxy must not exempt a dead workload"
         );
 
-        // The benign case needs no special handling: once the application
-        // container finishes cleanly the status is no longer in any set.
         let finished = pod(json!({
             "metadata": {"name": "done", "namespace": "default"},
             "spec": {"initContainers": [sidecar]},
@@ -1294,8 +1208,6 @@ mod tests {
         );
         assert_eq!(report["sections"][1]["title"], "Blocked");
 
-        // All-namespaces scan with a namespace-scoped deny rule must only block
-        // when at least one matched pod is actually in the denied namespace.
         let deny_system = crate::config::Guardrail {
             namespaces: vec!["kube-system".into()],
             actions: vec!["plugin:sanitize".into()],
@@ -1358,7 +1270,6 @@ mod tests {
         let mut all_ns_req = request("terminal", false);
         all_ns_req["namespace"] = json!("");
 
-        // 1 pod in kube-system + 2 pods in default = within kube-system max_bulk=1.
         let (client, seen) = mock_api(vec![
             (
                 "200 OK",
@@ -1404,7 +1315,6 @@ mod tests {
             summary_of(&report)
         );
 
-        // 2 pods in kube-system + 1 pod in default = exceeds kube-system max_bulk=1.
         let (client, seen) = mock_api(vec![(
             "200 OK",
             list_of(vec![
@@ -1435,7 +1345,6 @@ mod tests {
         let terminal = wanted("terminal").unwrap();
         let stuck = wanted("stuck").unwrap();
 
-        // Earlier CrashLoopBackOff followed by a later non-matching waiting reason.
         let crash_then_init = pod(json!({
             "metadata": {"name": "p", "namespace": "default"},
             "status": {"phase": "Running", "containerStatuses": [
@@ -1446,7 +1355,6 @@ mod tests {
         assert!(matches_states(&crash_then_init, &stuck));
         assert!(!matches_states(&crash_then_init, &terminal));
 
-        // Earlier OOMKilled followed by a later non-matching terminated reason.
         let oom_then_other = pod(json!({
             "metadata": {"name": "p", "namespace": "default"},
             "status": {"phase": "Running", "containerStatuses": [
@@ -1457,7 +1365,6 @@ mod tests {
         assert!(matches_states(&oom_then_other, &terminal));
         assert!(matches_states(&oom_then_other, &stuck));
 
-        // A sibling container still waiting to start protects a pod from terminal cleanup.
         let starting_with_oom = pod(json!({
             "metadata": {"name": "p", "namespace": "default"},
             "status": {"phase": "Running", "containerStatuses": [
@@ -1467,8 +1374,6 @@ mod tests {
         }));
         assert!(!matches_states(&starting_with_oom, &terminal));
 
-        // A waiting container with an empty or missing reason must still keep
-        // the pod out of terminated-only cleanup rather than falling through.
         for waiting_state in [json!({}), json!({"reason": ""})] {
             let unreasoned_waiting = pod(json!({
                 "metadata": {"name": "p", "namespace": "default"},
@@ -1481,7 +1386,6 @@ mod tests {
             assert!(!matches_states(&unreasoned_waiting, &stuck));
         }
 
-        // CrashLoopBackOff + Error: not finished (terminal), but stuck.
         let crash_and_error = pod(json!({
             "metadata": {"name": "p", "namespace": "default"},
             "status": {"phase": "Running", "containerStatuses": [

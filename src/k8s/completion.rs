@@ -1,6 +1,5 @@
 use super::*;
 
-/// Read completion values without starting watches or loading TUI state.
 pub async fn values(
     kubeconfig: Kubeconfig,
     context: Option<&str>,

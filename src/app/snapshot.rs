@@ -3,9 +3,6 @@ use super::*;
 use crate::snapshot::{Format, Snapshot, age, clock, snapshots_dir};
 
 impl App {
-    /// `:snapshot [format]` — capture the current table view (columns + visible
-    /// rows) and write it to the snapshots directory. `format` is `text`
-    /// (default), `json`, or `yaml`.
     pub(super) fn take_snapshot(&mut self, arg: &str) {
         let Some(format) = Format::parse(arg) else {
             self.flash_warn(&format!("unknown snapshot format '{arg}' (text/json/yaml)"));
@@ -43,7 +40,6 @@ impl App {
         });
     }
 
-    /// The current table as plain columns and rows, with live values.
     pub(super) fn snapshot_table(&self) -> (Vec<String>, Vec<Vec<String>>) {
         self.snapshot_table_at(crate::columns::now_secs())
     }
@@ -82,7 +78,6 @@ impl App {
         (headers, rows)
     }
 
-    /// `:snapshots` — open the saved-snapshot browser.
     pub(super) fn open_snapshots(&mut self) {
         self.reload_snapshot_list();
         if self.snapshot_list.is_empty() {
@@ -93,8 +88,6 @@ impl App {
         self.mode = Mode::Snapshots;
     }
 
-    /// Rebuild [`Self::snapshot_list`] from the snapshots directory, newest
-    /// first, labelling each with its age and size.
     fn reload_snapshot_list(&mut self) {
         let now = k8s_openapi::jiff::Timestamp::now().as_second();
         let mut entries: Vec<(std::path::PathBuf, i64, String)> = Vec::new();
@@ -152,7 +145,6 @@ impl App {
         }
     }
 
-    /// Load the highlighted snapshot into the detail view, marked stale.
     fn open_selected_snapshot(&mut self) {
         let Some(path) = self
             .snapshot_state
@@ -197,7 +189,6 @@ impl App {
         }
     }
 
-    /// `d` in the browser — delete the highlighted snapshot file.
     fn delete_selected_snapshot(&mut self) {
         let Some(i) = self.snapshot_state.selected() else {
             return;
@@ -222,7 +213,6 @@ impl App {
     }
 }
 
-/// Create the snapshots directory (if needed) and write `text` to `path`.
 async fn write_snapshot(path: &std::path::Path, text: &str) -> Result<std::path::PathBuf, String> {
     if let Some(dir) = path.parent() {
         tokio::fs::create_dir_all(dir)

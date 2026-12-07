@@ -1,23 +1,8 @@
-//! Flux GitOps ownership and reconciliation analysis.
-//!
-//! Every object Flux applies is stamped with `kustomize.toolkit.fluxcd.io/name`
-//! (+`/namespace`) or `helm.toolkit.fluxcd.io/name` labels naming the
-//! Kustomization / HelmRelease that manages it. From there the chain runs
-//! owner → source (GitRepository/OCIRepository/HelmChart/…) → the revision
-//! actually applied, plus the `dependsOn` objects of the owner's kind that
-//! gate it.
-//!
-//! This module is pure: it extracts the references to follow (so the app knows
-//! what to fetch) and, given the fetched objects, formats the chain into
-//! ranked [`Finding`]s with jump targets. The app layer does the fetching and
-//! renders/navigates the findings.
-
 use kube::core::DynamicObject;
 use serde_json::Value;
 
 use crate::explain::{Finding, Level, Target};
 
-/// A reference to a Flux object: its kind, name, and namespace.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FluxRef {
     pub kind: String,
@@ -25,9 +10,6 @@ pub struct FluxRef {
     pub namespace: String,
 }
 
-/// A node in the reconciliation chain: the reference, its resolved plural (for
-/// a jump target; empty when the kind couldn't be resolved), and the fetched
-/// object (`None` when missing or unfetched).
 #[derive(Debug, Clone)]
 pub struct Node {
     pub reference: FluxRef,
@@ -45,27 +27,15 @@ impl Node {
     }
 }
 
-/// The gathered reconciliation picture for one selected object.
 pub struct Evidence {
-    /// e.g. `Deployment/api`.
     pub subject: String,
-    /// The selected object is itself the Kustomization/HelmRelease.
     pub self_is_owner: bool,
-    /// The managing Kustomization/HelmRelease (or the object itself).
     pub owner: Option<Node>,
-    /// The source the owner reconciles from.
     pub source: Option<Node>,
-    /// `dependsOn` objects, of the owner's kind, that gate the owner.
     pub deps: Vec<Node>,
-    /// The selected object when it reconciles from its own source and
-    /// dependencies while a label owner applied it (a Terraform inside a
-    /// Kustomization). `source` and `deps` are then its own.
     pub reconciler: Option<Node>,
 }
 
-// ----- reference extraction (used by the app to know what to fetch) --------
-
-/// The Flux owner named by a managed object's toolkit labels, if any.
 pub fn owner_ref(obj: &DynamicObject) -> Option<FluxRef> {
     let labels = obj.metadata.labels.as_ref()?;
     let get = |k: &str| labels.get(k).cloned();
@@ -103,8 +73,6 @@ pub fn owner_ref(obj: &DynamicObject) -> Option<FluxRef> {
     None
 }
 
-/// Whether `group`/`plural` is a Flux kind that applies resources (an owner
-/// kind).
 pub fn is_owner_plural(group: &str, plural: &str) -> bool {
     matches!(
         (group, plural),
@@ -115,20 +83,20 @@ pub fn is_owner_plural(group: &str, plural: &str) -> bool {
     )
 }
 
-/// Whether `group`/`plural` is tofu-controller's Terraform, whose
-/// `status.inventory.entries` are cloud resources, not Kubernetes objects.
+// Whether `group`/`plural` is tofu-controller's Terraform, whose
+// `status.inventory.entries` are cloud resources, not Kubernetes objects.
 pub fn is_terraform(group: &str, plural: &str) -> bool {
     (group, plural) == ("infra.contrib.fluxcd.io", "terraforms")
 }
 
-/// flux-operator owners render manifests themselves and have no source.
+// flux-operator owners render manifests themselves and have no source.
 fn is_operator_kind(kind: &str) -> bool {
     matches!(kind, "ResourceSet" | "FluxInstance")
 }
 
-/// The source a Kustomization/HelmRelease reconciles from. Kustomizations use
-/// `spec.sourceRef`; HelmRelease v2 GA uses `spec.chartRef`, older ones
-/// `spec.chart.spec.sourceRef` (a HelmChart the controller creates).
+// The source a Kustomization/HelmRelease reconciles from. Kustomizations use
+// `spec.sourceRef`; HelmRelease v2 GA uses `spec.chartRef`, older ones
+// `spec.chart.spec.sourceRef` (a HelmChart the controller creates).
 pub fn source_ref(owner: &DynamicObject) -> Option<FluxRef> {
     let d = &owner.data;
     let owner_ns = owner.metadata.namespace.clone().unwrap_or_default();
@@ -149,11 +117,11 @@ pub fn source_ref(owner: &DynamicObject) -> Option<FluxRef> {
         .or_else(|| d.pointer("/spec/chart/spec/sourceRef").and_then(from))
 }
 
-/// The `dependsOn` objects gating `owner` (namespace defaults to the owner's).
-/// A Flux dependency names no kind: it is an object of the declaring owner's
-/// kind, so a Kustomization waits on Kustomizations and a HelmRelease on
-/// HelmReleases. A ResourceSet's `dependsOn` names arbitrary objects with CEL
-/// readiness checks, which this chain can't judge, so it contributes none.
+// The `dependsOn` objects gating `owner` (namespace defaults to the owner's).
+// A Flux dependency names no kind: it is an object of the declaring owner's
+// kind, so a Kustomization waits on Kustomizations and a HelmRelease on
+// HelmReleases. A ResourceSet's `dependsOn` names arbitrary objects with CEL
+// readiness checks, which this chain can't judge, so it contributes none.
 pub fn depends_on(owner: &DynamicObject) -> Vec<FluxRef> {
     let Some(kind) = owner
         .types
@@ -186,8 +154,6 @@ pub fn depends_on(owner: &DynamicObject) -> Vec<FluxRef> {
         .unwrap_or_default()
 }
 
-/// The ResourceSetInputProviders a ResourceSet reads (`spec.inputsFrom`), by
-/// name with a jump target, or by label selector.
 pub fn input_provider_findings(resourceset: &DynamicObject) -> Vec<Finding> {
     let Some(refs) = resourceset
         .data
@@ -223,9 +189,6 @@ pub fn input_provider_findings(resourceset: &DynamicObject) -> Vec<Finding> {
     out
 }
 
-/// A label selector in `kubectl -l` syntax: `matchLabels` as `k=v`, then
-/// `matchExpressions` as `k in (a,b)`, `k notin (a,b)`, `k`, or `!k`. An
-/// empty selector matches everything.
 fn label_selector(selector: &Value) -> String {
     let mut parts: Vec<String> = selector
         .get("matchLabels")
@@ -264,7 +227,6 @@ fn label_selector(selector: &Value) -> String {
     }
 }
 
-/// Show the inventory without reading each managed resource.
 pub fn inventory_findings(
     owner: &DynamicObject,
     kinds: &std::collections::HashMap<(String, String), (String, bool)>,
@@ -357,9 +319,6 @@ pub fn inventory_findings(
     out
 }
 
-// ----- object state accessors ----------------------------------------------
-
-/// `(status, reason, message)` of the object's `Ready` condition.
 pub fn ready(obj: &DynamicObject) -> Option<(String, String, String)> {
     let cond = obj
         .data
@@ -376,8 +335,8 @@ pub fn ready(obj: &DynamicObject) -> Option<(String, String, String)> {
     Some((s("status"), s("reason"), s("message")))
 }
 
-/// Toolkit kinds set `spec.suspend`; flux-operator kinds disable their
-/// reconcile loop with an annotation.
+// Toolkit kinds set `spec.suspend`; flux-operator kinds disable their
+// reconcile loop with an annotation.
 fn suspended(obj: &DynamicObject) -> bool {
     obj.data.pointer("/spec/suspend").and_then(Value::as_bool) == Some(true)
         || obj
@@ -408,9 +367,6 @@ fn source_revision(obj: &DynamicObject) -> Option<String> {
     str_at(obj, "/status/artifact/revision")
 }
 
-// ----- findings -------------------------------------------------------------
-
-/// Render the reconciliation chain into ranked findings with jump targets.
 pub fn describe(ev: &Evidence) -> Vec<Finding> {
     let mut out = Vec::new();
 
@@ -428,11 +384,8 @@ pub fn describe(ev: &Evidence) -> Vec<Finding> {
         return out;
     };
 
-    // The object the source, dependencies, and health belong to: the owner,
-    // or a Terraform that reconciles on its own under a label owner.
     let chain = ev.reconciler.as_ref().unwrap_or(owner);
 
-    // Headline.
     if ev.self_is_owner {
         out.push(finding(
             0,
@@ -450,7 +403,6 @@ pub fn describe(ev: &Evidence) -> Vec<Finding> {
         ));
     }
 
-    // Owner block.
     out.push(finding(0, Level::Heading, "Owner"));
     push_flux_object(&mut out, owner, ev.self_is_owner);
     if let Some(reconciler) = &ev.reconciler {
@@ -462,7 +414,6 @@ pub fn describe(ev: &Evidence) -> Vec<Finding> {
         push_flux_object(&mut out, reconciler, true);
     }
 
-    // Source block.
     if !is_operator_kind(&chain.reference.kind) {
         out.push(finding(0, Level::Heading, "Source"));
     }
@@ -481,7 +432,6 @@ pub fn describe(ev: &Evidence) -> Vec<Finding> {
         None => out.push(finding(1, Level::Info, "no source resolved")),
     }
 
-    // Dependencies.
     if !ev.deps.is_empty() {
         out.push(finding(0, Level::Heading, "Depends on"));
         for dep in &ev.deps {
@@ -493,7 +443,6 @@ pub fn describe(ev: &Evidence) -> Vec<Finding> {
         }
     }
 
-    // Reconciliation summary: what, if anything, is blocking.
     out.push(finding(0, Level::Heading, "Reconciliation"));
     for line in reconciliation_summary(ev, chain) {
         out.push(finding(1, line.0, line.1));
@@ -502,7 +451,6 @@ pub fn describe(ev: &Evidence) -> Vec<Finding> {
     out
 }
 
-/// The owner's health, for the headline and its own line.
 fn owner_health_level(owner: &Node) -> Level {
     match owner.obj.as_ref() {
         None => Level::Warn,
@@ -515,9 +463,7 @@ fn owner_health_level(owner: &Node) -> Level {
     }
 }
 
-/// Append the owner's own detail lines (state, suspend, revisions).
 fn push_flux_object(out: &mut Vec<Finding>, owner: &Node, self_is_owner: bool) {
-    // The owner's identity line (with a jump target unless it's the selection).
     let mut head = finding(
         1,
         owner_health_level(owner),
@@ -602,8 +548,6 @@ fn dep_line(dep: &Node) -> String {
     format!("{} — {state}", dep.reference.name)
 }
 
-/// What's blocking reconciliation, or that it's healthy. `owner` is the
-/// object the source and dependencies belong to.
 fn reconciliation_summary(ev: &Evidence, owner: &Node) -> Vec<(Level, String)> {
     let mut out = Vec::new();
     if let Some(o) = owner.obj.as_ref()
@@ -665,7 +609,6 @@ fn finding(indent: u8, level: Level, text: impl Into<String>) -> Finding {
     }
 }
 
-/// Join `status`, `reason`, `message` compactly (dropping empties).
 fn join(status: &str, reason: &str, msg: &str) -> String {
     let mut s = status.to_string();
     if !reason.is_empty() {
@@ -677,7 +620,6 @@ fn join(status: &str, reason: &str, msg: &str) -> String {
     s
 }
 
-/// Trim a revision/message to something that fits on a line.
 fn short(s: &str) -> String {
     crate::text::ellipsize(s.trim(), 80)
 }
@@ -758,7 +700,6 @@ mod tests {
         );
         assert!(owner_ref(&instance("Helm")).is_none());
 
-        // No labels → not managed.
         assert!(owner_ref(&obj(json!({"metadata":{"name":"x"}}))).is_none());
     }
 
@@ -775,7 +716,7 @@ mod tests {
         let src = source_ref(&ks).unwrap();
         assert_eq!(src.kind, "GitRepository");
         assert_eq!(src.name, "flux-system");
-        assert_eq!(src.namespace, "flux-system"); // defaulted to owner ns
+        assert_eq!(src.namespace, "flux-system");
         let deps = depends_on(&ks);
         assert_eq!(deps.len(), 2);
         assert_eq!(deps[0].kind, "Kustomization");
@@ -859,7 +800,6 @@ mod tests {
             "{joined}"
         );
         assert!(joined.contains("reconciled at"), "{joined}");
-        // The owner line carries a jump target.
         let owner_line = f.iter().find(|x| x.text == "Kustomization/apps").unwrap();
         assert_eq!(owner_line.target.as_ref().unwrap().plural, "kustomizations");
     }

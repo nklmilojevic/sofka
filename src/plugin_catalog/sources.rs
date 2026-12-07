@@ -107,7 +107,6 @@ impl Source {
                 }
                 root.join(location)
             };
-            // Check the spelling before I/O. Canonical paths are checked when read.
             if !path.starts_with(root)
                 || path
                     .components()
@@ -271,7 +270,6 @@ impl Settings {
                 } else {
                     directory.join(path)
                 };
-                // Normalization keeps aliases from changing installation ownership.
                 let mut normalized = PathBuf::new();
                 for part in path.components() {
                     match part {

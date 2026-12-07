@@ -3,12 +3,6 @@ use std::net::IpAddr;
 use http::Uri;
 use kube::{Config, config::KubeconfigError};
 
-/// Inspect `NO_PROXY` / `no_proxy` without mutating the process environment
-/// and return a warning for each active variable that contains non-empty
-/// entries we cannot match as a host, IP address, or CIDR range.
-///
-/// Empty entries (such as a trailing comma) are silently ignored when matching
-/// and do not warn.
 pub(super) fn check_env() -> Vec<String> {
     check_env_with(|name| std::env::var(name).ok())
 }
@@ -23,8 +17,6 @@ fn check_env_with(env: impl Fn(&str) -> Option<String>) -> Vec<String> {
         if dropped > 0 {
             warnings.push(dropped_warning(name, dropped));
         }
-        // A non-blank NO_PROXY hides no_proxy, so do not also warn about an
-        // inactive lowercase value.
         if name == "NO_PROXY" && !value.trim().is_empty() {
             break;
         }
@@ -32,8 +24,6 @@ fn check_env_with(env: impl Fn(&str) -> Option<String>) -> Vec<String> {
     warnings
 }
 
-/// Names the variable and counts the entries, but never quotes them: the
-/// environment can hold values that should not reach stderr or a log.
 fn dropped_warning(name: &str, dropped: usize) -> String {
     let (entries, are) = if dropped == 1 {
         ("entry", "is")
@@ -60,10 +50,6 @@ fn is_valid_entry(entry: &str) -> bool {
         || entry.parse::<Uri>().is_ok_and(|uri| uri.host().is_some())
 }
 
-/// Resolve and install `config.proxy_url` from an explicit kubeconfig
-/// `proxy-url` or the process proxy environment variables (`HTTPS_PROXY`,
-/// `HTTP_PROXY`, `ALL_PROXY`, and their lowercase counterparts), honoring
-/// `NO_PROXY` / `no_proxy` for environment-derived proxies.
 pub(super) fn apply(
     config: &mut Config,
     explicit_proxy: Option<&str>,
@@ -79,7 +65,6 @@ fn resolve_proxy(
     explicit_proxy: Option<&str>,
     env: impl Fn(&str) -> Option<String>,
 ) -> Result<Option<Uri>, KubeconfigError> {
-    // An explicit kubeconfig proxy takes priority over environment exclusions.
     if let Some(url) = explicit_proxy.map(str::trim).filter(|url| !url.is_empty()) {
         return url
             .parse::<Uri>()
@@ -108,8 +93,6 @@ fn resolve_proxy(
         return Ok(None);
     }
 
-    // Ignore unparsable environment proxies to match kube-rs behavior; explicit
-    // kubeconfig proxy-url entries still fail fast above.
     Ok(proxy.parse::<Uri>().ok())
 }
 
@@ -219,7 +202,6 @@ mod tests {
             ("https://api.example.com", "*.example.com", true),
             ("https://example.com", "*.example.com", false),
             ("https://api.example.com", "*example.com", false),
-            // Trailing DNS dots on server host or NO_PROXY entries.
             ("https://api.example.com.:6443", "example.com", true),
             ("https://api.example.com:6443", "example.com.", true),
             ("https://example.com.:6443", "example.com.", true),
@@ -280,7 +262,6 @@ mod tests {
                 .collect()
         };
 
-        // HTTP cluster uses HTTP_PROXY, ignoring HTTPS_PROXY.
         let env = env_map(&[
             ("HTTP_PROXY", "http://http-proxy:8080"),
             ("HTTPS_PROXY", "http://https-proxy:8443"),
@@ -291,14 +272,12 @@ mod tests {
         .unwrap();
         assert_eq!(got.unwrap().to_string(), "http://http-proxy:8080/");
 
-        // HTTPS cluster uses HTTPS_PROXY, ignoring HTTP_PROXY.
         let got = resolve_proxy(&"https://api.local:6443".parse().unwrap(), None, |k| {
             env.get(k).cloned()
         })
         .unwrap();
         assert_eq!(got.unwrap().to_string(), "http://https-proxy:8443/");
 
-        // ALL_PROXY / all_proxy acts as fallback for both HTTP and HTTPS.
         let env = env_map(&[("ALL_PROXY", "socks5h://user:pass@socks.local:1080")]);
         for server in ["http://api.local:8080", "https://api.local:6443"] {
             let got =
@@ -309,7 +288,6 @@ mod tests {
             );
         }
 
-        // Lowercase all_proxy fallback when uppercase is empty.
         let env = env_map(&[("ALL_PROXY", ""), ("all_proxy", "http://fallback:3128")]);
         let got = resolve_proxy(&"https://api.local:6443".parse().unwrap(), None, |k| {
             env.get(k).cloned()
@@ -317,7 +295,6 @@ mod tests {
         .unwrap();
         assert_eq!(got.unwrap().to_string(), "http://fallback:3128/");
 
-        // NO_PROXY with trailing dot suppresses ALL_PROXY.
         let env = env_map(&[
             ("ALL_PROXY", "http://fallback:3128"),
             ("NO_PROXY", "api.local.,"),
@@ -328,7 +305,6 @@ mod tests {
         .unwrap();
         assert!(got.is_none());
 
-        // Explicit kubeconfig proxy-url overrides both env proxies and NO_PROXY=*.
         let env = env_map(&[("HTTPS_PROXY", "http://env:8080"), ("NO_PROXY", "*")]);
         let got = resolve_proxy(
             &"https://api.local:6443".parse().unwrap(),
@@ -338,7 +314,6 @@ mod tests {
         .unwrap();
         assert_eq!(got.unwrap().to_string(), "http://explicit:9090/");
 
-        // Malformed env-derived proxies are ignored rather than aborting config loading.
         for var in ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"] {
             let env = env_map(&[(var, "http://[bad proxy")]);
             let server = if var == "HTTP_PROXY" {
@@ -351,7 +326,6 @@ mod tests {
             assert!(got.is_none(), "{var}");
         }
 
-        // Malformed explicit kubeconfig proxy-url still returns an error.
         let err = resolve_proxy(
             &"https://api.local:6443".parse().unwrap(),
             Some("http://[bad proxy"),
@@ -369,22 +343,18 @@ mod tests {
                 .collect()
         };
 
-        // Empty entries and trailing commas do not warn.
         let env = env_map(&[("NO_PROXY", "localhost,127.0.0.1,")]);
         assert!(check_env_with(|k| env.get(k).cloned()).is_empty());
 
-        // Unrecognized non-empty entries warn with count only, never quoting values.
         let env = env_map(&[("NO_PROXY", "<local>,localhost,a b")]);
         assert_eq!(
             check_env_with(|k| env.get(k).cloned()),
             vec!["NO_PROXY: ignoring 2 entries that are not a host, IP address or CIDR range"]
         );
 
-        // Non-blank NO_PROXY hides no_proxy so no_proxy does not emit a second warning.
         let env = env_map(&[("NO_PROXY", "localhost"), ("no_proxy", "<local>")]);
         assert!(check_env_with(|k| env.get(k).cloned()).is_empty());
 
-        // Blank NO_PROXY falls through to no_proxy.
         let env = env_map(&[("NO_PROXY", "  "), ("no_proxy", "<local>")]);
         assert_eq!(
             check_env_with(|k| env.get(k).cloned()),

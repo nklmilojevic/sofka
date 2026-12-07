@@ -130,7 +130,6 @@ impl App {
             }
             None => self.kind.clone()?,
         };
-        // Preserve the selected API resource when it has the same type.
         if let Some(selected) = &self.kind
             && selected.ar.api_version == kind.ar.api_version
             && selected.ar.kind == kind.ar.kind
@@ -187,7 +186,6 @@ impl App {
         }
     }
 
-    /// Apply the config opt-in while retaining an explicit CLI opt-in.
     pub fn configure_native_describe(&mut self, configured: bool) {
         self.native_describe = self.native_describe_override || configured;
         if !self.native_describe
@@ -201,8 +199,6 @@ impl App {
         }
     }
 
-    /// Whether `e` can edit the open document: YAML, describe, and the
-    /// decoded Secret, which edits the values as text.
     pub fn document_editable(&self) -> bool {
         self.document_source.as_ref().is_some_and(|source| {
             matches!(
@@ -215,14 +211,10 @@ impl App {
         })
     }
 
-    /// Whether the open dialog was raised from a document view, so the
-    /// renderer keeps the document underneath it.
     pub fn confirm_over_document(&self) -> bool {
         self.confirm_return == Mode::Detail && self.document_source.is_some()
     }
 
-    /// Read the open document again once an interactive command (the
-    /// editor) returns, so an edit shows without turning on refresh.
     pub(super) fn reload_document(&mut self) {
         if self.mode != Mode::Detail || !self.document_editable() {
             return;

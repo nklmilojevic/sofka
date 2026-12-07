@@ -74,14 +74,34 @@ update. Regenerate the lockfile with Cargo and commit it with the manifest chang
 - Every user-visible behaviour change gets a test that drives it through
   `handle_key`, not by calling the internal method directly.
 - Things that must stay in sync:
-  - the `enter` match in `src/app/navigation.rs`, `views::BUILTIN_DRILLS`, and
-    `views::builtin_drill_group`
+  - `views::BUILTIN_DRILL_SPECS`, `views::BUILTIN_DRILLS`, and the `BuiltinDrill`
+    match in `src/app/navigation.rs` (enforced by tests in `src/views.rs`)
   - a new key or built-in command and its rows in `docs/keys.md`,
     `docs/keybindings.md`, the `?` help text in `src/ui/help.rs`, and
     `docs/features.md` (enforced by drift tests in `src/app/tests.rs`)
   - a new config field and `docs/configuration.md`
 - Do not edit `Cargo.lock` by hand. Renovate owns dependency bumps.
-- Do not add comments or doc comments to code you are not otherwise changing.
+
+### Comments
+
+- Do not add narration, section banners, commented-out code, workaround
+  explanations, or `///`/`//!` doc comments on crate-internal items.
+  `src/lib.rs` declares no stable public API; the binary is the product.
+- When our own code has a non-obvious behavior or constraint, fix it in code
+  (rename, extract, type, shared constant, or test) instead of adding prose or
+  `keep in sync` / `do not remove` comments.
+- Only these comments are allowed:
+  - legal or license headers
+  - non-obvious behavior forced by an external dependency, platform, vendor, or
+    protocol we cannot reshape, verified against upstream docs or crate source
+  - `clap` derive `///` doc attributes compiled into CLI `--help` output
+    (`src/main.rs`, `src/plugin_cli.rs`, `src/k9s_import.rs`) and the
+    crate-level disclaimer in `src/lib.rs`
+  - `// SAFETY:` preconditions on `unsafe` blocks
+  - issue or RFC links for constraints code cannot express
+- Only allow `#[allow(...)]` / `#[expect(...)]` suppressions when the lint is
+  style-only, a complexity threshold, or faulty. Never suppress correctness,
+  safety, suspicious, or dead-code lints; fix the underlying code.
 
 ## Engineering invariants
 

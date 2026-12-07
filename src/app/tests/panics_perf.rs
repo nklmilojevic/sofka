@@ -28,9 +28,6 @@ async fn namespace_switch_with_configured_sort_on_last_column_never_panics_or_sh
     assert!(app.sort_desc);
     draw_once(&mut app, 120, 24);
 
-    // Switch from <all> to a single namespace via the `n` namespace picker.
-    // Removing the leading NAMESPACE column shrinks headers by 1; draw_table
-    // must not panic OOB and sort must stay anchored to MEM.
     app.ns_list = vec!["<all>".into(), "default".into(), "prod".into()];
     app.handle_key(press(KeyCode::Char('n'))).unwrap();
     for c in "default".chars() {
@@ -45,7 +42,6 @@ async fn namespace_switch_with_configured_sort_on_last_column_never_panics_or_sh
     assert!(app.sort_desc);
     draw_once(&mut app, 120, 24);
 
-    // Switch back to <all> via `n` picker (`Up` moves from `default` to `<all>`).
     app.handle_key(press(KeyCode::Char('n'))).unwrap();
     app.handle_key(press(KeyCode::Up)).unwrap();
     app.handle_key(press(KeyCode::Enter)).unwrap();
@@ -83,7 +79,6 @@ async fn namespace_switch_keeps_configured_middle_column_anchored_and_applies_ns
     assert!(!app.sort_desc);
     draw_once(&mut app, 120, 24);
 
-    // Switching to @prod picks up its namespace-scoped configured sort.
     app.handle_key(press(KeyCode::Char('n'))).unwrap();
     for c in "prod".chars() {
         app.handle_key(press(KeyCode::Char(c))).unwrap();
@@ -93,7 +88,6 @@ async fn namespace_switch_keeps_configured_middle_column_anchored_and_applies_ns
     assert!(app.sort_desc);
     draw_once(&mut app, 120, 24);
 
-    // Switching back to <all> via `0` restores the base pods sort without shifting.
     app.handle_key(press(KeyCode::Char('0'))).unwrap();
     assert!(app.all_namespaces());
     assert_eq!(app.display_headers()[app.sort_column.unwrap()], "STATUS");
@@ -196,7 +190,6 @@ async fn sorting_custom_columns_with_nan_and_inf_never_panics_driftsort() {
         draw_once(&mut app, 100, 24);
     }
 
-    // Also verify SortKey::cmp_to directly on raw NaN / -0.0 / +0.0 / inf values.
     let mut keys = vec![
         SortKey::Num(f64::NAN),
         SortKey::Num(1.0),
@@ -233,9 +226,27 @@ async fn unified_quantity_filters_and_mem_formatting_work_through_keys() {
     app.handle_msg(Msg::Metrics {
         generation: app.generation,
         data: HashMap::from([
-            ("default/tiny".into(), (250, 256 * KI)),
-            ("default/mid".into(), (2_000, 512 * MI)),
-            ("default/huge".into(), (1_500_000, 2 * TI)),
+            (
+                "default/tiny".into(),
+                ResourceUsage {
+                    cpu_milli: 250,
+                    mem_bytes: 256 * KI,
+                },
+            ),
+            (
+                "default/mid".into(),
+                ResourceUsage {
+                    cpu_milli: 2_000,
+                    mem_bytes: 512 * MI,
+                },
+            ),
+            (
+                "default/huge".into(),
+                ResourceUsage {
+                    cpu_milli: 1_500_000,
+                    mem_bytes: 2 * TI,
+                },
+            ),
         ]),
         containers: HashMap::new(),
     });
@@ -299,8 +310,6 @@ async fn logs_toggle_timestamps_never_panics_with_brackets_utf8_or_json() {
             "[pod:app] 2026-01-01T00:00:00Z plain message".into(),
         ],
     });
-    // Cycle Raw -> Record -> Pretty -> Raw while toggling timestamps on/off at
-    // every mode via handle_key.
     for _ in 0..3 {
         for _ in 0..3 {
             app.handle_key(press(KeyCode::Char('t'))).unwrap();
@@ -309,7 +318,6 @@ async fn logs_toggle_timestamps_never_panics_with_brackets_utf8_or_json() {
         app.handle_key(press(KeyCode::Char('J'))).unwrap();
         draw_once(&mut app, 100, 24);
     }
-    // Ensure real prefixed timestamp lines still toggle properly.
     if !app.logs.timestamps {
         app.handle_key(press(KeyCode::Char('t'))).unwrap();
     }
@@ -342,7 +350,6 @@ async fn paused_out_of_order_log_batch_keeps_scroll_anchor() {
             .collect(),
     });
     draw_once(&mut app, 100, 12);
-    // Pause autoscroll by pressing Home then moving down 5 lines via handle_key.
     app.handle_key(press(KeyCode::Home)).unwrap();
     for _ in 0..5 {
         app.handle_key(press(KeyCode::Down)).unwrap();
@@ -351,7 +358,6 @@ async fn paused_out_of_order_log_batch_keeps_scroll_anchor() {
     let anchored_before = app.logs.view.lines[app.logs.view.scroll].clone();
     assert!(anchored_before.contains("anchor-1005"), "{anchored_before}");
 
-    // Deliver a batch of 500 earlier out-of-order lines in one Msg::LogLines.
     let batch: Vec<String> = (0..500)
         .rev()
         .map(|s| format!("2026-01-01T00:{:02}:{:02}Z early-{s}", s / 60, s % 60))
@@ -366,7 +372,6 @@ async fn paused_out_of_order_log_batch_keeps_scroll_anchor() {
 
 #[tokio::test]
 async fn logs_enforce_per_line_and_total_byte_budgets() {
-    // 1. BoundedLineReader caps oversized lines on a UTF-8 char boundary.
     let huge_utf8 = format!(
         "2026-01-01T00:00:00Z {}\n2026-01-01T00:00:01Z next\n",
         "🦀".repeat(logs::MAX_LOG_LINE_BYTES)
@@ -388,7 +393,6 @@ async fn logs_enforce_per_line_and_total_byte_budgets() {
         .unwrap();
     assert_eq!(second, "2026-01-01T00:00:01Z next");
 
-    // 1b. Exact max_bytes CRLF line must NOT be truncated by its trailing `\r`.
     let exact_crlf = format!("{}\r\nafter\r\n", "a".repeat(32));
     let mut cursor = futures_util::io::Cursor::new(exact_crlf.into_bytes());
     let first = reader.next_line(&mut cursor, 32).await.unwrap().unwrap();
@@ -396,7 +400,6 @@ async fn logs_enforce_per_line_and_total_byte_budgets() {
     let second = reader.next_line(&mut cursor, 32).await.unwrap().unwrap();
     assert_eq!(second, "after");
 
-    // 2. LogsView evicts oldest lines when total raw bytes exceed byte_cap.
     let (mut app, _rx) = test_app();
     app.mode = Mode::Logs;
     app.logs.byte_cap = 2048;
@@ -481,8 +484,6 @@ async fn selector_logs_include_native_sidecar_init_containers() {
         ["app", "envoy"]
     );
 
-    // End-to-end through `handle_key('l')` on a Deployment: verify log HTTP
-    // requests are opened for both `app` and `envoy`, and not for `migrate`.
     let (mut app, mut rx) = test_app();
     app.switch_kind("deployments");
     apply(
@@ -566,7 +567,6 @@ fn emit_xray_handles_owner_reference_cycles_and_deep_chains() {
         .unwrap()
     };
 
-    // Self-cycle: A -> A
     let a = obj_with_uid("a", "uid-a");
     let mut children = HashMap::new();
     children.insert("uid-a".to_string(), vec![("replicaset".into(), a.clone())]);
@@ -575,7 +575,6 @@ fn emit_xray_handles_owner_reference_cycles_and_deep_chains() {
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].name, "a");
 
-    // 2-node cycle: A -> B -> A
     let b = obj_with_uid("b", "uid-b");
     let mut children = HashMap::new();
     children.insert("uid-a".to_string(), vec![("replicaset".into(), b.clone())]);
@@ -586,7 +585,6 @@ fn emit_xray_handles_owner_reference_cycles_and_deep_chains() {
     assert_eq!(items[0].name, "a");
     assert_eq!(items[1].name, "b");
 
-    // Pathological depth > 64 is capped cleanly.
     let mut children = HashMap::new();
     for i in 0..100 {
         let child = obj_with_uid(&format!("n-{i}"), &format!("uid-{}", i + 1));
@@ -597,8 +595,6 @@ fn emit_xray_handles_owner_reference_cycles_and_deep_chains() {
     emit_xray("replicaset", &root, 0, &children, &mut items);
     assert_eq!(items.len(), 65);
 
-    // Adversarial diamond DAG (2^30 paths without a total item cap) terminates
-    // cleanly at the 10_000 item budget.
     let mut diamond = HashMap::new();
     for level in 0..30 {
         let left = obj_with_uid(&format!("l-{level}"), &format!("l-{}", level + 1));
@@ -670,7 +666,6 @@ async fn table_column_widths_large_store_avoids_full_store_scan() {
         "large table should only measure visible rows, not all 700 (warmed {warmed_after_initial})"
     );
 
-    // Watch update on an offscreen pod must not trigger a full-store width scan.
     apply(
         &mut app,
         json!({
@@ -686,7 +681,6 @@ async fn table_column_widths_large_store_avoids_full_store_scan() {
         "watch event on large table must not scan all 700 rows (warmed {warmed_after_watch})"
     );
 
-    // Scrolling via handle_key measures only the newly visible page.
     app.handle_key(press(KeyCode::PageDown)).unwrap();
     draw_once(&mut app, 120, 24);
     let warmed_after_page = app.rows_cache.borrow().cells.len();
@@ -738,12 +732,9 @@ async fn open_events_for_batches_initial_list_until_init_done() {
         "default",
     );
 
-    // Open events via `E` key.
     app.handle_key(press(KeyCode::Char('E'))).unwrap();
     assert_eq!(app.mode, Mode::Events);
 
-    // Receive the first Msg::Events snapshot, then drain briefly to verify no
-    // per-InitApply storm of snapshots was emitted.
     let mut snapshots = 0usize;
     let first = tokio::time::timeout(Duration::from_secs(5), async {
         loop {

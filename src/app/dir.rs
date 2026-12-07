@@ -1,28 +1,15 @@
-//! `:dir [path]` — browse local manifests and apply or delete them against the
-//! current context. Apply always goes through a `kubectl diff` preview first.
-//!
-//! The selection is rendered once with a client-side dry run into an
-//! in-memory snapshot. The diff, the guardrails, and the apply or delete all
-//! use that snapshot, passed to kubectl on stdin, so an edit made after the
-//! preview is never applied unseen and rendered Secrets never touch the disk.
-
 use super::*;
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
-/// File names that make a directory a kustomization, so it is applied with
-/// `-k` instead of `-f`.
 const KUSTOMIZATION_FILES: &[&str] = &["kustomization.yaml", "kustomization.yml", "Kustomization"];
 
-/// Cap on entries read from one directory in `:dir`.
 const MAX_DIR_ENTRIES: usize = 5_000;
 
-/// Cap on manifest file size opened in the detail viewer (4 MiB).
 pub(super) const MAX_MANIFEST_VIEW_BYTES: u64 = 4 * 1024 * 1024;
 
-/// Ceiling on one `kubectl` invocation from `:dir` (render, diff, apply, delete).
 const KUBECTL_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,9 +31,7 @@ impl DirEntryKind {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirEntry {
-    /// For display; lossy when the file name is not UTF-8.
     pub name: String,
-    /// The file name as the filesystem has it.
     pub file_name: OsString,
     pub kind: DirEntryKind,
     pub size: Option<u64>,
@@ -57,10 +42,7 @@ pub struct DirBrowser {
     pub path: PathBuf,
     pub entries: Vec<DirEntry>,
     pub state: ListState,
-    /// The plan whose apply preview is open in the diff view.
     pub preview: Option<DirPlan>,
-    /// Bumped by every render request and every listing change, so a result
-    /// for an earlier selection is dropped instead of opening.
     pub request: u64,
 }
 
@@ -79,8 +61,6 @@ impl DirVerb {
     }
 }
 
-/// One object from a rendered source, with its effective namespace (empty
-/// for a cluster-scoped object).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenderedObject {
     pub api_version: String,
@@ -89,13 +69,10 @@ pub struct RenderedObject {
     pub namespace: String,
 }
 
-/// A rendered selection, ready to diff, guard, and run.
 pub struct DirPlan {
     pub path: PathBuf,
-    /// The rendered objects as a JSON `List`, fed to kubectl on stdin.
     pub snapshot: String,
     pub objects: Vec<RenderedObject>,
-    /// `kubectl diff` output for an apply; `None` for a delete.
     pub diff: Option<String>,
 }
 
@@ -118,8 +95,6 @@ fn sort_dir_entries(out: &mut [DirEntry]) {
     });
 }
 
-/// The directories, kustomizations, and YAML/JSON manifests in `dir`,
-/// directories first. Hidden entries are skipped.
 pub(super) fn read_manifest_dir_limited(
     dir: &Path,
     limit: usize,
@@ -154,8 +129,6 @@ pub(super) fn read_manifest_dir_limited(
             kind,
             size: (kind == DirEntryKind::Manifest).then_some(meta.len()),
         });
-        // Keep memory bounded while preserving the exact globally sorted
-        // prefix across arbitrary `read_dir` order.
         if out.len() >= compact_at && out.len() > limit {
             sort_dir_entries(&mut out);
             out.truncate(limit);
@@ -179,8 +152,8 @@ fn is_kustomization(dir: &Path) -> bool {
     KUSTOMIZATION_FILES.iter().any(|f| dir.join(f).is_file())
 }
 
-/// Whether `kubectl` would split `path` on `,` because `-f` parses a
-/// comma-separated filename list (`-k` takes a single directory path).
+// Whether `kubectl` would split `path` on `,` because `-f` parses a
+// comma-separated filename list (`-k` takes a single directory path).
 pub(super) fn path_has_comma_for_f(path: &Path, kind: DirEntryKind) -> bool {
     kind != DirEntryKind::Kustomization && path.to_string_lossy().contains(',')
 }
@@ -188,8 +161,6 @@ pub(super) fn path_has_comma_for_f(path: &Path, kind: DirEntryKind) -> bool {
 const COMMA_PATH_ERROR: &str =
     "kubectl -f splits paths containing ','; rename the path or use a kustomization";
 
-/// Read a manifest file up to `max_bytes`, rejecting non-regular files,
-/// oversized files, and non-UTF-8 content.
 pub(super) fn read_manifest_file(path: &Path, max_bytes: u64) -> Result<Vec<String>, String> {
     use std::io::Read as _;
     // Check before opening so a FIFO or device node cannot block `open()`.
@@ -234,8 +205,6 @@ pub(super) fn read_manifest_file(path: &Path, max_bytes: u64) -> Result<Vec<Stri
     Ok(body.lines().map(String::from).collect())
 }
 
-/// The `-f`/`-k` source arguments for `path`: a kustomization is built with
-/// `-k`, a directory is read recursively, a file is read as is.
 pub(super) fn manifest_source(path: &Path, kind: DirEntryKind) -> Vec<OsString> {
     let path = path.as_os_str().to_os_string();
     match kind {
@@ -245,8 +214,6 @@ pub(super) fn manifest_source(path: &Path, kind: DirEntryKind) -> Vec<OsString> 
     }
 }
 
-/// Resolve the `:dir` argument: empty means the working directory, `~` is the
-/// home directory, and a relative path starts at the working directory.
 pub(super) fn resolve_dir_arg(arg: &str, cwd: &Path, home: Option<&Path>) -> PathBuf {
     let arg = arg.trim();
     let path = if arg.is_empty() {
@@ -278,8 +245,8 @@ impl KubectlOutput {
     }
 }
 
-/// Run kubectl, writing `stdin` concurrently with draining stdout and stderr so
-/// payloads larger than the OS pipe buffer never deadlock.
+// Run kubectl, writing `stdin` concurrently with draining stdout and stderr so
+// payloads larger than the OS pipe buffer never deadlock.
 async fn run_kubectl(argv: Vec<OsString>, stdin: Option<&str>) -> Result<KubectlOutput, String> {
     run_kubectl_with_timeout(argv, stdin, KUBECTL_TIMEOUT).await
 }
@@ -356,8 +323,6 @@ pub(super) async fn run_kubectl_with_timeout(
     }
 }
 
-/// The objects of a client-side dry run (`-o json`: one object, or a `List`
-/// of several), without the last-applied annotation the dry run adds.
 pub(super) fn rendered_objects(
     json: &str,
 ) -> Result<(Vec<serde_json::Value>, Vec<RenderedObject>), String> {
@@ -405,8 +370,6 @@ pub(super) fn rendered_objects(
     Ok((items, objects))
 }
 
-/// Render `source` with a client-side dry run, snapshot it in memory, and
-/// (for an apply) diff the snapshot against the cluster.
 pub(super) async fn plan(
     base: Vec<OsString>,
     verb: DirVerb,
@@ -455,7 +418,6 @@ pub(super) async fn plan(
 }
 
 impl App {
-    /// `:dir [path]` — open the manifest browser at `path`.
     pub(super) fn open_dir(&mut self, arg: &str) {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let home = std::env::var_os("HOME").map(PathBuf::from);
@@ -469,8 +431,6 @@ impl App {
         }
     }
 
-    /// List `path` and select `keep` (or the first entry). Returns whether
-    /// the listing succeeded.
     fn load_dir(&mut self, path: PathBuf, keep: Option<&OsStr>) -> bool {
         match read_manifest_dir_limited(&path, MAX_DIR_ENTRIES) {
             Ok((entries, truncated)) => {
@@ -529,7 +489,6 @@ impl App {
             Some(Action::Delete) => self.dir_plan(DirVerb::Delete),
             _ => {}
         }
-        // A render started for another row must not open for this one.
         if self.dir.state.selected() != before {
             self.dir.request += 1;
         }
@@ -554,8 +513,6 @@ impl App {
         self.load_dir(parent, child.as_deref());
     }
 
-    /// Base `kubectl` argv for `:dir` operations, pinned to the active context
-    /// and (when a concrete single namespace is active) to that namespace.
     pub(super) fn dir_kubectl_base(&self) -> Result<Vec<OsString>, String> {
         if self.namespace_is_pattern() {
             return Err(
@@ -642,8 +599,6 @@ impl App {
         )));
     }
 
-    /// `a` / `d` — render the selection off-thread. An apply opens its diff
-    /// when it arrives; a delete goes straight to its guardrails and dialog.
     fn dir_plan(&mut self, verb: DirVerb) {
         if self.deny_readonly() {
             return;
@@ -694,8 +649,6 @@ impl App {
         path: PathBuf,
         result: Result<DirPlan, String>,
     ) {
-        // Superseded by a later request, or the browser was left: the result
-        // belongs to a selection that is no longer on screen.
         if request != self.dir.request || self.mode != Mode::Dir {
             return;
         }
@@ -744,7 +697,6 @@ impl App {
         }
     }
 
-    /// `a` in an apply preview — confirm and apply the previewed snapshot.
     pub(super) fn dir_request_apply(&mut self) {
         if self.dir.preview.is_none() || self.deny_readonly() {
             return;
@@ -756,14 +708,10 @@ impl App {
         self.dir_confirm(DirVerb::Apply, plan);
     }
 
-    /// Check the guardrails for every rendered object, by its own resource
-    /// and namespace, then open the confirmation.
     fn dir_confirm(&mut self, verb: DirVerb, plan: DirPlan) {
         let mut groups: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
         for o in &plan.objects {
             let group = o.api_version.rsplit_once('/').map_or("", |(g, _)| g);
-            // A guessed plural could miss a guardrail written for the real
-            // one (`networkpolicys`), so an undiscovered kind is refused.
             let Some(kind) = self.cluster.resolve_in_group(&o.kind, group) else {
                 self.flash_warn(&format!(
                     "can't check guardrails: {} {} is not in this cluster's discovered resources",
@@ -872,8 +820,6 @@ impl App {
     }
 }
 
-/// `kubectl diff` output with the temp-file headers replaced by one line per
-/// object, named the way kubectl names it (`apps.v1.Deployment.ns.name`).
 pub(super) fn preview_lines(diff: &str) -> Vec<String> {
     let mut out = Vec::new();
     // Only the `--- ` / `+++ ` file headers immediately following a `diff `
@@ -904,7 +850,6 @@ pub(super) fn preview_lines(diff: &str) -> Vec<String> {
     out
 }
 
-/// `path` with the home directory shown as `~`.
 pub fn display_path(path: &Path) -> String {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     match home.as_deref().and_then(|h| path.strip_prefix(h).ok()) {
@@ -914,7 +859,6 @@ pub fn display_path(path: &Path) -> String {
     }
 }
 
-/// `applied k8s/app.yaml: deployment.apps/web configured (+2 more)`.
 pub(super) fn manifest_summary(verb: &str, path: &str, out: &str) -> String {
     let past = if verb == "apply" {
         "applied"

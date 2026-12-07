@@ -1,15 +1,3 @@
-//! User-configurable table views: custom columns for any resource kind, plus
-//! the CRD `additionalPrinterColumns` fallback for unknown custom resources.
-//!
-//! Views come from config (see [`crate::config::ViewConfig`]) keyed by
-//! apiVersion/plural (`"cert-manager.io/v1/certificates"`, `"v1/pods"`),
-//! group/plural, bare plural, or lowercased kind — most specific key wins.
-//! Column values are extracted with JSON Pointer (RFC 6901) against the
-//! object as served by the API: `/metadata/…`, `/apiVersion` and `/kind`
-//! resolve alongside `/spec/…` and `/status/…`. Config is validated here at
-//! load time; problems become warnings, never panics, so a bad view can't
-//! take down the TUI.
-
 use std::borrow::Cow;
 use std::collections::HashMap;
 
@@ -18,28 +6,18 @@ use kube::core::DynamicObject;
 use kube::discovery::ApiResource;
 use serde_json::Value;
 
-/// How a custom column's value is rendered and sorted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ColumnKind {
     Metric(crate::columns::MetricColumn),
     Builtin,
     #[default]
     Text,
-    /// Container image tag, sorted as text.
     ImageTag,
-    /// Text that also drives the row's status coloring.
     Status,
-    /// Sorted numerically.
     Number,
-    /// Kubernetes quantity (`500m`, `1Gi`, `2k`) — sorted by value.
     Quantity,
     QuantityFormat(QuantityFormat),
-    /// RFC 3339 timestamp — rendered as compact elapsed time (`3d4h`, or
-    /// `in 30d` for the future), sorted by the timestamp.
     Time,
-    /// A condition lookup using [`UserColumn::condition_match`] and
-    /// [`UserColumn::pointer`]. Shows `status` (`True`/`False`/`Unknown`)
-    /// and controls row colors like `Status`.
     Condition,
 }
 
@@ -97,74 +75,45 @@ impl ConditionMatch {
     }
 }
 
-/// One compiled custom column.
 #[derive(Debug, Clone)]
 pub struct UserColumn {
-    /// Header, uppercased for display.
     pub header: String,
-    /// JSON Pointer, or the value to match for a condition lookup.
     pub pointer: String,
-    /// Additional JSON Pointers, tried in order when the value is missing or null.
     pub fallback_pointers: Vec<String>,
     pub kind: ColumnKind,
-    /// Shown only in wide mode (`w`).
     pub wide: bool,
     pub width: Option<u16>,
     pub align: Option<Align>,
-    /// The condition field to match against [`Self::pointer`].
     pub condition_match: ConditionMatch,
-    /// The output field for a condition lookup. `Condition` reads `status`.
     pub condition_field: Option<String>,
-    /// Shown, sorted, and colored in place of a missing or null value.
     pub default: Option<String>,
-    /// Extracts part of a string value — see [`apply_regex`].
     pub regex: Option<regex::Regex>,
 }
 
-/// A compiled per-kind view.
 #[derive(Debug, Clone, Default)]
 pub struct View {
     pub columns: Vec<UserColumn>,
-    /// Initial sort: (header, descending).
     pub sort: Option<(String, bool)>,
-    /// Replace the curated columns entirely instead of overlaying them.
     pub replace: bool,
-    /// Uppercased headers that render first and stay fixed during horizontal
-    /// scrolling, in this order. `None` keeps the default fixed columns.
     pub pin: Option<Vec<String>>,
-    /// JSON Pointer to the name of the node this kind's objects name — see
-    /// [`node_pointer`].
     pub node: Option<String>,
-    /// Where `enter` drills to — see [`drill_for`].
     pub drill: Option<Drill>,
-    /// References to other objects, for the adjacent view — see
-    /// [`crate::adjacent::rules_for`].
     pub refs: Vec<crate::adjacent::RefRule>,
-    /// Kinds whose objects this kind owns, scanned for children by the
-    /// adjacent view.
     pub children: Vec<String>,
 }
 
-/// A configured drill-down: `enter` on a row opens `kind`, scoped by the
-/// selectors `labels` and `fields` yield for that row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Drill {
-    /// Target kind as the user named it (alias, plural, or kind); resolved
-    /// against the cluster when the drill happens.
     pub kind: String,
-    /// Label selector template with `{name}` / `{namespace}` placeholders.
     pub labels: Option<String>,
-    /// Field selector template, same placeholders.
     pub fields: Option<String>,
 }
 
 impl Drill {
-    /// The label selector for one row: placeholders filled from its metadata.
     pub fn labels_for(&self, obj: &DynamicObject) -> Option<String> {
         self.labels.as_deref().map(|t| fill_placeholders(t, obj))
     }
 
-    /// The field selector for one row, likewise.
     pub fn fields_for(&self, obj: &DynamicObject) -> Option<String> {
         self.fields.as_deref().map(|t| fill_placeholders(t, obj))
     }
@@ -178,13 +127,70 @@ fn fill_placeholders(template: &str, obj: &DynamicObject) -> String {
         .replace("{namespace}", namespace)
 }
 
-/// The placeholders a drill's `labels` template may use.
 const DRILL_PLACEHOLDERS: &[&str] = &["name", "namespace"];
 
-/// Kinds whose `enter` has a built-in drill-down (the arms of `App::drill`),
-/// by plural. A configured `drill` on one of these would never be consulted,
-/// so [`compile`] rejects it with a warning instead of letting it sit there
-/// doing nothing. Keep in step with the match in `src/app/navigation.rs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuiltinDrill {
+    Namespaces,
+    Nodes,
+    WorkloadPods,
+    Services,
+    Rbac,
+    Pods,
+    NsResources,
+    ApiResources,
+    CronJobs,
+    Crds,
+    Helm,
+    HelmHistory,
+    RolloutHistory,
+    HelmReleases,
+}
+
+pub const BUILTIN_DRILL_SPECS: &[(&str, &str, BuiltinDrill)] = &[
+    ("rbac.authorization.k8s.io", "roles", BuiltinDrill::Rbac),
+    (
+        "rbac.authorization.k8s.io",
+        "clusterroles",
+        BuiltinDrill::Rbac,
+    ),
+    (
+        "rbac.authorization.k8s.io",
+        "rolebindings",
+        BuiltinDrill::Rbac,
+    ),
+    (
+        "rbac.authorization.k8s.io",
+        "clusterrolebindings",
+        BuiltinDrill::Rbac,
+    ),
+    ("", "namespaces", BuiltinDrill::Namespaces),
+    ("", "nodes", BuiltinDrill::Nodes),
+    ("apps", "deployments", BuiltinDrill::WorkloadPods),
+    ("apps", "statefulsets", BuiltinDrill::WorkloadPods),
+    ("apps", "daemonsets", BuiltinDrill::WorkloadPods),
+    ("apps", "replicasets", BuiltinDrill::WorkloadPods),
+    ("batch", "jobs", BuiltinDrill::WorkloadPods),
+    ("batch", "cronjobs", BuiltinDrill::CronJobs),
+    ("", "services", BuiltinDrill::Services),
+    ("", "pods", BuiltinDrill::Pods),
+    (
+        "apiextensions.k8s.io",
+        "customresourcedefinitions",
+        BuiltinDrill::Crds,
+    ),
+    ("", "helm", BuiltinDrill::Helm),
+    ("", "helmhistory", BuiltinDrill::HelmHistory),
+    (
+        "helm.toolkit.fluxcd.io",
+        "helmreleases",
+        BuiltinDrill::HelmReleases,
+    ),
+    ("apps", "rollouthistory", BuiltinDrill::RolloutHistory),
+    ("", "ns-resources", BuiltinDrill::NsResources),
+    ("", "api-resources", BuiltinDrill::ApiResources),
+];
+
 pub const BUILTIN_DRILLS: &[&str] = &[
     "roles",
     "clusterroles",
@@ -209,44 +215,29 @@ pub const BUILTIN_DRILLS: &[&str] = &[
     "api-resources",
 ];
 
-/// The API group that owns a built-in drill plural, or `None` when `plural`
-/// has no built-in drill. Keep in step with [`BUILTIN_DRILLS`] and the `enter`
-/// match in `src/app/navigation.rs`.
-fn builtin_drill_group(plural: &str) -> Option<&'static str> {
-    match plural {
-        "namespaces" | "nodes" | "services" | "pods" | "helm" | "helmhistory" | "ns-resources"
-        | "api-resources" => Some(""),
-        "deployments" | "statefulsets" | "daemonsets" | "replicasets" | "rollouthistory" => {
-            Some("apps")
-        }
-        "jobs" | "cronjobs" => Some("batch"),
-        "roles" | "clusterroles" | "rolebindings" | "clusterrolebindings" => {
-            Some("rbac.authorization.k8s.io")
-        }
-        "customresourcedefinitions" => Some("apiextensions.k8s.io"),
-        "helmreleases" => Some("helm.toolkit.fluxcd.io"),
-        _ => None,
-    }
+pub fn builtin_drill(group: &str, plural: &str) -> Option<BuiltinDrill> {
+    BUILTIN_DRILL_SPECS
+        .iter()
+        .find_map(|&(g, p, drill)| (g == group && p == plural).then_some(drill))
 }
 
-/// The plural a view key names: the last segment of `apiVersion/plural`,
-/// `group/plural`, or a bare plural, without any `:layout` or `@namespace`
-/// suffix. A key that is a lowercased kind (`pod`) isn't a plural and won't
-/// match anything here.
+fn builtin_drill_group(plural: &str) -> Option<&'static str> {
+    BUILTIN_DRILL_SPECS
+        .iter()
+        .find_map(|&(group, p, _)| (p == plural).then_some(group))
+}
+
 pub(crate) fn key_plural(key: &str) -> &str {
     let last = key.rsplit('/').next().unwrap_or(key);
     let last = last.split('@').next().unwrap_or(last);
     last.split(':').next().unwrap_or(last)
 }
 
-/// The named layout a view key selects (`pods:images@prod` → `images`), if any.
 pub(crate) fn key_layout(key: &str) -> Option<&str> {
     let base = key.split('@').next().unwrap_or(key);
     base.split_once(':').map(|(_, layout)| layout)
 }
 
-/// Split a resource argument into the resource and the named layout it
-/// selects: `pods:images` → (`pods`, `images`).
 pub fn split_layout(resource: &str) -> (&str, Option<&str>) {
     match resource.split_once(':') {
         Some((resource, layout)) => (resource, Some(layout)),
@@ -254,7 +245,6 @@ pub fn split_layout(resource: &str) -> (&str, Option<&str>) {
     }
 }
 
-/// Layout names `-o` and `:layout` accept besides the configured ones.
 pub const RESERVED_LAYOUTS: &[&str] = &["default", "wide"];
 
 fn valid_layout_name(name: &str) -> bool {
@@ -263,12 +253,10 @@ fn valid_layout_name(name: &str) -> bool {
         && !name.contains(|c: char| c.is_whitespace() || matches!(c, '@' | ':' | '/'))
 }
 
-/// The namespace a view key is qualified with (`pods@prod` → `prod`), if any.
 pub(crate) fn key_namespace(key: &str) -> Option<&str> {
     key.rsplit('/').next()?.split_once('@').map(|(_, ns)| ns)
 }
 
-/// The `{…}` tokens in a template that aren't in [`DRILL_PLACEHOLDERS`].
 fn unknown_placeholders(template: &str) -> Vec<String> {
     let mut unknown = Vec::new();
     let mut rest = template;
@@ -284,36 +272,17 @@ fn unknown_placeholders(template: &str) -> Vec<String> {
     unknown
 }
 
-/// Kinds whose objects name a node, and the JSON Pointer that holds the name.
-/// A row that names a node can jump to it (`o`, and `enter` where the kind has
-/// no drill-down of its own). Data, not control flow: a kind common enough to
-/// ship gets a row here — the treatment `FLUX_OBJECT_COLUMNS` gives Flux —
-/// and `[views."…"].node` overrides a row or adds a kind without one.
-///
-/// Keyed like `[views."…"]` and matched against the same keys, so a row can be
-/// as specific as it needs to be: `group/plural` here, because a plural alone
-/// would hand Karpenter's pointer to any other group's `nodeclaims`.
 const NODE_REFS: &[(&str, &str)] = &[
     ("v1/pods", "/spec/nodeName"),
-    // Karpenter writes the node's name onto the claim once it registers.
     ("karpenter.sh/nodeclaims", "/status/nodeName"),
 ];
 
-/// Kinds whose rows select objects of another kind, as a `drill` would:
-/// `(view key, target kind, label selector)`. Like [`NODE_REFS`], data for a
-/// kind common enough to ship, keyed `group/plural` so another group's
-/// `nodepools` keeps its own `enter`. A configured `[views."…"].drill` wins,
-/// so these aren't in [`BUILTIN_DRILLS`].
 const DRILL_REFS: &[(&str, &str, &str)] = &[(
     "karpenter.sh/nodepools",
     "nodeclaims.karpenter.sh",
     "karpenter.sh/nodepool={name}",
 )];
 
-/// A per-kind setting, resolved key by key in [`lookup`]'s precedence rather
-/// than off whichever single view `lookup` picks: a more specific view that
-/// sets only columns mustn't mask a setting on a broader key, which would
-/// ignore it with no way to see why.
 fn setting<'a, T: ?Sized>(
     views: &'a HashMap<String, View>,
     ar: &ApiResource,
@@ -325,9 +294,6 @@ fn setting<'a, T: ?Sized>(
         .find_map(|k| views.get(&k).and_then(&pick))
 }
 
-/// Where `enter` drills for a kind: a configured `[views."…"].drill` wins
-/// over the built-in table. Kinds with a built-in drill-down (workloads to
-/// pods, CRDs to their resources, …) never consult this.
 pub fn drill_for<'a>(
     views: &'a HashMap<String, View>,
     ar: &ApiResource,
@@ -350,8 +316,6 @@ pub fn drill_for<'a>(
     })
 }
 
-/// The pointer to a kind's node name: an explicit `[views."…"].node` wins over
-/// the built-in table.
 pub fn node_pointer<'a>(
     views: &'a HashMap<String, View>,
     ar: &ApiResource,
@@ -368,15 +332,11 @@ pub fn node_pointer<'a>(
     })
 }
 
-/// A comparable cell value for typed sorting, mirrored into the app's private
-/// sort key (quantities, numbers, and times sort by value, not lexically).
 pub enum SortValue {
     Num(f64),
     Text(String),
 }
 
-/// Validate and compile the raw `[views]` config. Invalid columns/sorts are
-/// skipped with an actionable warning instead of dropping the whole config.
 pub fn compile(
     raw: &HashMap<String, crate::config::ViewConfig>,
 ) -> (HashMap<String, View>, Vec<String>) {
@@ -530,9 +490,6 @@ pub fn compile(
                 }
                 kind = ColumnKind::Builtin;
             }
-            // A condition column's path is the condition *type* name, not a
-            // pointer — conditions are found by name because their array
-            // order isn't guaranteed by anything.
             if kind == ColumnKind::Condition {
                 if matches!(c.path, Some(crate::config::ColumnPaths::Multiple(_)))
                     || pointer.is_empty()
@@ -869,7 +826,6 @@ fn valid_column_pointer(path: &str) -> bool {
     true
 }
 
-/// Parse a view's `sort` value: `"READY"`, `"READY:asc"`, or `"READY:desc"`.
 fn parse_sort(key: &str, s: &str, warnings: &mut Vec<String>) -> Option<(String, bool)> {
     let (col, dir) = match s.rsplit_once(':') {
         Some((c, d)) => (c, Some(d.trim())),
@@ -893,9 +849,6 @@ fn parse_sort(key: &str, s: &str, warnings: &mut Vec<String>) -> Option<(String,
     Some((col, desc))
 }
 
-/// The keys a resource's view can be configured under, most specific first:
-/// `apiVersion/plural`, `group/plural`, plural, then lowercased kind.
-/// Try all namespace-qualified keys before the unqualified keys.
 pub(crate) fn lookup_keys(ar: &ApiResource, namespace: Option<&str>) -> Vec<String> {
     let plural = ar.plural.to_lowercase();
     let mut keys = vec![format!("{}/{plural}", ar.api_version.to_lowercase())];
@@ -915,7 +868,6 @@ pub(crate) fn lookup_keys(ar: &ApiResource, namespace: Option<&str>) -> Vec<Stri
     keys
 }
 
-/// Find the view for a resource, most specific key first.
 pub fn lookup<'a>(
     views: &'a HashMap<String, View>,
     ar: &ApiResource,
@@ -926,11 +878,6 @@ pub fn lookup<'a>(
         .find_map(|k| views.get(&k))
 }
 
-/// Find the view for a resource in a named layout: `key:layout@namespace`
-/// for every key form, then `key:layout`. Without a layout, or when the kind
-/// has no such layout, the default view from [`lookup`]. Only its columns,
-/// `replace`, `pin`, and `sort` are read; [`drill_for`], [`node_pointer`], and the
-/// adjacent rules resolve from [`lookup_keys`], which never names a layout.
 pub fn lookup_layout<'a>(
     views: &'a HashMap<String, View>,
     ar: &ApiResource,
@@ -952,7 +899,6 @@ pub fn lookup_layout<'a>(
         .or_else(|| lookup(views, ar, namespace))
 }
 
-/// The named layouts configured for a resource in any namespace, sorted.
 pub fn layouts_for(views: &HashMap<String, View>, ar: &ApiResource) -> Vec<String> {
     let keys = lookup_keys(ar, None);
     let mut names: Vec<String> = views
@@ -969,28 +915,13 @@ pub fn layouts_for(views: &HashMap<String, View>, ar: &ApiResource) -> Vec<Strin
     names
 }
 
-/// Resolve a JSON Pointer against the object as served by the API:
-/// `/metadata/…` and `/apiVersion`/`/kind` come from the typed fields, the
-/// rest from the body (`DynamicObject::data` holds spec/status/…).
 pub fn extract(obj: &DynamicObject, pointer: &str) -> Option<Value> {
     extract_ref(obj, pointer).map(Extracted::into_value)
 }
 
-/// A custom column's extracted value, borrowed wherever the object already
-/// holds it in the shape the renderer needs: `DynamicObject::data` is already
-/// a `Value` tree, and `ObjectMeta`'s scalars and label/annotation values are
-/// already `String`s. A column pointing at a 100-element array or a nested
-/// object therefore formats it where it lies instead of deep-cloning the whole
-/// subtree first, and only the finished cell allocates.
-///
-/// `Owned` covers the metadata shapes that have to be serialized to answer the
-/// pointer at all (`ownerReferences`, whole `metadata`, timestamps).
 pub(crate) enum Extracted<'a> {
-    /// A node of the object body.
     Json(&'a Value),
-    /// A string the object already stores as one.
     Text(&'a str),
-    /// A value that had to be built to answer the pointer.
     Owned(Value),
 }
 
@@ -1003,8 +934,6 @@ impl<'a> Extracted<'a> {
         }
     }
 
-    /// The string form, when the value is one — text, time and quantity
-    /// columns all want this and nothing else.
     fn as_str(&self) -> Option<&str> {
         match self {
             Extracted::Text(s) => Some(s),
@@ -1013,7 +942,6 @@ impl<'a> Extracted<'a> {
         }
     }
 
-    /// Give up the borrow. Only [`extract`]'s owned callers pay this.
     fn into_value(self) -> Value {
         match self {
             Extracted::Json(v) => v.clone(),
@@ -1022,7 +950,6 @@ impl<'a> Extracted<'a> {
         }
     }
 
-    /// The rendered cell — the one allocation the extraction path owes.
     fn render(&self) -> String {
         match self {
             Extracted::Text(s) => (*s).into(),
@@ -1048,7 +975,6 @@ impl<'a> Extracted<'a> {
     }
 }
 
-/// [`extract`] without the clone. See [`Extracted`].
 pub(crate) fn extract_ref<'a>(obj: &'a DynamicObject, pointer: &str) -> Option<Extracted<'a>> {
     if let Some(rest) = pointer.strip_prefix("/metadata")
         && (rest.is_empty() || rest.starts_with('/'))
@@ -1068,9 +994,6 @@ pub(crate) fn extract_ref<'a>(obj: &'a DynamicObject, pointer: &str) -> Option<E
     obj.data.pointer(pointer).map(Extracted::Json)
 }
 
-/// Resolve metadata without serializing the entire `ObjectMeta` for every
-/// custom-column cell. Complex or whole-metadata requests still serialize the
-/// selected value, preserving the exact JSON Pointer behavior and output.
 fn extract_metadata<'a>(meta: &'a kube::core::ObjectMeta, rest: &str) -> Option<Extracted<'a>> {
     if rest.is_empty() {
         return serde_json::to_value(meta).ok().map(Extracted::Owned);
@@ -1079,9 +1002,6 @@ fn extract_metadata<'a>(meta: &'a kube::core::ObjectMeta, rest: &str) -> Option<
     let field = path.split_once('/').map_or(path, |(field, _)| field);
     let tail = &path[field.len()..];
 
-    // A `String` field ObjectMeta already holds: the cell is that string.
-    // A pointer that walks further into a JSON string matches nothing, which
-    // is what serializing it and walking `tail` used to conclude the long way.
     macro_rules! text {
         ($value:expr) => {{
             let s: &str = $value;
@@ -1132,9 +1052,7 @@ fn extract_string_map<'a>(
         return None;
     }
     // JSON Pointer unescapes `~1` before `~0`; doing so in this order also
-    // preserves the RFC-defined meaning of tokens such as `~01`. A label or
-    // annotation value is borrowed straight out of the map — the whole map
-    // used to be serialized to JSON to read one key out of it.
+    // preserves the RFC-defined meaning of tokens such as `~01`.
     if token.contains('~') {
         let key = token.replace("~1", "/").replace("~0", "~");
         map.get(&key).map(|v| Extracted::Text(v.as_str()))
@@ -1143,7 +1061,6 @@ fn extract_string_map<'a>(
     }
 }
 
-/// Render one custom column's cell. Missing values read as `<none>`.
 pub fn render_cell(obj: &DynamicObject, col: &UserColumn, now: i64) -> String {
     if matches!(col.kind, ColumnKind::Metric(_)) {
         return "-".into();
@@ -1188,16 +1105,12 @@ fn render_image_tag(v: &Extracted<'_>) -> String {
     }
 }
 
-/// A `Condition` column's status, or its default when the condition or its
-/// status is absent.
 fn condition_status_or_default<'a>(obj: &'a DynamicObject, col: &'a UserColumn) -> Option<&'a str> {
     condition_value(obj, &col.pointer, col.condition_match, "status")
         .filter(|value| !value.is_null())
         .map_or(col.default.as_deref(), Value::as_str)
 }
 
-/// Read a non-`Condition` column through a JSON Pointer or condition filter,
-/// falling back to the column's default when the value is missing or null.
 fn cell_value<'a>(obj: &'a DynamicObject, col: &'a UserColumn) -> Option<Extracted<'a>> {
     let value = lookup_value(obj, col);
     match &col.default {
@@ -1216,9 +1129,6 @@ fn lookup_value<'a>(obj: &'a DynamicObject, col: &UserColumn) -> Option<Extracte
     })
 }
 
-/// The first capture group of a string value, or the whole match when the
-/// pattern has no group. Values that don't match, a first group that didn't
-/// take part, and values that aren't strings stay as they are.
 fn apply_regex<'a>(value: Extracted<'a>, regex: &regex::Regex) -> Extracted<'a> {
     let range = |s: &str| {
         let captures = regex.captures(s)?;
@@ -1261,14 +1171,12 @@ fn raw_value<'a>(obj: &'a DynamicObject, col: &UserColumn) -> Option<Extracted<'
     }
 }
 
-/// Read the status of a condition selected by type name.
 pub fn condition_status(obj: &DynamicObject, cond_type: &str) -> Option<String> {
     condition_value(obj, cond_type, ConditionMatch::Type, "status")?
         .as_str()
         .map(str::to_string)
 }
 
-/// Read the first available output field from matching conditions.
 fn condition_value<'a>(
     obj: &'a DynamicObject,
     value: &str,
@@ -1293,9 +1201,6 @@ fn render_value(v: &Value) -> String {
     }
 }
 
-/// Timestamps render as compact elapsed time (`3d4h`); a future timestamp
-/// (e.g. a certificate's `notAfter`) reads `in 30d`. Values that don't parse
-/// as RFC 3339 fall back to the raw string.
 fn render_time(v: &Extracted<'_>, now: i64) -> String {
     let Some(s) = v.as_str() else {
         return v.render();
@@ -1313,58 +1218,55 @@ fn render_time(v: &Extracted<'_>, now: i64) -> String {
     }
 }
 
-/// Comparable value of a custom column's cell: numbers, quantities, and times
-/// sort by value (missing/unparseable last in ascending order), text sorts
-/// case-insensitively.
 pub fn sort_value(obj: &DynamicObject, col: &UserColumn, now: i64) -> SortValue {
-    if col.kind == ColumnKind::Condition {
-        return SortValue::Text(
+    match col.kind {
+        ColumnKind::Condition => SortValue::Text(
             condition_status_or_default(obj, col)
                 .unwrap_or_default()
                 .to_lowercase(),
-        );
-    }
-    let v = cell_value(obj, col);
-    match col.kind {
+        ),
         ColumnKind::ImageTag => SortValue::Text(
-            v.as_ref()
+            cell_value(obj, col)
+                .as_ref()
                 .map(render_image_tag)
                 .unwrap_or_default()
                 .to_lowercase(),
         ),
-        ColumnKind::Number => {
-            SortValue::Num(v.as_ref().and_then(Extracted::number).unwrap_or(f64::MAX))
-        }
-        ColumnKind::Quantity => {
-            SortValue::Num(v.as_ref().and_then(Extracted::quantity).unwrap_or(f64::MAX))
-        }
+        ColumnKind::Number => SortValue::Num(
+            cell_value(obj, col)
+                .as_ref()
+                .and_then(Extracted::number)
+                .unwrap_or(f64::MAX),
+        ),
+        ColumnKind::Quantity => SortValue::Num(
+            cell_value(obj, col)
+                .as_ref()
+                .and_then(Extracted::quantity)
+                .unwrap_or(f64::MAX),
+        ),
         ColumnKind::QuantityFormat(format) => SortValue::Num(
-            v.as_ref()
+            cell_value(obj, col)
+                .as_ref()
                 .and_then(|value| format.value(value))
                 .unwrap_or(f64::MAX),
         ),
-        // Elapsed seconds, like AGE: ascending = most recent (or furthest in
-        // the future) first, unknowns last.
         ColumnKind::Time => SortValue::Num(
-            v.as_ref()
+            cell_value(obj, col)
+                .as_ref()
                 .and_then(Extracted::as_str)
                 .and_then(|s| s.parse::<Timestamp>().ok())
                 .map(|ts| (now - ts.as_second()) as f64)
                 .unwrap_or(f64::MAX),
         ),
-        // Condition is handled above (its "pointer" is a condition name, not
-        // something `extract` understands).
-        ColumnKind::Text
-        | ColumnKind::Status
-        | ColumnKind::Condition
-        | ColumnKind::Metric(_)
-        | ColumnKind::Builtin => SortValue::Text(
-            v.as_ref()
-                .map(Extracted::render)
-                .unwrap_or_default()
-                .to_lowercase()
-                .to_string(),
-        ),
+        ColumnKind::Text | ColumnKind::Status | ColumnKind::Metric(_) | ColumnKind::Builtin => {
+            SortValue::Text(
+                cell_value(obj, col)
+                    .as_ref()
+                    .map(Extracted::render)
+                    .unwrap_or_default()
+                    .to_lowercase(),
+            )
+        }
     }
 }
 
@@ -1382,15 +1284,11 @@ fn quantity_of(v: &Value) -> Option<f64> {
     }
 }
 
-/// Parse a Kubernetes quantity (`500m` → 0.5, `1Gi` → 1073741824, `2k` →
-/// 2000) into its base-unit value.
 pub fn parse_quantity(s: &str) -> Option<f64> {
     let s = s.trim();
     if s.is_empty() {
         return None;
     }
-    // Two-char binary suffixes must be tried before the one-char decimal ones
-    // (`1Gi` would otherwise strip a bogus trailing `i`).
     const SUFFIXES: &[(&str, f64)] = &[
         ("Ki", 1024.0),
         ("Mi", 1024.0 * 1024.0),
@@ -1424,10 +1322,6 @@ pub fn parse_quantity(s: &str) -> Option<f64> {
     s.parse::<f64>().ok().filter(|n| n.is_finite())
 }
 
-/// Build a view from CRD printer columns for resources without a user view.
-/// Equality filters on condition type or status select the first available
-/// output field. Other filters and wildcards are skipped. Columns with
-/// priority above zero appear only in wide mode, like kubectl's `-o wide`.
 pub fn printer_columns_view(crd: &Value, version: &str) -> Option<View> {
     let versions = crd.pointer("/spec/versions")?.as_array()?;
     let ver = versions
@@ -1445,8 +1339,6 @@ pub fn printer_columns_view(crd: &Value, version: &str) -> Option<View> {
                 Some("date") => ColumnKind::Time,
                 _ => ColumnKind::Text,
             };
-            // Only the status output controls condition colors.
-            // Other output fields keep the CRD column type.
             if let Some((condition_match, cond, field)) = condition_json_path(json_path) {
                 let (kind, condition_field) = if field == "status" {
                     (ColumnKind::Condition, None)
@@ -1499,10 +1391,6 @@ pub fn printer_columns_view(crd: &Value, version: &str) -> Option<View> {
     }
 }
 
-/// Recognize a condition equality filter on `type` or `status` with a simple
-/// output field. Accept single or double quotes, spaces inside the filter,
-/// and optional outer braces.
-/// Return the selector, value, and output field, or `None` for other paths.
 pub fn condition_json_path(path: &str) -> Option<(ConditionMatch, String, String)> {
     let p = path.trim();
     let p = p
@@ -1533,9 +1421,6 @@ pub fn condition_json_path(path: &str) -> Option<(ConditionMatch, String, String
         .then(|| (selector, t.to_string(), field.to_string()))
 }
 
-/// Convert a simple kubectl JSONPath (`.status.phase`,
-/// `.spec.ports[0].port`) to a JSON Pointer. Expressions with filters,
-/// wildcards, quoting, or recursive descent aren't representable — `None`.
 pub fn json_path_to_pointer(path: &str) -> Option<String> {
     let path = path.trim();
     let path = path
@@ -1582,7 +1467,6 @@ pub fn json_path_to_pointer(path: &str) -> Option<String> {
     Some(out)
 }
 
-/// RFC 6901 escaping for one pointer segment.
 fn escape_segment(seg: &str) -> String {
     seg.replace('~', "~0").replace('/', "~1")
 }
@@ -1981,7 +1865,6 @@ mod tests {
         assert_eq!(col.kind, ColumnKind::Condition);
         assert_eq!(col.pointer, "Ready");
 
-        // Lookup is by condition type, regardless of array order.
         let obj: DynamicObject = serde_json::from_value(json!({
             "apiVersion": "cert-manager.io/v1", "kind": "Certificate",
             "metadata": {"name": "tls"},
@@ -1996,7 +1879,6 @@ mod tests {
             SortValue::Text(t) => assert_eq!(t, "false"),
             SortValue::Num(_) => panic!("conditions sort as text"),
         }
-        // A missing condition reads as <none>, not a panic or a lie.
         let bare: DynamicObject = serde_json::from_value(json!({
             "apiVersion": "cert-manager.io/v1", "kind": "Certificate",
             "metadata": {"name": "new"}
@@ -2034,7 +1916,6 @@ mod tests {
                 "lastTransitionTime".into()
             ))
         );
-        // cert-manager writes the filter with spaces around `==`.
         for path in [
             r#".status.conditions[?(@.type == "Ready")].status"#,
             r#".status.conditions[?( @.type=="Ready" )].status"#,
@@ -2049,7 +1930,6 @@ mod tests {
             condition_json_path(".status.conditions[?(@.status == 'True')].reason"),
             Some((ConditionMatch::Status, "True".into(), "reason".into()))
         );
-        // Nested fields, wildcards, and non-condition paths stay untranslated.
         assert_eq!(
             condition_json_path(r#".status.conditions[?(@.type=="Ready")].foo.bar"#),
             None
@@ -2105,7 +1985,6 @@ mod tests {
             align = "diagonal"
             "#,
         );
-        // Bad pointer skipped, unknown type/align degrade to defaults.
         assert_eq!(warnings.len(), 3, "{warnings:?}");
         assert!(warnings[0].contains("JSON Pointer"));
         let v = &views["widgets"];
@@ -2436,11 +2315,8 @@ mod tests {
             node_pointer(&views, &claims, None),
             Some("/status/nodeName")
         );
-        // A kind the table doesn't list names no node until config says where.
         let pools = ar("karpenter.sh", "NodePool", "nodepools");
         assert_eq!(node_pointer(&views, &pools, None), None);
-        // Rows are scoped to their group: a same-named plural elsewhere
-        // (or PodMetrics, whose plural is also `pods`) gets nothing.
         let other_claims = ar("example.com", "NodeClaim", "nodeclaims");
         assert_eq!(node_pointer(&views, &other_claims, None), None);
         let pod_metrics = ar("metrics.k8s.io", "PodMetrics", "pods");
@@ -2456,7 +2332,6 @@ mod tests {
             "#,
         );
         assert!(warnings.is_empty(), "{warnings:?}");
-        // Config overrides a shipped row and adds a kind without one.
         assert_eq!(
             node_pointer(&configured, &claims, None),
             Some("/status/providerID")
@@ -2476,8 +2351,6 @@ mod tests {
             kind: "Widget".into(),
             plural: "widgets".into(),
         };
-        // The most specific key wins for columns and sort, but it sets no
-        // `node` — the broader key's must still be found.
         let (views, warnings) = compile_toml(
             r#"
             [views."example.com/v1/widgets"]
@@ -2511,7 +2384,6 @@ mod tests {
             "#,
         );
         assert_eq!(node_pointer(&views, &pods, None), Some("/status/hostName"));
-        // A path that isn't a pointer is dropped with a warning, like columns.
         assert_eq!(views["widgets"].node, None);
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("JSON Pointer"), "{}", warnings[0]);
@@ -2536,7 +2408,6 @@ mod tests {
             "#,
         );
         assert!(warnings.is_empty(), "{warnings:?}");
-        // Found on the broader key even though the narrower one matches first.
         let drill = drill_for(&views, &pools, None).expect("drill configured");
         assert_eq!(drill.kind, "nodeclaims");
         let pool = obj(json!({"metadata": {"name": "default"}}));
@@ -2545,7 +2416,6 @@ mod tests {
             Some("karpenter.sh/nodepool=default")
         );
         assert_eq!(drill.fields_for(&pool), None);
-        // A target that needs no selector is allowed.
         let (views, warnings) = compile_toml(
             r#"
             [views.nodepools]
@@ -2619,10 +2489,15 @@ mod tests {
 
     #[test]
     fn builtin_drills_leave_other_api_groups_configurable() {
+        let spec_plurals: Vec<&str> = BUILTIN_DRILL_SPECS.iter().map(|&(_, p, _)| p).collect();
+        assert_eq!(BUILTIN_DRILLS, spec_plurals.as_slice());
         for plural in BUILTIN_DRILLS {
+            let group = builtin_drill_group(plural).unwrap_or_else(|| {
+                panic!("BUILTIN_DRILLS entry {plural} missing from BUILTIN_DRILL_SPECS")
+            });
             assert!(
-                builtin_drill_group(plural).is_some(),
-                "BUILTIN_DRILLS entry {plural} missing from builtin_drill_group"
+                builtin_drill(group, plural).is_some(),
+                "BUILTIN_DRILLS entry {group}/{plural} missing from builtin_drill"
             );
         }
 
@@ -2761,9 +2636,6 @@ mod tests {
         );
     }
 
-    /// The borrowed extraction must answer every pointer exactly as the owned
-    /// one did — it is the same function now, so this pins the shapes that
-    /// actually get borrowed rather than cloned.
     #[test]
     fn borrowed_extraction_matches_the_owned_value_it_replaced() {
         let big: Vec<Value> = (0..100).map(|i| json!({"i": i})).collect();
@@ -2782,7 +2654,6 @@ mod tests {
             "status": {"phase": "Ready"}
         }));
 
-        // Borrowed straight out of the body: no subtree is cloned to read it.
         assert!(matches!(
             extract_ref(&o, "/spec/items"),
             Some(Extracted::Json(_))
@@ -2791,7 +2662,6 @@ mod tests {
             extract_ref(&o, "/spec/nested/deep"),
             Some(Extracted::Json(_))
         ));
-        // Borrowed straight out of ObjectMeta / a label map.
         assert!(matches!(
             extract_ref(&o, "/metadata/name"),
             Some(Extracted::Text("w1"))
@@ -2808,7 +2678,6 @@ mod tests {
             extract_ref(&o, "/apiVersion"),
             Some(Extracted::Text("example.com/v1"))
         ));
-        // Still owned: these have to be built to answer the pointer at all.
         assert!(matches!(
             extract_ref(&o, "/metadata/generation"),
             Some(Extracted::Owned(_))
@@ -2818,7 +2687,6 @@ mod tests {
             Some(Extracted::Owned(_))
         ));
 
-        // Whatever the representation, the owned answer is unchanged.
         for pointer in [
             "/spec/items",
             "/spec/nested/deep",
@@ -2834,7 +2702,6 @@ mod tests {
             "/apiVersion",
             "/kind",
             "/status/phase",
-            // A pointer walking into a string still matches nothing.
             "/metadata/name/nope",
             "/metadata/labels/app/nope",
             "/spec/missing",
@@ -2844,8 +2711,6 @@ mod tests {
         }
     }
 
-    /// Rendering and sorting read the borrowed value, so they must produce
-    /// what they produced when every extraction was a fresh `Value`.
     #[test]
     fn borrowed_cells_render_and_sort_unchanged() {
         let o = obj(json!({
@@ -2878,7 +2743,6 @@ mod tests {
             "<none>"
         );
 
-        // A quantity and a number reached through a borrowed label string.
         match sort_value(&o, &col("/spec/cpu", ColumnKind::Quantity), now) {
             SortValue::Num(n) => assert_eq!(n, 0.25),
             SortValue::Text(t) => panic!("quantity sorts numerically, got {t}"),
@@ -2913,7 +2777,6 @@ mod tests {
         assert_eq!(extract(&o, "/apiVersion"), Some(json!("example.com/v1")));
         assert_eq!(extract(&o, "/kind"), Some(json!("Widget")));
         assert_eq!(extract(&o, "/spec/missing"), None);
-        // `/metadataX` must not be mistaken for a metadata pointer.
         assert_eq!(extract(&o, "/metadataX"), None);
     }
 
@@ -3099,7 +2962,6 @@ mod tests {
                 "old": "2020-01-01T00:00:00Z", "new": "2030-01-01T00:00:00Z"
             }
         }));
-        // Lexically "1Gi" < "500m" — by value it must be the other way.
         let q = |p: &str| {
             num(sort_value(
                 &o,
@@ -3108,7 +2970,6 @@ mod tests {
             ))
         };
         assert!(q("/spec/small") < q("/spec/big"));
-        // Lexically "10" < "9".
         let n = |p: &str| {
             num(sort_value(
                 &o,
@@ -3117,7 +2978,6 @@ mod tests {
             ))
         };
         assert!(n("/spec/nine") < n("/spec/ten"));
-        // Ascending time = most recent first (smaller elapsed).
         let t = |p: &str| {
             num(sort_value(
                 &o,
@@ -3126,7 +2986,6 @@ mod tests {
             ))
         };
         assert!(t("/spec/new") < t("/spec/old"));
-        // Missing values sort last in ascending order.
         assert_eq!(q("/spec/missing"), f64::MAX);
         assert_eq!(n("/spec/missing"), f64::MAX);
         assert_eq!(t("/spec/missing"), f64::MAX);
@@ -3147,7 +3006,6 @@ mod tests {
             Some("/metadata/name".into())
         );
         assert_eq!(json_path_to_pointer(".spec.a~b"), Some("/spec/a~0b".into()));
-        // Filters, wildcards, recursion: not representable as pointers.
         assert_eq!(
             json_path_to_pointer(r#".status.conditions[?(@.type=="Ready")].status"#),
             None
@@ -3188,8 +3046,6 @@ mod tests {
         let view = printer_columns_view(&crd, "v1").unwrap();
         assert!(!view.replace);
         let headers: Vec<&str> = view.columns.iter().map(|c| c.header.as_str()).collect();
-        // Condition filters translate to a by-name lookup of the selected
-        // field; only the genuinely untranslatable wildcard column is skipped.
         assert_eq!(
             headers,
             vec![
@@ -3213,7 +3069,6 @@ mod tests {
             view.columns[7].condition_field.as_deref(),
             Some("lastTransitionTime")
         );
-        // The version without printer columns yields nothing.
         assert!(printer_columns_view(&crd, "v1alpha1").is_none());
         assert!(printer_columns_view(&crd, "v9").is_none());
     }
@@ -3320,7 +3175,6 @@ mod tests {
             &cells[1..4],
             ["False", "DependencyNotReady", "waiting on source"]
         );
-        // Only the status field colors the row.
         assert_eq!(status_idx, Some(1));
     }
 }

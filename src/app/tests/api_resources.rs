@@ -83,14 +83,12 @@ async fn ctrl_a_and_palette_commands_open_api_resources_browser() {
     assert!(rendered.contains("○ snapshot"));
     assert!(rendered.contains("deployments.apps"));
 
-    // Wide mode adds SCALABLE.
     app.handle_key(press(KeyCode::Char('w'))).unwrap();
     assert_eq!(
         app.display_headers()[..],
         ["NAME", "ALIASES", "APIVERSION", "SCOPE", "KIND", "SCALABLE"]
     );
 
-    // Palette `:aliases` and `:api-resources` open the same browser.
     type_resource_query(&mut app, "pods");
     assert!(!app.api_resources_active());
     type_resource_query(&mut app, "aliases");
@@ -116,7 +114,6 @@ async fn filter_by_alias_or_group_and_enter_opens_exact_resource() {
     app.handle_key(ctrl(KeyCode::Char('a'))).unwrap();
     assert!(app.api_resources_active());
 
-    // Filter by CRD short name `certs`.
     app.handle_key(press(KeyCode::Char('/'))).unwrap();
     for c in "certs".chars() {
         app.handle_key(press(KeyCode::Char(c))).unwrap();
@@ -124,7 +121,6 @@ async fn filter_by_alias_or_group_and_enter_opens_exact_resource() {
     app.handle_key(press(KeyCode::Enter)).unwrap();
     assert_eq!(row_names(&app), ["certificates.cert-manager.io"]);
 
-    // Enter drills into the CRD in the current namespace; Esc returns.
     app.handle_key(press(KeyCode::Enter)).unwrap();
     assert_eq!(app.kind_plural, "certificates");
     let ar = &app.kind.as_ref().unwrap().ar;
@@ -137,7 +133,6 @@ async fn filter_by_alias_or_group_and_enter_opens_exact_resource() {
     app.handle_key(press(KeyCode::Esc)).unwrap();
     assert!(app.api_resources_active());
 
-    // Filter to colliding `events.k8s.io/v1` events and drill into that exact group.
     app.handle_key(press(KeyCode::Esc)).unwrap();
     app.handle_key(press(KeyCode::Char('/'))).unwrap();
     for c in "events.k8s.io".chars() {
@@ -159,14 +154,12 @@ async fn refresh_updates_discovery_and_keeps_rows_on_error() {
     let initial_count = app.rows().len();
     assert!(initial_count > 0);
 
-    // Pressing `r` begins an async refresh while keeping existing rows visible.
     app.handle_key(press(KeyCode::Char('r'))).unwrap();
     assert!(!app.store.synced);
     assert_eq!(app.rows().len(), initial_count);
     let claim = current_claim(&app);
     let request = app.api_resources_request;
 
-    // A failure restores synced state and preserves existing rows.
     app.handle_msg(Msg::ApiResourcesRefreshed {
         epoch: app.context_epoch,
         generation: app.generation,
@@ -179,7 +172,6 @@ async fn refresh_updates_discovery_and_keeps_rows_on_error() {
     assert!(app.flash_err);
     assert!(app.flash.contains("connection refused"), "{}", app.flash);
 
-    // Refresh again and receive a discovery with a new CRD.
     app.handle_key(press(KeyCode::Char('r'))).unwrap();
     let claim = current_claim(&app);
     let request = app.api_resources_request;
@@ -209,7 +201,6 @@ async fn overlapping_refreshes_drop_superseded_responses_before_applying_discove
     app.handle_key(ctrl(KeyCode::Char('a'))).unwrap();
     assert!(app.api_resources_active());
 
-    // Trigger two overlapping refreshes.
     app.handle_key(press(KeyCode::Char('r'))).unwrap();
     let first_claim = current_claim(&app);
     let first_request = app.api_resources_request;
@@ -219,7 +210,6 @@ async fn overlapping_refreshes_drop_superseded_responses_before_applying_discove
     let second_request = app.api_resources_request;
     assert!(second_request > first_request);
 
-    // The newer response arrives first and updates discovery and rows.
     let newer = crate::k8s::Discovery::from_legacy(vec![json!({
         "groupVersion": "newer.io/v1",
         "resources": [
@@ -237,7 +227,6 @@ async fn overlapping_refreshes_drop_superseded_responses_before_applying_discove
     assert_eq!(row_names(&app), ["gadgets.newer.io"]);
     assert!(app.cluster.resolve("gadgets").is_some());
 
-    // The slower first response arrives later and must be ignored.
     let older = crate::k8s::Discovery::from_legacy(vec![json!({
         "groupVersion": "older.io/v1",
         "resources": [
@@ -364,7 +353,6 @@ async fn history_distinguishes_browser_from_colliding_crd_in_both_directions() {
     app.cluster
         .register_kind("example.com", "ApiResource", "api-resources", true);
 
-    // Open the synthetic browser via Ctrl+A, then switch to the colliding CRD.
     app.handle_key(ctrl(KeyCode::Char('a'))).unwrap();
     assert!(app.api_resources_active());
 
@@ -373,11 +361,9 @@ async fn history_distinguishes_browser_from_colliding_crd_in_both_directions() {
     assert_eq!(app.kind_plural, "api-resources");
     assert_eq!(app.kind.as_ref().unwrap().ar.group, "example.com");
 
-    // `[` returns to the synthetic browser (not the colliding CRD).
     app.handle_key(press(KeyCode::Char('['))).unwrap();
     assert!(app.api_resources_active());
 
-    // `]` returns to the colliding CRD with its exact API group.
     app.handle_key(press(KeyCode::Char(']'))).unwrap();
     assert!(!app.api_resources_active());
     assert_eq!(app.kind_plural, "api-resources");
@@ -437,7 +423,6 @@ async fn same_group_and_plural_across_api_versions_stay_separate_rows() {
     assert!(rendered.contains("example.io/v1"));
     assert!(rendered.contains("Widget"));
 
-    // Enter opens each version's exact kind independently.
     let first_version = app.rows()[0].data["apiVersion"]
         .as_str()
         .unwrap()
@@ -457,8 +442,6 @@ async fn same_group_and_plural_across_api_versions_stay_separate_rows() {
     app.handle_key(press(KeyCode::Enter)).unwrap();
     assert_eq!(app.kind.as_ref().unwrap().ar.api_version, second_version);
 
-    // Switching namespace records the drilled version/kind in history;
-    // navigating to the other kind and back restores the exact version/kind.
     let drilled_version = app.kind.as_ref().unwrap().ar.api_version.clone();
     let drilled_kind = app.kind.as_ref().unwrap().ar.kind.clone();
     app.handle_key(press(KeyCode::Char('0'))).unwrap();

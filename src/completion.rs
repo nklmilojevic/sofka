@@ -63,8 +63,6 @@ pub fn try_complete() -> bool {
             .try_complete(args.clone(), std::env::current_dir().ok().as_deref());
         return true;
     }
-    // Isolate synchronous credential helpers and discard their diagnostics.
-    // The parent bounds the whole request, including client construction.
     let result = (|| {
         let exe = std::env::current_exe().ok()?;
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -552,11 +550,8 @@ mod tests {
         for (case, exit_early) in [("normal-exit", true), ("timeout", false)] {
             let pid_file = dir.join(format!("{case}.pid"));
             let script = if exit_early {
-                // Spawn a long-lived descendant that stays in our process group,
-                // write its PID, emit stdout, and exit cleanly.
                 "sleep 30 >/dev/null 2>&1 </dev/null & echo $! > \"$PID_FILE\"; printf 'ok\\n'; exit 0"
             } else {
-                // Spawn a long-lived descendant and wait past the timeout.
                 "sleep 30 >/dev/null 2>&1 </dev/null & echo $! > \"$PID_FILE\"; sleep 30"
             };
             let mut command = tokio::process::Command::new("/bin/sh");
@@ -582,10 +577,8 @@ mod tests {
                 .trim()
                 .parse()
                 .unwrap();
-            // Give the kernel a brief moment to finish reaping the killed descendant.
             let deadline = std::time::Instant::now() + Duration::from_secs(2);
             loop {
-                // SAFETY: signal 0 probes existence of the test's own descendant PID.
                 if unsafe { libc::kill(pid, 0) } == -1
                     && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
                 {
@@ -636,8 +629,6 @@ mod tests {
                         Ok(())
                     });
                 }
-                // Intentionally detached so it outlives the worker and keeps
-                // stdout open; the parent test kills its PID on cleanup.
                 #[allow(clippy::zombie_processes)]
                 let spawned = grandchild.spawn().unwrap();
                 let pid_file = std::env::var_os("PID_FILE").unwrap();
@@ -658,7 +649,6 @@ mod tests {
         impl Drop for KillPid {
             fn drop(&mut self) {
                 if let Some(pid) = self.0 {
-                    // SAFETY: Terminates only the detached test grandchild.
                     unsafe {
                         libc::kill(pid, libc::SIGKILL);
                     }

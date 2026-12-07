@@ -1,14 +1,6 @@
 use super::*;
 
 impl App {
-    /// `:info` — a runtime diagnostics view: version/build, config sources,
-    /// live cluster identity, discovery/metrics status, watch health, API
-    /// request latency, logging, and the directories sofka uses.
-    ///
-    /// Identifiers, paths, and counts only. Every value that could carry a
-    /// credential — the API server URL, an error string from the client —
-    /// goes through [`crate::redact`] on the way in, so a `:info` screen is
-    /// safe to paste into an issue.
     pub fn open_info(&mut self) {
         self.set_return_mode();
         let mut lines = crate::diagnostics::version_lines();
@@ -153,8 +145,6 @@ impl App {
         self.mode = Mode::Detail;
     }
 
-    /// Startup warnings go to stderr, which the TUI hides at once, so point at
-    /// `:config` from the status line instead.
     pub fn flash_config_warnings(&mut self) {
         let n = self.config_warnings.len();
         if n == 0 || self.flash_err {
@@ -174,7 +164,6 @@ impl App {
         }
     }
 
-    /// The status-bar line for API groups the last discovery could not read.
     pub(super) fn discovery_warning(&self) -> Option<String> {
         let n = self.cluster.discovery_warnings.len();
         if n == 0 {

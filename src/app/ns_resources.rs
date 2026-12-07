@@ -1,35 +1,20 @@
-//! The `:ns-resources` view: one row per namespaced kind that has objects in
-//! a namespace, with how many.
-//!
-//! The counts are a snapshot, not a watch: a fresh API discovery, then one
-//! `limit=1` list per kind read off `remainingItemCount`, a few at a time.
-//! Rows land in the store as the lists answer, so filter, sort, and view
-//! history work as in any table. `⏎` opens the kind's own view in the same
-//! namespace and `esc` comes back, which counts again.
-
 use super::*;
 use futures_util::stream;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use tokio::time::timeout;
 
-/// The synthetic plural the view is known by.
 pub(crate) const VIEW: &str = "ns-resources";
 
-/// Palette names that open the view.
 pub(super) const NAMES: &[&str] = &[VIEW];
 
-/// Lists in flight at once.
 const CONCURRENCY: usize = 8;
-/// Page size when the server leaves `remainingItemCount` out and the count
-/// has to page through the list instead.
+// Page size when the server leaves `remainingItemCount` out and the count
+// has to page through the list instead.
 const PAGE_SIZE: u32 = 500;
-/// Pages read per kind before the count is shown as a lower bound.
 const MAX_PAGES: usize = 20;
 const REQUEST_TIME: Duration = Duration::from_secs(10);
 const DISCOVERY_TIME: Duration = Duration::from_secs(30);
 
-/// Keys that keep working on the view's rows. Everything else would act on
-/// a synthetic row as if it were an object.
 const ALLOWED: &[Action] = &[
     Action::Up,
     Action::Down,
@@ -63,37 +48,30 @@ const ALLOWED: &[Action] = &[
     Action::Help,
 ];
 
-/// How many objects of one kind a namespace holds, or why that isn't known.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Count {
-    /// `more` when paging stopped early and `n` is a lower bound.
-    Objects {
-        n: u64,
-        more: bool,
-    },
+    Objects { n: u64, truncated: bool },
     NoAccess,
     Failed(String),
 }
 
 #[derive(Debug)]
 pub enum Update {
-    /// One kind's list answered. `row` is `None` for a kind with no objects.
     Counted {
         row: Option<Box<DynamicObject>>,
         done: usize,
         total: usize,
     },
-    /// Every list answered. `warning` names a discovery problem.
-    Done { warning: Option<String> },
+    Done {
+        warning: Option<String>,
+    },
 }
 
 #[derive(Default)]
 pub(super) struct State {
-    /// The progress text last put on the status bar.
     shown: String,
 }
 
-/// The kind the view itself is known by. Nothing is ever requested from it.
 fn identity() -> Kind {
     Kind {
         ar: ApiResource {
@@ -108,11 +86,8 @@ fn identity() -> Kind {
     }
 }
 
-/// What the view says when asked to count a namespace pattern.
 const PATTERN_WARNING: &str = "ns-resources counts one namespace or all namespaces, not a pattern";
 
-/// One summary line for every API group discovery could not read: their
-/// kinds are missing from the counts.
 pub(crate) fn discovery_warning(skipped: Vec<String>) -> Option<String> {
     match skipped.len() {
         0 => None,
@@ -124,12 +99,14 @@ pub(crate) fn discovery_warning(skipped: Vec<String>) -> Option<String> {
     }
 }
 
-/// The row for one counted kind, or `None` for a kind with no objects.
 pub fn row(kind: &Kind, count: &Count) -> Option<DynamicObject> {
     let cell = match count {
         Count::Objects { n: 0, .. } => return None,
-        Count::Objects { n, more: false } => n.to_string(),
-        Count::Objects { n, more: true } => format!("{n}+"),
+        Count::Objects {
+            n,
+            truncated: false,
+        } => n.to_string(),
+        Count::Objects { n, truncated: true } => format!("{n}+"),
         Count::NoAccess => "no access".into(),
         Count::Failed(error) => format!("error: {error}"),
     };
@@ -150,7 +127,6 @@ pub fn row(kind: &Kind, count: &Count) -> Option<DynamicObject> {
     })
 }
 
-/// Count `kind`'s objects in `namespace` ("" = all namespaces).
 pub(crate) async fn count(client: Client, kind: &Kind, namespace: &str) -> Count {
     let api = kind.api(client, namespace);
     let mut n = 0u64;
@@ -173,19 +149,22 @@ pub(crate) async fn count(client: Client, kind: &Kind, namespace: &str) -> Count
         if let Some(remaining) = page.metadata.remaining_item_count {
             return Count::Objects {
                 n: n + remaining.max(0) as u64,
-                more: false,
+                truncated: false,
             };
         }
         match page.metadata.continue_.filter(|t| !t.is_empty()) {
             Some(next) => token = Some(next),
-            None => return Count::Objects { n, more: false },
+            None => {
+                return Count::Objects {
+                    n,
+                    truncated: false,
+                };
+            }
         }
     }
-    Count::Objects { n, more: true }
+    Count::Objects { n, truncated: true }
 }
 
-/// Discover the namespaced kinds, then count each, sending a row per kind as
-/// its list answers.
 async fn run(
     client: Client,
     known: Vec<Kind>,
@@ -238,8 +217,6 @@ async fn run(
 }
 
 impl App {
-    /// Whether the synthetic view is open, not a custom resource that
-    /// happens to share its plural.
     pub fn ns_resources_active(&self) -> bool {
         self.kind_plural == VIEW
             && self
@@ -248,7 +225,6 @@ impl App {
                 .is_some_and(|k| k.ar.group.is_empty() && k.ar.kind == identity().ar.kind)
     }
 
-    /// Refuse a namespace pattern before anything about the view changes.
     pub(super) fn ns_resources_refuses(&mut self, namespace: &str) -> bool {
         if namespace_patterns::is_pattern(&normalize_ns(namespace)) {
             self.flash_warn(PATTERN_WARNING);
@@ -257,7 +233,6 @@ impl App {
         false
     }
 
-    /// Open the view as a fresh root, in namespace `ns` or the current one.
     pub(super) fn open_ns_resources(&mut self, ns: Option<&str>) {
         let namespace = ns.map_or_else(|| self.namespace.clone(), str::to_string);
         if self.ns_resources_refuses(&namespace) {
@@ -275,8 +250,6 @@ impl App {
         self.start_watch();
     }
 
-    /// `R` on a namespace row: the view for that namespace, with `esc`
-    /// back to the namespace list.
     pub(super) fn open_ns_resources_for_row(&mut self) {
         if self.kind_plural != "namespaces" {
             self.flash_warn("R lists resources from a namespace row; elsewhere use :ns-resources");
@@ -298,12 +271,10 @@ impl App {
         self.set_namespace(name);
     }
 
-    /// Replay the view from history or a bookmark-like entry.
     pub(super) fn set_ns_resources_root(&mut self) {
         self.set_root_view(identity());
     }
 
-    /// Count again, keeping the rows on screen until the new counts are in.
     pub(super) fn start_ns_resources(&mut self) {
         if self.namespace_is_pattern() {
             self.store.finish_sync();
@@ -370,8 +341,6 @@ impl App {
         }
     }
 
-    /// Keys that would treat a row as an object say what the view does
-    /// instead. Bookmarks and workspaces still get theirs.
     pub(super) fn ns_resources_blocks(&mut self, key: &KeyInput) -> bool {
         if !self.ns_resources_active() || key.action.is_none_or(|a| ALLOWED.contains(&a)) {
             return false;
@@ -382,7 +351,6 @@ impl App {
         true
     }
 
-    /// `⏎` on a row: the kind's own view in the same namespace.
     pub(super) fn drill_into_ns_resource(&mut self, obj: &DynamicObject) {
         let field = |name: &str| obj.data[name].as_str().unwrap_or("").to_string();
         let (group, version, kind, plural) = (
@@ -444,8 +412,6 @@ mod tests {
         }
     }
 
-    /// A client whose server answers each request with the next response,
-    /// recording the query strings it was sent.
     fn mock(responses: Vec<(u16, Value)>) -> (Client, Arc<Mutex<Vec<String>>>) {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let queries = seen.clone();
@@ -496,7 +462,10 @@ mod tests {
         let (client, seen) = mock(vec![page(1, Some(41), "next")]);
         assert_eq!(
             count(client, &kind(), "prod").await,
-            Count::Objects { n: 42, more: false }
+            Count::Objects {
+                n: 42,
+                truncated: false
+            }
         );
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 1);
@@ -509,7 +478,10 @@ mod tests {
         let (client, seen) = mock(vec![page(0, None, "")]);
         assert_eq!(
             count(client, &kind(), "").await,
-            Count::Objects { n: 0, more: false }
+            Count::Objects {
+                n: 0,
+                truncated: false
+            }
         );
         assert!(seen.lock().unwrap()[0].starts_with("/apis/apps/v1/deployments?"));
     }
@@ -523,7 +495,10 @@ mod tests {
         ]);
         assert_eq!(
             count(client, &kind(), "prod").await,
-            Count::Objects { n: 6, more: false }
+            Count::Objects {
+                n: 6,
+                truncated: false
+            }
         );
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 3);
@@ -539,7 +514,7 @@ mod tests {
             count(client, &kind(), "prod").await,
             Count::Objects {
                 n: MAX_PAGES as u64,
-                more: true
+                truncated: true
             }
         );
     }
@@ -577,15 +552,36 @@ mod tests {
 
     #[test]
     fn rows_hide_empty_kinds_and_mark_the_rest() {
-        assert!(row(&kind(), &Count::Objects { n: 0, more: false }).is_none());
+        assert!(
+            row(
+                &kind(),
+                &Count::Objects {
+                    n: 0,
+                    truncated: false
+                }
+            )
+            .is_none()
+        );
         let cell = |count: Count| {
             row(&kind(), &count).unwrap().data["count"]
                 .as_str()
                 .unwrap()
                 .to_string()
         };
-        assert_eq!(cell(Count::Objects { n: 3, more: false }), "3");
-        assert_eq!(cell(Count::Objects { n: 3, more: true }), "3+");
+        assert_eq!(
+            cell(Count::Objects {
+                n: 3,
+                truncated: false
+            }),
+            "3"
+        );
+        assert_eq!(
+            cell(Count::Objects {
+                n: 3,
+                truncated: true
+            }),
+            "3+"
+        );
         assert_eq!(cell(Count::NoAccess), "no access");
         assert_eq!(cell(Count::Failed("boom".into())), "error: boom");
         let row = row(&kind(), &Count::NoAccess).unwrap();

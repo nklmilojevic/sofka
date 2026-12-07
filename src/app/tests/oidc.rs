@@ -7,7 +7,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 async fn refresh_key_uses_a_refreshed_oidc_token() {
     const CHILD: &str = "SOFKA_TEST_OIDC_REFRESH";
     if std::env::var_os(CHILD).is_none() {
-        // Set trust in a child process so other tests keep their own trust settings.
         let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
         command
             .args([
@@ -58,7 +57,6 @@ async fn refresh_key_uses_a_refreshed_oidc_token() {
     let returned_token = refreshed_token.clone();
     let server = tokio::spawn(async move {
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
-        // Each client must discover the issuer and exchange its expired token.
         for _ in 0..2 {
             for path in ["/.well-known/openid-configuration", "/token"] {
                 let (socket, _) = listener.accept().await.unwrap();

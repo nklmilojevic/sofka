@@ -1,6 +1,5 @@
 use super::*;
 
-/// The `ctrl-z` remap from docs/keybindings.md.
 const CTRL_Z_RECIPE: &str = r#"
 [keys.global]
 suspend = "ctrl-z"
@@ -97,7 +96,6 @@ async fn ctrl_z_recipe_moves_faults_and_log_warnings_to_shift_z() {
     assert!(app.logs.warnings_only);
     assert!(app.pending.is_none());
     app.mode = Mode::Table;
-    // The faults filter would hide the healthy pod the events open from.
     app.handle_key(press(KeyCode::Char('Z'))).unwrap();
     assert!(!app.faults_only);
     open_pod_events(&mut app);

@@ -8,10 +8,6 @@ const MAX_BUNDLE_LOG_BYTES: i64 = 1024 * 1024;
 const MAX_BUNDLE_NAME_BYTES: usize = 200;
 
 impl App {
-    /// `:bundle` — assemble a redacted incident bundle for the selected object
-    /// (its YAML, owner, conditions, events, explanation, timeline, bounded
-    /// logs, and a metrics snapshot), gathered off-thread and previewed before
-    /// it can be saved with `:bundle-save`.
     pub(super) fn open_bundle(&mut self) {
         if self.kind.is_none() {
             self.flash_warn("select a resource first");
@@ -26,7 +22,6 @@ impl App {
             return;
         };
 
-        // In-memory pieces gathered on the main thread.
         let rk = self.key_of(&obj);
         let plural = self.kind_plural.clone();
         let timeline: Vec<String> = self
@@ -56,7 +51,6 @@ impl App {
         let log_lines = self.bundle_cfg.log_lines.max(0);
         let max_pods = self.bundle_cfg.max_pods;
 
-        // Resolve the kinds the gather task needs up front (needs cluster state).
         let explain_kinds = self.explain_kinds(&obj);
         let owner_ref = obj
             .metadata
@@ -80,7 +74,6 @@ impl App {
         tokio::spawn(async move {
             let ts = k8s_openapi::jiff::Timestamp::now();
 
-            // ---- gather -----------------------------------------------------
             let mut warn = None;
             let gathered = gather_evidence(&client, &plural, &obj, &explain_kinds, &mut warn).await;
             let evidence = gathered.evidence(&kind_name, &plural, &obj);
@@ -101,11 +94,10 @@ impl App {
                 _ => None,
             };
 
-            // Bounded logs for the default container of up to `max_pods` pods.
             let mut log_blocks: Vec<(String, Vec<String>)> = Vec::new();
             let mut masked_log_lines = 0;
             if log_lines > 0 {
-                for pod in gathered.pods.iter().take(max_pods) {
+                for pod in gathered.pods.iter().flatten().take(max_pods) {
                     let pname = pod.metadata.name.clone().unwrap_or_default();
                     let pns = pod.metadata.namespace.clone().unwrap_or(ns.clone());
                     let container = default_container(pod);
@@ -141,7 +133,6 @@ impl App {
                 }
             }
 
-            // ---- render -----------------------------------------------------
             let title = format!("Diagnostic bundle — {kind_name}/{name}");
             let (ctx_shown, cluster_shown) = if anonymize {
                 ("«anonymized»".to_string(), "«anonymized»".to_string())
@@ -163,7 +154,6 @@ impl App {
             );
             doc.field("resource", &format!("{kind_name}/{name}"));
 
-            // Redact the primary object and (if any) its owner, collecting notes.
             let mut typed = obj.clone();
             typed.types = Some(TypeMeta {
                 api_version: kind.ar.api_version.clone(),
@@ -214,14 +204,16 @@ impl App {
                 )
             });
 
-            // Manifest: what's included, then what was redacted.
             let mut manifest = vec![
                 format!("resource YAML ({kind_name}/{name})"),
                 match &owner_rendered {
                     Some((ok, oname, _)) => format!("owner ({ok}/{oname})"),
                     None => "owner: none".into(),
                 },
-                format!("{} related pod(s)", gathered.pods.len()),
+                format!(
+                    "{} related pod(s)",
+                    gathered.pods.as_ref().map_or(0, Vec::len)
+                ),
                 format!("{} event(s)", gathered.events.len()),
                 format!("{} explanation finding(s)", findings.len()),
                 format!("{} timeline entry(ies)", timeline_lines.len()),
@@ -303,7 +295,6 @@ impl App {
         });
     }
 
-    /// `:bundle-save`: write the previewed bundle to a private file in `save_dir`.
     pub(super) fn save_bundle(&mut self) {
         let Some((filename, text)) = self.pending_bundle.clone() else {
             self.flash_warn("no bundle to save — run :bundle first");
@@ -314,8 +305,6 @@ impl App {
             .unwrap_or(&filename)
             .to_string();
         let save_dir = self.save_dir.clone();
-        // Claimed like every other async result, which needs a progress
-        // message to own — the write is quick, but the bar is shared.
         let claim = self.claim_status("saving bundle…");
         let tx = self.tx.clone();
         let genr = self.generation;
@@ -373,7 +362,6 @@ fn bundle_filename(kind_name: &str, name: &str, ts_second: i64) -> String {
     format!("sofka-bundle-{safe}-{ts_second}.md")
 }
 
-/// Render explanation findings as indented plain-text lines for the bundle.
 fn render_findings(findings: &[crate::explain::Finding]) -> Vec<String> {
     if findings.is_empty() {
         return vec!["(healthy — nothing to explain)".into()];
@@ -454,8 +442,6 @@ mod tests {
                 obj: Box::new(pod1),
             });
 
-            // Trigger a timeline transition and an unhealthy explanation with both
-            // a credential and an IP address.
             let pod2: DynamicObject = serde_json::from_value(json!({
                 "apiVersion": "v1",
                 "kind": "Pod",
@@ -554,7 +540,6 @@ mod tests {
             let (filename, text) = app.pending_bundle.as_ref().unwrap();
             assert!(filename.len() <= 255);
 
-            // Log request includes limitBytes cap.
             let queries = log_queries.lock().unwrap();
             assert!(
                 queries
@@ -563,7 +548,6 @@ mod tests {
                 "expected limitBytes in log query: {queries:?}"
             );
 
-            // Credentials never leak in any section.
             for secret in [
                 "arg-secret",
                 "cond-secret",
@@ -574,19 +558,16 @@ mod tests {
                 assert!(!text.contains(secret), "{secret} leaked:\n{text}");
             }
 
-            // Manual-review disclaimer is always emitted even when redactions are non-empty.
             assert!(
                 text.contains("review before sharing"),
                 "missing manual-review disclaimer:\n{text}"
             );
 
-            // Triple backticks inside error line do not break out of the code fence.
             assert!(
                 text.contains("````text\n"),
                 "expected 4-backtick fence:\n{text}"
             );
 
-            // IPs in Explanation, Events, Timeline, and Logs are masked when anonymize = true.
             let section = |heading: &str| -> &str {
                 let marker = format!("\n## {heading}\n");
                 let start = text

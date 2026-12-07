@@ -68,7 +68,6 @@ impl App {
                     self.launch_provider_container_logs(ns, name, c);
                 }
             }
-            // Transfer files to/from this container (`kubectl cp -c`).
             (Some(Action::Transfer), _) => {
                 if let Some(i) = self.container_state.selected()
                     && let Some(c) = self.container_list.get(i).cloned()
@@ -77,9 +76,6 @@ impl App {
                     self.open_transfer_menu(ns, name, Some(c));
                 }
             }
-            // Debug an ephemeral container targeting this container's namespace
-            // (`kubectl debug --target`), using the pod captured when the
-            // picker opened so watch updates cannot redirect it.
             (Some(Action::Debug), _) => {
                 if let Some(i) = self.container_state.selected()
                     && let Some(c) = self.container_list.get(i).cloned()
@@ -93,20 +89,14 @@ impl App {
         }
     }
 
-    /// Execute a confirmed action. Shared by the y/n confirm dialog and the
-    /// guardrail typed-confirmation prompt.
     pub(super) fn run_confirm_action(&mut self, action: ConfirmAction, epoch: u64) {
         if epoch != self.context_epoch {
-            if matches!(action, ConfirmAction::PvcShell { .. }) {
-                self.pvc_shell_cancelled();
-            }
+            self.cancel_confirm_action(&action);
             self.flash_warn("context changed — action cancelled");
             return;
         }
         if action.is_mutating() && self.deny_readonly() {
-            if matches!(action, ConfirmAction::PvcShell { .. }) {
-                self.pvc_shell_cancelled();
-            }
+            self.cancel_confirm_action(&action);
             return;
         }
         match action {
@@ -172,11 +162,11 @@ impl App {
                 ns,
                 pod,
                 container,
-                upload,
+                direction,
                 src,
                 dest,
             } => {
-                self.start_transfer(ns, pod, container, upload, src, dest);
+                self.start_transfer(ns, pod, container, direction, src, dest);
             }
             ConfirmAction::Drain { targets, options } => {
                 self.do_drain_nodes(targets, options);
@@ -272,9 +262,6 @@ impl App {
                 if let Some(action) = self.confirm_action.take() {
                     self.run_confirm_action(action, epoch);
                 }
-                // An action that opened a view of its own (a shell suspend, a
-                // fresh browser) has already set the mode; only fall back to
-                // where the dialog came from if it didn't.
                 if self.mode == Mode::Confirm {
                     self.mode = back;
                 }
@@ -385,14 +372,11 @@ impl App {
                 }
             }
             (Some(Action::Back), _) => {
-                // A cancelled PVC shell leaves state (possibly a helper pod)
-                // that only the suspend-and-return path would have cleaned up.
                 let back = self.overlay_return();
                 let cancelled = self.clear_confirm_state(true);
                 self.mode = back;
                 if matches!(cancelled, Some(ConfirmAction::Authenticate { .. })) {
                     self.abandon_switch_destination();
-                    // Never connected: the picker is the only useful place to be.
                     if !self.cluster.connected {
                         self.open_contexts();
                     }
@@ -408,9 +392,6 @@ impl App {
         }
         match (key.action, key.code) {
             (Some(Action::Back), _) => {
-                // Most prompts start at (and return to) the table; the
-                // lookback and rename-context prompts return to the view
-                // they were opened from.
                 self.mode = self.prompt_return(true);
                 self.clear_prompt_state(true);
             }
@@ -454,27 +435,23 @@ impl App {
                     && kind.is_context_scoped()
                     && epoch != self.context_epoch
                 {
-                    if matches!(
-                        kind,
-                        PromptKind::GuardConfirm { action, .. }
-                            if matches!(**action, ConfirmAction::PvcShell { .. })
-                    ) {
-                        self.pvc_shell_cancelled();
+                    if let PromptKind::GuardConfirm { action, .. } = kind {
+                        self.cancel_confirm_action(action);
                     }
                     self.flash_warn("context changed — action cancelled");
                 } else if let Some(ref kind) = prompt
                     && kind.is_mutating()
                     && self.deny_readonly()
                 {
-                    // `deny_readonly` flashed why.
+                    if let PromptKind::GuardConfirm { action, .. } = kind {
+                        self.cancel_confirm_action(action);
+                    }
                 } else {
                     match prompt {
                         Some(PromptKind::Scale { targets }) => match input.parse::<i32>() {
                             Ok(n) if n >= 0 => self.do_scale(targets, n),
                             _ => self.flash_warn("invalid replica count"),
                         },
-                        // Custom… chains two prompts: the remote port first, then
-                        // the local port prefilled with the remote one.
                         Some(PromptKind::PortForwardRemote { ns, name }) => {
                             self.prompt_label = format!("Local port for {name}, remote {input}:");
                             self.prompt_input = if input.parse::<u16>().is_ok() {
@@ -534,35 +511,36 @@ impl App {
                                 self.confirm_debug(ns, pod, target, input, recovery);
                             }
                         }
-                        // The transfer prompts chain: source path first, then the
-                        // destination (prefilled with the source's file name on
-                        // download, since it usually lands in the CWD as-is).
                         Some(PromptKind::Transfer {
                             ns,
                             pod,
                             container,
-                            upload,
-                            src: None,
+                            direction,
+                            step: TransferPromptStep::Source,
                         }) => {
                             if input.is_empty() {
                                 self.flash_warn("no path given — transfer cancelled");
                             } else {
-                                self.prompt_label = if upload {
-                                    format!("Upload {input} to {pod} — remote path:")
-                                } else {
-                                    format!("Download {pod}:{input} — local path:")
+                                self.prompt_label = match direction {
+                                    TransferDirection::Upload => {
+                                        format!("Upload {input} to {pod} — remote path:")
+                                    }
+                                    TransferDirection::Download => {
+                                        format!("Download {pod}:{input} — local path:")
+                                    }
                                 };
-                                self.prompt_input = if upload {
-                                    String::new()
-                                } else {
-                                    input.rsplit('/').next().unwrap_or_default().to_string()
+                                self.prompt_input = match direction {
+                                    TransferDirection::Upload => String::new(),
+                                    TransferDirection::Download => {
+                                        input.rsplit('/').next().unwrap_or_default().to_string()
+                                    }
                                 };
                                 self.arm_prompt(PromptKind::Transfer {
                                     ns,
                                     pod,
                                     container,
-                                    upload,
-                                    src: Some(input),
+                                    direction,
+                                    step: TransferPromptStep::Dest { src: input },
                                 });
                                 self.mode = Mode::Prompt;
                             }
@@ -571,16 +549,15 @@ impl App {
                             ns,
                             pod,
                             container,
-                            upload,
-                            src: Some(src),
+                            direction,
+                            step: TransferPromptStep::Dest { src },
                         }) => {
                             if input.is_empty() {
                                 self.flash_warn("no path given — transfer cancelled");
                             } else {
-                                self.do_transfer(ns, pod, container, upload, src, input);
+                                self.do_transfer(ns, pod, container, direction, src, input);
                             }
                         }
-                        // Empty input = cancel, keep the current period.
                         Some(PromptKind::LogLookback) if !input.is_empty() => {
                             self.apply_log_lookback(&input)
                         }
@@ -590,15 +567,9 @@ impl App {
                                 self.run_confirm_action(*action, epoch);
                             } else {
                                 self.flash_warn("guardrail: input did not match — cancelled");
-                                // Same teardown as an Esc: the action is dropped
-                                // here too, so anything it was holding — a helper
-                                // pod, a pending suspend — has to be released.
-                                if matches!(*action, ConfirmAction::PvcShell { .. }) {
-                                    self.pvc_shell_cancelled();
-                                }
+                                self.cancel_confirm_action(&action);
                             }
                         }
-                        // Empty input = cancel, keep the old name.
                         Some(PromptKind::RenameContext { old }) if !input.is_empty() => {
                             self.rename_context(old, input);
                         }
@@ -629,9 +600,6 @@ impl App {
                         None => {}
                     }
                 }
-                // The prompt is done with, whichever way it went; leaving the
-                // marker set would aim the next confirm dialog at a view that
-                // has nothing to do with it.
                 self.confirm_return = Mode::Table;
             }
             (Some(Action::Backspace), _) => {
@@ -642,9 +610,6 @@ impl App {
         }
     }
 
-    /// Port-forward picker (`f` on a pod/service): single-select over the
-    /// object's declared ports, plus a "Custom…" entry that asks for the
-    /// remote port and then the local port.
     pub(super) fn key_port_forward_picker(&mut self, key: KeyInput) {
         let len = self.pf_picker_items.len();
         match (key.action, key.code) {
@@ -710,8 +675,6 @@ impl App {
     }
 }
 
-/// A remote port for native port-forwarding: a number from 1 to 65535, or a
-/// named port (IANA_SVC_NAME) resolved against the target Service/Pod.
 fn valid_remote_port(input: &str) -> bool {
     crate::k8s::portforward::RemotePort::parse(input).is_ok()
 }

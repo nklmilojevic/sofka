@@ -159,8 +159,6 @@ async fn ordinary_json_and_406_keep_the_resource_fallback() {
         }
     }
 
-    // If PartialObjectMetadataList also returns 406, fall back once to plain
-    // JSON while still capping the probe to limit=1.
     let (feed, mut rx, seen) = mock(vec![
         Reply::Json(406, status(406)),
         Reply::Json(406, status(406)),
@@ -181,7 +179,6 @@ async fn ordinary_json_and_406_keep_the_resource_fallback() {
         assert_eq!(query(&seen[2].uri)["limit"], "1");
     }
 
-    // A 406 on a continuation page must fail immediately without probing.
     let mut first = table("one", "8", json!(1));
     first["metadata"]["continue"] = json!("next");
     let (feed, _rx, seen) = mock(vec![Reply::Json(200, first), Reply::Json(406, status(406))]);
@@ -322,7 +319,10 @@ async fn ordinary_watch_events_select_polling() {
         }})
     );
     let (feed, _rx, _) = mock(vec![Reply::Events(events)]);
-    assert!(!feed.watch("8", Vec::new()).await.unwrap());
+    assert_eq!(
+        feed.watch("8", Vec::new()).await.unwrap(),
+        TableWatchOutcome::NotATable
+    );
 }
 
 #[tokio::test]

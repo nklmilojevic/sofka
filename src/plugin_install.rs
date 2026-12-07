@@ -1,5 +1,3 @@
-//! Safe installation records and filesystem activation for catalog plugins.
-
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::path::{Component, Path, PathBuf};
@@ -15,15 +13,12 @@ fn official_source() -> String {
 const RECORD: &str = ".sofka-install.json";
 const STAGE_MARKER: &str = ".sofka-install-stage";
 const RECORD_SCHEMA: u32 = 1;
-/// Directories under this name are committed for deletion: whatever state an
-/// interruption left them in, recovery discards them.
 const REMOVED_PREFIX: &str = ".plugin-removed-";
 const TRASH: &str = ".plugin-trash";
 const TRASH_MARKER: &str = ".sofka-trash";
 const RECORD_MAX_BYTES: usize = 1024 * 1024;
 const EXPANDED_MAX_BYTES: u64 = 200 * 1024 * 1024;
 const FILE_MAX: usize = 2_000;
-/// A package may hold thousands of files; an error message may not.
 const MODIFIED_LISTED: usize = 5;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -84,15 +79,41 @@ impl Drop for InstallLock {
 }
 
 #[derive(Debug)]
+struct StageDir(Option<PathBuf>);
+
+impl StageDir {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn empty() -> Self {
+        Self(None)
+    }
+
+    fn path(&self) -> Option<&Path> {
+        self.0.as_deref()
+    }
+
+    fn disarm(&mut self) -> Option<PathBuf> {
+        self.0.take()
+    }
+}
+
+impl Drop for StageDir {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
+}
+
+#[derive(Debug)]
 pub struct PreparedPackage {
     pub id: String,
     pub version: String,
     pub previous_version: Option<String>,
-    /// Package directories whose plugin name or palette command collides with
-    /// this one. The loader keeps the directory it reads first, so a collision
-    /// hides one of the two packages.
     pub conflicts: Vec<PathBuf>,
-    stage: Option<PathBuf>,
+    stage: StageDir,
     destination: PathBuf,
 }
 
@@ -105,9 +126,6 @@ pub enum Activation {
 }
 
 impl PreparedPackage {
-    /// Build one without running `prepare`, so the activation contract can be
-    /// driven from tests in either module. A stage that does not exist models
-    /// the filesystem failing partway through a batch.
     #[cfg(test)]
     pub(crate) fn staged(
         id: &str,
@@ -121,13 +139,11 @@ impl PreparedPackage {
             version: version.into(),
             previous_version: previous.map(str::to_owned),
             conflicts: Vec::new(),
-            stage: Some(stage),
+            stage: StageDir::new(stage),
             destination,
         }
     }
 
-    /// The "already installed and intact" outcome, which preparation models by
-    /// staging nothing at all.
     #[cfg(test)]
     pub(crate) fn unchanged(id: &str, version: &str, destination: PathBuf) -> Self {
         Self {
@@ -135,15 +151,13 @@ impl PreparedPackage {
             version: version.into(),
             previous_version: Some(version.into()),
             conflicts: Vec::new(),
-            stage: None,
+            stage: StageDir::empty(),
             destination,
         }
     }
 
     pub fn activate(mut self) -> Result<Activation, String> {
-        // Cloned, not taken: every step below here can fail, and `Drop` only
-        // clears the staging directory while this still owns it.
-        let Some(stage) = self.stage.clone() else {
+        let Some(stage) = self.stage.path().map(Path::to_path_buf) else {
             return Ok(Activation::Unchanged);
         };
         let action = match self.previous_version.as_deref() {
@@ -162,16 +176,10 @@ impl PreparedPackage {
             .and_then(Path::parent)
             .ok_or_else(|| "invalid plugin destination".to_string())?;
         let backup = unique_path(config, &format!(".plugin-backup-{}", self.id));
-        // Preparation can be slow — a download, an extraction, a batch of other
-        // packages — and the destination is not locked against its owner in
-        // that window. Anything edited since must not be silently discarded.
         let had_destination = match inspect_destination(&self.destination, &self.id) {
             Ok(current) => current.is_some(),
             Err(error) => return Err(format!("refusing to replace {}: {error}", self.id)),
         };
-        // Claim the cleanup directory before moving either package. Otherwise
-        // discovering an unowned directory after the swap reports failure even
-        // though the new package is already active and cannot be rolled back.
         let trash = had_destination
             .then(|| trash(config))
             .transpose()
@@ -195,9 +203,7 @@ impl PreparedPackage {
                 self.destination.display()
             ));
         }
-        // The stage is the destination now, so there is nothing left to clean
-        // up under its old name.
-        self.stage = None;
+        let _ = self.stage.disarm();
         std::fs::remove_file(self.destination.join(STAGE_MARKER)).map_err(|e| {
             format!(
                 "{} was activated, but removing its staging marker failed: {e}",
@@ -205,34 +211,11 @@ impl PreparedPackage {
             )
         })?;
         if had_destination {
-            // Rename first: a half-deleted backup is unidentifiable, so recovery
-            // must see it under a name that means "already replaced".
             let trash = trash.expect("cleanup was prepared before replacement");
-            let discarded = unique_path(&trash, &format!("{REMOVED_PREFIX}{}", self.id));
-            std::fs::rename(&backup, &discarded).map_err(|e| {
-                format!(
-                    "{} was activated, but retiring {} failed: {e}",
-                    self.id,
-                    backup.display()
-                )
-            })?;
-            std::fs::remove_dir_all(&discarded).map_err(|e| {
-                format!(
-                    "{} was activated, but cleanup of {} failed: {e}",
-                    self.id,
-                    discarded.display()
-                )
-            })?;
+            retire_to_trash(&backup, &trash, &self.id)
+                .map_err(|e| format!("{} was activated, but {e}", self.id))?;
         }
         Ok(action)
-    }
-}
-
-impl Drop for PreparedPackage {
-    fn drop(&mut self) {
-        if let Some(stage) = self.stage.take() {
-            let _ = std::fs::remove_dir_all(stage);
-        }
     }
 }
 
@@ -292,7 +275,6 @@ async fn prepare_below(
     }
 
     let mut prepared = Vec::new();
-    // Manifests prepared so far in this batch, by package ID.
     let mut batch: Vec<(String, Vec<crate::config::Plugin>)> = Vec::new();
     for (id, release, artifact, source, revision) in selections {
         let version = release.version.clone();
@@ -321,40 +303,27 @@ async fn prepare_below(
                 version,
                 previous_version: previous.map(|record| record.package_version),
                 conflicts: Vec::new(),
-                stage: None,
+                stage: StageDir::empty(),
                 destination,
             });
             continue;
         }
         let archive = plugin_catalog::artifact_from(cache, artifact, offline, source).await?;
         let stage = create_stage_dir(config, &id)?;
+        let stage_path = stage.path().expect("freshly created stage dir");
         std::fs::write(
-            stage.join(STAGE_MARKER),
+            stage_path.join(STAGE_MARKER),
             b"sofka plugin installation staging\n",
         )
-        .map_err(|e| {
-            let _ = std::fs::remove_dir_all(&stage);
-            format!("marking {}: {e}", stage.display())
-        })?;
-        // Extraction verifies the compressed archive bytes it reads and hashes
-        // every unpacked byte it writes, eliminating verify-then-reopen TOCTOU.
-        let staged = extract_verified(archive.path(), &stage, artifact).and_then(|files| {
-            // The declared manifest, not the resolved one: reconciliation
-            // compares the spellings the author published.
-            let (declared, published) = crate::plugins::read_package_manifest(&stage)?;
+        .map_err(|e| format!("marking {}: {e}", stage_path.display()))?;
+        let staged = extract_verified(archive.path(), stage_path, artifact).and_then(|files| {
+            let (declared, published) = crate::plugins::read_package_manifest(stage_path)?;
             reconcile(&id, release, &declared, published.as_ref())?;
-            crate::plugins::read_package(&stage).map(|package| (files, package))
+            crate::plugins::read_package(stage_path).map(|package| (files, package))
         });
-        let (files, package) = match staged {
-            Ok(staged) => staged,
-            Err(error) => {
-                let _ = std::fs::remove_dir_all(&stage);
-                return Err(format!("preparing {id}@{version}: {error}"));
-            }
-        };
+        let (files, package) =
+            staged.map_err(|error| format!("preparing {id}@{version}: {error}"))?;
         let mut conflicts = conflicts(&plugins, &destination, &package);
-        // Two packages installed in one command never see each other on disk,
-        // so compare the staged manifests directly.
         conflicts.extend(
             batch
                 .iter()
@@ -376,30 +345,21 @@ async fn prepare_below(
             artifact_digest: artifact.blake3.to_ascii_lowercase(),
             files,
         };
-        let written = serialize_record(&record)
-            .and_then(|json| crate::atomicfile::write(&stage.join(RECORD), &json));
-        if let Err(error) = written {
-            // Nothing owns the stage until the PreparedPackage below exists, so
-            // `Drop` cannot clean up after an early return here.
-            let _ = std::fs::remove_dir_all(&stage);
-            return Err(format!("preparing {id}@{version}: {error}"));
-        }
+        serialize_record(&record)
+            .and_then(|json| crate::atomicfile::write(&stage_path.join(RECORD), &json))
+            .map_err(|error| format!("preparing {id}@{version}: {error}"))?;
         prepared.push(PreparedPackage {
             id,
             version,
             previous_version: previous.map(|record| record.package_version),
             conflicts,
-            stage: Some(stage),
+            stage,
             destination,
         });
     }
     Ok(prepared)
 }
 
-/// The catalog's claims about a release and the package's own manifest have to
-/// agree. `describe` reports the catalog while the loader runs the manifest, so
-/// a publishing mistake could otherwise advertise a reviewed, non-mutating,
-/// unprompted plugin and install one that writes to the cluster unasked.
 fn reconcile(
     id: &str,
     release: &plugin_catalog::CatalogVersion,
@@ -523,9 +483,6 @@ fn execution_mismatches(
     mismatches
 }
 
-/// The installed packages a freshly staged one would collide with. Package
-/// directories load in sorted order and the first plugin name or palette
-/// command wins, so either side of a collision can end up unreachable.
 fn conflicts(
     plugins: &Path,
     destination: &Path,
@@ -594,24 +551,28 @@ pub fn installed() -> Result<Vec<InstalledPackage>, String> {
     installed_in(&plugin_catalog::config_dir()?.join("plugins"))
 }
 
-/// Installed versions by ID, without hashing a single file. Search and describe
-/// report what is installed, never whether it was edited, and verifying every
-/// file of every package to answer that costs more than the rest of the command.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScanMode {
+    VersionsOnly,
+    VerifyFiles,
+}
+
 pub fn installed_versions() -> Result<BTreeMap<(String, String), String>, String> {
-    Ok(scan(&plugin_catalog::config_dir()?.join("plugins"), false)?
-        .into_iter()
-        .filter(|package| package.managed)
-        .filter_map(|package| Some(((package.id, package.catalog_source), package.version?)))
-        .collect())
+    Ok(scan(
+        &plugin_catalog::config_dir()?.join("plugins"),
+        ScanMode::VersionsOnly,
+    )?
+    .into_iter()
+    .filter(|package| package.managed)
+    .filter_map(|package| Some(((package.id, package.catalog_source), package.version?)))
+    .collect())
 }
 
 fn installed_in(plugins: &Path) -> Result<Vec<InstalledPackage>, String> {
-    scan(plugins, true)
+    scan(plugins, ScanMode::VerifyFiles)
 }
 
-/// `verify` hashes each package's files to decide whether it still matches its
-/// installation record. Callers that only report versions leave it off.
-fn scan(plugins: &Path, verify: bool) -> Result<Vec<InstalledPackage>, String> {
+fn scan(plugins: &Path, mode: ScanMode) -> Result<Vec<InstalledPackage>, String> {
     let entries = match std::fs::read_dir(plugins) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -625,15 +586,11 @@ fn scan(plugins: &Path, verify: bool) -> Result<Vec<InstalledPackage>, String> {
             .file_type()
             .map_err(|e| format!("inspecting {}: {e}", path.display()))?
             .is_symlink();
-        // `is_dir` follows the link, as the loader does. Sofka runs a symlinked
-        // package, so hiding it from `list` only made it look absent.
         if !path.is_dir() {
             continue;
         }
         let id = entry.file_name().to_string_lossy().into_owned();
         if linked {
-            // Reported, never owned: install, update, and removal all refuse a
-            // symlinked path, so it can only ever be somebody else's package.
             packages.push(InstalledPackage {
                 catalog_source: String::new(),
                 id,
@@ -647,7 +604,8 @@ fn scan(plugins: &Path, verify: bool) -> Result<Vec<InstalledPackage>, String> {
         match read_record(&path) {
             Ok(record) => packages.push(InstalledPackage {
                 catalog_source: record.catalog_source.clone(),
-                modified: record.id != id || (verify && verify_record(&path, &record).is_err()),
+                modified: record.id != id
+                    || (mode == ScanMode::VerifyFiles && verify_record(&path, &record).is_err()),
                 id,
                 version: Some(record.package_version.clone()),
                 path,
@@ -682,21 +640,19 @@ fn managed_ids_in(plugins: &Path) -> Result<Vec<String>, String> {
         .collect())
 }
 
-/// What a refused removal leaves behind: the packages that did come out before
-/// it stopped, and why it stopped.
 #[derive(Debug)]
-pub struct Removal {
+pub struct PartialRemovalError {
     pub removed: Vec<(String, PathBuf)>,
     pub error: String,
 }
 
-impl std::fmt::Display for Removal {
+impl std::fmt::Display for PartialRemovalError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.error)
     }
 }
 
-impl From<String> for Removal {
+impl From<String> for PartialRemovalError {
     fn from(error: String) -> Self {
         Self {
             removed: Vec::new(),
@@ -705,11 +661,14 @@ impl From<String> for Removal {
     }
 }
 
-pub fn remove(ids: &[String]) -> Result<Vec<(String, PathBuf)>, Removal> {
+pub fn remove(ids: &[String]) -> Result<Vec<(String, PathBuf)>, PartialRemovalError> {
     remove_below(&plugin_catalog::config_dir()?, ids)
 }
 
-fn remove_below(config: &Path, ids: &[String]) -> Result<Vec<(String, PathBuf)>, Removal> {
+fn remove_below(
+    config: &Path,
+    ids: &[String],
+) -> Result<Vec<(String, PathBuf)>, PartialRemovalError> {
     let plugins = config.join("plugins");
     let mut checked = Vec::new();
     let mut seen = HashSet::new();
@@ -729,23 +688,19 @@ fn remove_below(config: &Path, ids: &[String]) -> Result<Vec<(String, PathBuf)>,
             .ok_or_else(|| format!("plugin {id} is not installed at {}", path.display()))?;
         checked.push((id.clone(), path, record));
     }
-    // A failure partway through must still report what is already gone: the
-    // caller cannot tell the user to re-run something that already happened.
     let mut removed = Vec::new();
     let trash = trash(config)?;
     for (id, path, _) in checked {
         let staged = unique_path(&trash, &format!("{REMOVED_PREFIX}{id}"));
         if let Err(e) = std::fs::rename(&path, &staged) {
-            return Err(Removal {
+            return Err(PartialRemovalError {
                 removed,
                 error: format!("removing {}: {e}", path.display()),
             });
         }
-        // Past the rename the plugin is deactivated, so it counts as removed
-        // even if the directory lingers; recovery discards it later.
         removed.push((id.clone(), path));
         if let Err(e) = std::fs::remove_dir_all(&staged) {
-            return Err(Removal {
+            return Err(PartialRemovalError {
                 removed,
                 error: format!(
                     "plugin {id} was deactivated, but cleanup of {} failed: {e}",
@@ -792,8 +747,6 @@ fn verify_record(dir: &Path, record: &InstallationRecord) -> Result<(), String> 
     if current == record.files {
         return Ok(());
     }
-    // The record stores a digest per file, so say which files moved rather than
-    // leaving the user to diff an installation directory by hand.
     let mut changed: Vec<String> = Vec::new();
     for (path, digest) in &current {
         match record.files.get(path) {
@@ -822,8 +775,6 @@ fn verify_record(dir: &Path, record: &InstallationRecord) -> Result<(), String> 
     ))
 }
 
-/// Hash a regular file from a single non-symlink file descriptor, streaming
-/// through BLAKE3 without memory-mapping (avoiding SIGBUS UB and symlink TOCTOU).
 fn digest_file(path: &Path) -> Result<String, String> {
     let mut file = plugin_catalog::open_regular_nofollow(path)
         .map_err(|e| format!("reading {}: {e}", path.display()))?;
@@ -872,8 +823,6 @@ fn hash_directory(
     Ok(())
 }
 
-/// Bounds a decompressed stream, so a small archive cannot expand without
-/// limit however its bytes are declared.
 struct Bounded<R> {
     inner: R,
     remaining: u64,
@@ -895,8 +844,6 @@ fn beyond_limit(limit: u64) -> String {
     format!("archive expands beyond {} MiB", limit / (1024 * 1024))
 }
 
-/// Hashes what it writes, so extraction and the installation record cost one
-/// pass over the package instead of two.
 struct Hashing<W> {
     inner: W,
     hasher: blake3::Hasher,
@@ -914,8 +861,6 @@ impl<W: std::io::Write> std::io::Write for Hashing<W> {
     }
 }
 
-/// Hashes compressed bytes from the exact file handle feeding the decompressor,
-/// preventing TOCTOU swaps between digest verification and extraction.
 struct HashingReader<R> {
     inner: R,
     hasher: blake3::Hasher,
@@ -941,8 +886,8 @@ impl<R: std::io::Read> std::io::Read for HashingReader<R> {
     }
 }
 
-/// Cap zstd's decode window at 8 MiB (2^23 bytes), matching standard level 1..=19
-/// frames while blocking 128 MiB header memory bombs.
+// Cap zstd's decode window at 8 MiB (2^23 bytes), matching standard level 1..=19
+// frames while blocking 128 MiB header memory bombs.
 const ZSTD_WINDOW_LOG_MAX: u32 = 23;
 
 #[cfg(unix)]
@@ -1002,9 +947,6 @@ fn extract_bounded_verified(
         .map_err(|e| format!("reading {}: {e}", archive.display()))?;
     zstd.window_log_max(ZSTD_WINDOW_LOG_MAX)
         .map_err(|e| format!("configuring zstd decoder for {}: {e}", archive.display()))?;
-    // The reader budget covers payload, TAR headers, and padding together; the
-    // per-entry tally below only turns an oversized archive into a clearer
-    // error before its bytes are read.
     let mut archive = tar::Archive::new(Bounded {
         inner: zstd,
         remaining: limit,
@@ -1038,8 +980,6 @@ fn extract_bounded_verified(
             let kind = entry.header().entry_type();
             let normalized = validate_relative_path(&path, kind.is_dir())?;
             let folded = normalized.to_ascii_lowercase();
-            // Reject case-colliding directories and file/directory path conflicts
-            // across all filesystems (including case-insensitive macOS/Windows).
             for (slash, _) in normalized.match_indices('/') {
                 let prefix = &normalized[..slash];
                 let folded_prefix = prefix.to_ascii_lowercase();
@@ -1116,8 +1056,6 @@ fn extract_bounded_verified(
             };
             std::io::copy(&mut entry, &mut output)
                 .map_err(|e| format!("extracting {}: {e}", target.display()))?;
-            // The validated spelling, not the archive's: one value decides both
-            // what is written and what the record says about it.
             files.insert(normalized, output.hasher.finalize().to_hex().to_string());
             output
                 .inner
@@ -1205,8 +1143,6 @@ fn validate_relative_path(path: &Path, directory: bool) -> Result<String, String
             path.display()
         ));
     }
-    // A backslash is a separator on Windows but a filename character on Unix.
-    // Refusing it gives one installation record the same meaning everywhere.
     if raw.contains('\\') {
         return Err(format!(
             "archive path {} contains a backslash",
@@ -1252,11 +1188,6 @@ fn validate_relative_path(path: &Path, directory: bool) -> Result<String, String
             ));
         }
     }
-    // Checked here, not on the archive's spelling: a trailing slash made a
-    // directory entry miss the name entirely, and on a case-insensitive
-    // filesystem a difference in case lands on the same file while the record
-    // keeps the archive's spelling, so the package reads as modified the
-    // moment it installs.
     if plain.eq_ignore_ascii_case(RECORD) || plain.eq_ignore_ascii_case(STAGE_MARKER) {
         return Err(format!("archive path {plain} is reserved by sofka"));
     }
@@ -1286,14 +1217,14 @@ fn unique_path(parent: &Path, prefix: &str) -> PathBuf {
     parent.join(format!("{prefix}-{}-{n:x}-{nanos:x}", std::process::id()))
 }
 
-fn create_stage_dir(config: &Path, id: &str) -> Result<PathBuf, String> {
+fn create_stage_dir(config: &Path, id: &str) -> Result<StageDir, String> {
     const ATTEMPTS: u32 = 16;
     let prefix = format!(".plugin-stage-{id}");
     let mut taken = None;
     for _ in 0..ATTEMPTS {
         let stage = unique_path(config, &prefix);
         match std::fs::create_dir(&stage) {
-            Ok(()) => return Ok(stage),
+            Ok(()) => return Ok(StageDir::new(stage)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => taken = Some((stage, e)),
             Err(e) => return Err(format!("creating {}: {e}", stage.display())),
         }
@@ -1304,15 +1235,17 @@ fn create_stage_dir(config: &Path, id: &str) -> Result<PathBuf, String> {
     }
 }
 
+fn retire_to_trash(src: &Path, trash_dir: &Path, id: &str) -> Result<(), String> {
+    let discarded = unique_path(trash_dir, &format!("{REMOVED_PREFIX}{id}"));
+    std::fs::rename(src, &discarded).map_err(|e| format!("retiring {}: {e}", src.display()))?;
+    std::fs::remove_dir_all(&discarded)
+        .map_err(|e| format!("cleanup of {} failed: {e}", discarded.display()))
+}
+
 fn is_regular_file_nofollow(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
 }
 
-/// Where a removed package waits to be deleted. A removal renames into here
-/// and only then deletes, so everything inside is sofka's by construction:
-/// recovery can clear it without matching a name or reading a record, and a
-/// leftover that lost its record to an interrupted deletion is still cleaned
-/// up. Nothing a user put in the config directory can end up in it.
 fn trash(config: &Path) -> Result<PathBuf, String> {
     use std::io::Write as _;
     let trash = config.join(TRASH);
@@ -1333,9 +1266,6 @@ fn trash(config: &Path) -> Result<PathBuf, String> {
             ));
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            // The name alone claims nothing. A directory that is already here and
-            // already holds something was put here by someone else, and emptying it
-            // would destroy their files; an empty one has nothing to lose.
             if !contents(&trash)?.is_empty() {
                 return Err(format!(
                     "refusing to use {} for removals: it holds files sofka did not put there; \
@@ -1356,9 +1286,6 @@ fn trash(config: &Path) -> Result<PathBuf, String> {
     Ok(trash)
 }
 
-/// Everything in the trash directory except the marker that claims it. Every
-/// read error is propagated: an entry this cannot see must not read as an empty
-/// directory, because "empty" is what allows sofka to claim someone else's.
 fn contents(trash: &Path) -> Result<Vec<std::fs::DirEntry>, String> {
     let mut rest = Vec::new();
     for entry in
@@ -1374,18 +1301,26 @@ fn contents(trash: &Path) -> Result<Vec<std::fs::DirEntry>, String> {
 
 fn empty_trash(trash: &Path) -> Result<(), String> {
     if !is_regular_file_nofollow(&trash.join(TRASH_MARKER)) {
-        // Unclaimed, so not sofka's to empty. A removal refuses it out loud;
-        // recovery has no business deleting anything here on its own.
         return Ok(());
     }
     for entry in contents(trash)? {
         let path = entry.path();
-        // A symlink reports as neither a directory nor a file here: the link is
-        // unlinked, never followed.
-        let discarded = if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+        let file_type = entry.file_type();
+        let discarded = if file_type.as_ref().is_ok_and(|kind| kind.is_dir()) {
             std::fs::remove_dir_all(&path)
         } else {
-            std::fs::remove_file(&path)
+            #[cfg(windows)]
+            let is_symlink_dir = {
+                use std::os::windows::fs::FileTypeExt as _;
+                file_type.as_ref().is_ok_and(|kind| kind.is_symlink_dir())
+            };
+            #[cfg(not(windows))]
+            let is_symlink_dir = false;
+            if is_symlink_dir {
+                std::fs::remove_dir(&path)
+            } else {
+                std::fs::remove_file(&path)
+            }
         };
         discarded.map_err(|e| format!("recovering {}: {e}", path.display()))?;
     }
@@ -1410,9 +1345,6 @@ fn recover(config: &Path) -> Result<(), String> {
                     .map_err(|e| format!("recovering {}: {e}", path.display()))?;
             }
         } else if name == TRASH {
-            // The rename into here committed the removal, so nothing inside is
-            // worth keeping — and the marker is what says the directory is
-            // sofka's, rather than its name.
             ensure_directory_path(&path)?;
             empty_trash(&path)?;
         } else if name.starts_with(".plugin-backup-") {
@@ -1444,15 +1376,7 @@ fn recover(config: &Path) -> Result<(), String> {
                         destination.display()
                     )
                 })?;
-                // Rename first, for the same reason activation does: a
-                // half-deleted backup is unidentifiable, and recovery would
-                // then refuse every later operation.
-                let discarded =
-                    unique_path(&trash(config)?, &format!("{REMOVED_PREFIX}{}", record.id));
-                std::fs::rename(&path, &discarded)
-                    .map_err(|e| format!("retiring {}: {e}", path.display()))?;
-                std::fs::remove_dir_all(&discarded)
-                    .map_err(|e| format!("recovering {}: {e}", discarded.display()))?;
+                retire_to_trash(&path, &trash(config)?, &record.id)?;
             } else {
                 std::fs::create_dir_all(config.join("plugins"))
                     .map_err(|e| format!("recovering plugins directory: {e}"))?;
@@ -1519,8 +1443,6 @@ mod tests {
         builder.into_inner().unwrap();
     }
 
-    /// Transient state a finished operation must not leave behind. The trash
-    /// directory survives its first use; an empty one is not a leftover.
     fn leftovers(config: &Path) -> Vec<String> {
         std::fs::read_dir(config)
             .unwrap()
@@ -1553,14 +1475,9 @@ mod tests {
         "palette = \"resource-summary\"\n",
         "command = \"echo\"\n",
         "output = \"report\"\n",
-        // Declared, not omitted: the catalog entry says false, and an omitted
-        // `mutating` means true, which is exactly the divergence `reconcile`
-        // exists to refuse.
         "mutating = false\n",
     );
 
-    /// A catalog whose single artifact is a real archive in `cache`, so the
-    /// whole offline install path runs without a network or a cluster.
     fn published(cache: &Path, id: &str, version: &str, manifest: &str) -> CatalogSnapshot {
         let bytes = {
             let path = cache.join(format!("{id}-{version}.tar.zst"));
@@ -1867,7 +1784,6 @@ confirm = true
         assert_eq!(prepared.len(), 1);
         assert_eq!(prepared[0].previous_version, None);
         assert!(prepared[0].conflicts.is_empty());
-        // Nothing is visible to the loader until activation.
         let destination = config.join("plugins").join("resource-summary");
         assert!(!destination.exists());
 
@@ -1884,7 +1800,6 @@ confirm = true
         assert!(record.files.contains_key("plugin.toml"));
         verify_record(&destination, &record).unwrap();
 
-        // Reinstalling the same intact version changes nothing.
         let again = prepare_below(
             &config,
             &cache,
@@ -1936,7 +1851,6 @@ confirm = true
         snapshot.catalog.validate().unwrap();
         let plugins = config.join("plugins");
 
-        // Two versions of one ID in a single request is a conflict, not a pick.
         let error = prepare_below(
             &config,
             &cache,
@@ -1951,7 +1865,6 @@ confirm = true
         .unwrap_err();
         assert!(error.contains("conflicting versions"), "{error}");
 
-        // An unmanaged directory is never taken over.
         let destination = plugins.join("resource-summary");
         std::fs::create_dir_all(&destination).unwrap();
         std::fs::write(destination.join("plugin.toml"), "local").unwrap();
@@ -1973,7 +1886,6 @@ confirm = true
             "local"
         );
 
-        // A managed package the user edited is refused just as firmly.
         write_record(&destination, &record_for("resource-summary", "1.0.0"));
         std::fs::write(destination.join("extra"), "mine").unwrap();
         let error = prepare_below(
@@ -1987,7 +1899,6 @@ confirm = true
         .unwrap_err();
         assert!(error.contains("local modifications"), "{error}");
 
-        // No stage survives a refused batch.
         let leftovers = leftovers(&config);
         assert!(leftovers.is_empty(), "{leftovers:?}");
         let _ = std::fs::remove_dir_all(config);
@@ -2017,7 +1928,6 @@ confirm = true
             package.activate().unwrap();
         }
 
-        // The catalog may not repoint an immutable version at other bytes.
         let mut repointed = published(&cache, "resource-summary", "1.0.0", MANIFEST);
         repointed.catalog.plugins[0].versions[0].artifacts[0].blake3 = "9".repeat(64);
         let error = prepare_below(
@@ -2103,7 +2013,6 @@ confirm = true
         std::fs::write(destination.join("plugin.toml"), "previous").unwrap();
         write_record(&destination, &record_for("sample", "1.0.0"));
 
-        // A stage that is gone models the filesystem failing mid-batch.
         let error = PreparedPackage::staged(
             "sample",
             "2.0.0",
@@ -2182,8 +2091,6 @@ confirm = true
                     b"schema_version = 1\n",
                     tar::EntryType::Regular,
                 ),
-                // An empty file cannot be memory-mapped on every platform, and a
-                // nested path is spelled differently by the two hashers.
                 ("empty", b"", tar::EntryType::Regular),
                 ("bin/adapter", b"binary", tar::EntryType::Regular),
             ],
@@ -2224,7 +2131,6 @@ confirm = true
         assert!(error.contains("added notes"), "{error}");
         assert!(error.contains("removed plugin.toml"), "{error}");
 
-        // A package that lost everything reports a bounded list, not a wall.
         let many: BTreeMap<String, String> = (0..50)
             .map(|i| (format!("file-{i}"), "0".repeat(64)))
             .collect();
@@ -2254,8 +2160,6 @@ confirm = true
         std::fs::write(stage.join("plugin.toml"), "theirs").unwrap();
         write_record(&stage, &record_for("sample", "2.0.0"));
 
-        // Preparation verified the destination; the user edits it before the
-        // swap, which can be a long download later.
         std::fs::write(destination.join("plugin.toml"), "edited since").unwrap();
 
         let error = PreparedPackage {
@@ -2263,15 +2167,13 @@ confirm = true
             version: "2.0.0".into(),
             previous_version: Some("1.0.0".into()),
             conflicts: Vec::new(),
-            stage: Some(stage.clone()),
+            stage: StageDir::new(stage.clone()),
             destination: destination.clone(),
         }
         .activate()
         .unwrap_err();
 
         assert!(error.contains("local modifications"), "{error}");
-        // A refusal owes nothing to the staging directory: it used to be
-        // disowned before the check and left behind until the next command.
         assert!(!stage.exists(), "staging directory outlived the refusal");
         assert_eq!(
             std::fs::read_to_string(destination.join("plugin.toml")).unwrap(),
@@ -2286,8 +2188,6 @@ confirm = true
         let plugins = config.join("plugins");
         let destination = plugins.join("sample");
         write_record(&destination, &record_for("sample", "2.0.0"));
-        // A backup whose destination is already in place: recovery discards it,
-        // and must survive being interrupted while doing so.
         let backup = unique_path(&config, ".plugin-backup-sample");
         write_record(&backup, &record_for("sample", "1.0.0"));
 
@@ -2295,7 +2195,6 @@ confirm = true
 
         assert!(!backup.exists());
         assert!(destination.join(RECORD).is_file());
-        // Nothing is left behind that a later run would refuse to identify.
         let leftovers = leftovers(&config);
         assert!(leftovers.is_empty(), "{leftovers:?}");
         let _ = std::fs::remove_dir_all(config);
@@ -2303,8 +2202,6 @@ confirm = true
 
     #[test]
     fn an_archive_path_that_is_not_its_own_plain_form_is_refused() {
-        // `bin/./data` has only normal components, but lands on disk as
-        // `bin/data`, so the recorded path would never match the file.
         for spelling in ["bin/./data", "./plugin.toml", "a/b/./c"] {
             assert!(
                 validate_relative_path(Path::new(spelling), false).is_err(),
@@ -2320,7 +2217,6 @@ confirm = true
         let cache = config.join("cache");
         std::fs::create_dir_all(&cache).unwrap();
         let mut snapshot = published(&cache, "first", "1.0.0", MANIFEST);
-        // A second package with a different ID but the same palette command.
         let second = published(&cache, "second", "1.0.0", MANIFEST);
         snapshot
             .catalog
@@ -2340,7 +2236,6 @@ confirm = true
 
         assert_eq!(prepared.len(), 2);
         assert!(prepared[0].conflicts.is_empty());
-        // Neither is installed yet, so only the manifests can reveal it.
         assert_eq!(
             prepared[1].conflicts,
             vec![config.join("plugins").join("first")]
@@ -2349,7 +2244,10 @@ confirm = true
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_refused_removal_still_names_what_it_already_removed() {
+        use std::os::unix::fs::PermissionsExt as _;
+
         let config = scratch("partial-removal");
         let plugins = config.join("plugins");
         for id in ["first", "second"] {
@@ -2358,31 +2256,26 @@ confirm = true
             std::fs::write(package.join("plugin.toml"), "body").unwrap();
             write_record(&package, &record_for(id, "1.0.0"));
         }
-        // The second package cannot be renamed out of a read-only parent.
         let refused = plugins.join("second");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&refused, std::fs::Permissions::from_mode(0o500)).unwrap();
+        std::fs::set_permissions(&refused, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let unwritable = File::create(refused.join(".probe")).is_err();
+        if !unwritable {
+            let _ = std::fs::set_permissions(&refused, std::fs::Permissions::from_mode(0o700));
+            let _ = std::fs::remove_dir_all(&config);
+            return;
         }
         let outcome = remove_below(&config, &["first".to_string(), "second".to_string()]);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let _ = std::fs::set_permissions(&refused, std::fs::Permissions::from_mode(0o700));
-        }
+        let _ = std::fs::set_permissions(&refused, std::fs::Permissions::from_mode(0o700));
         let _ = std::fs::remove_dir_all(config);
-        // Whatever it decided about the second, the first is gone and says so.
-        if let Err(refusal) = outcome {
-            assert_eq!(
-                refusal
-                    .removed
-                    .iter()
-                    .map(|(id, _)| id.as_str())
-                    .collect::<Vec<_>>(),
-                ["first"]
-            );
-        }
+        let refusal = outcome.expect_err("unwritable plugin directory should refuse removal");
+        assert_eq!(
+            refusal
+                .removed
+                .iter()
+                .map(|(id, _)| id.as_str())
+                .collect::<Vec<_>>(),
+            ["first"]
+        );
     }
 
     #[test]
@@ -2487,9 +2380,6 @@ confirm = true
             [
                 ("broken", None, true, true),
                 ("edited", Some("2.0.0"), true, true),
-                // The loader follows the link and runs the package behind it,
-                // so listing nothing made a live package look absent. Manual:
-                // sofka reports it and never takes ownership of it.
                 ("linked", None, false, false),
                 ("managed", Some("1.0.0"), true, false),
                 ("manual", None, false, false),
@@ -2534,7 +2424,6 @@ confirm = true
         );
         assert!(managed.is_dir());
 
-        // One bad ID in a batch removes nothing at all.
         std::fs::remove_file(managed.join("extra")).unwrap();
         let other = plugins.join("other");
         std::fs::create_dir(&other).unwrap();
@@ -2547,7 +2436,6 @@ confirm = true
         );
         assert!(managed.is_dir() && other.is_dir());
 
-        // A repeated ID is removed once.
         let removed = remove_below(&config, &["sample".to_string(), "sample".to_string()]).unwrap();
         assert_eq!(removed.len(), 1);
         assert!(!managed.exists() && other.is_dir());
@@ -2562,33 +2450,28 @@ confirm = true
         let destination = plugins.join("sample");
         let record = record_for("sample", "1.0.0");
 
-        // 1. Interrupted while staging: the marker identifies a partial stage.
         let stage = unique_path(&config, ".plugin-stage-sample");
         std::fs::create_dir(&stage).unwrap();
         std::fs::write(stage.join(STAGE_MARKER), "stage").unwrap();
         recover(&config).unwrap();
         assert!(!stage.exists());
 
-        // 2. Interrupted between the two renames: the backup is restored.
         let backup = unique_path(&config, ".plugin-backup-sample");
         write_record(&backup, &record);
         recover(&config).unwrap();
         assert!(!backup.exists());
         assert_eq!(read_record(&destination).unwrap().package_version, "1.0.0");
 
-        // 3. Interrupted after the second rename: the backup is now redundant.
         let backup = unique_path(&config, ".plugin-backup-sample");
         write_record(&backup, &record);
         recover(&config).unwrap();
         assert!(!backup.exists());
         assert!(destination.is_dir());
 
-        // 4. Interrupted before the staging marker was cleared.
         std::fs::write(destination.join(STAGE_MARKER), "stage").unwrap();
         recover(&config).unwrap();
         assert!(!destination.join(STAGE_MARKER).exists());
 
-        // 5. Interrupted while deleting a committed removal, in any state.
         for leftover in ["with-record", "without-record"] {
             let removed = unique_path(
                 &trash(&config).unwrap(),
@@ -2602,8 +2485,6 @@ confirm = true
             assert!(!removed.exists(), "{leftover}");
         }
 
-        // 6. A backup that cannot be told apart from user data stops the world
-        //    rather than guessing.
         let opaque = unique_path(&config, ".plugin-backup-sample");
         std::fs::create_dir(&opaque).unwrap();
         std::fs::write(opaque.join("data"), "unknown").unwrap();
@@ -2614,7 +2495,6 @@ confirm = true
         );
         std::fs::remove_dir_all(&opaque).unwrap();
 
-        // 7. A backup whose destination was replaced by something unmanaged.
         let backup = unique_path(&config, ".plugin-backup-sample");
         write_record(&backup, &record);
         std::fs::remove_file(destination.join(RECORD)).unwrap();
@@ -2650,7 +2530,6 @@ confirm = true
         let config = scratch("explicit-directories");
         let cache = config.join("cache");
         std::fs::create_dir_all(&cache).unwrap();
-        // An explicit directory entry, the kind every ordinary tar writes.
         let bytes = {
             let path = cache.join("built.tar.zst");
             archive(
@@ -2677,7 +2556,6 @@ confirm = true
             .unwrap();
         prepared.into_iter().next().unwrap().activate().unwrap();
 
-        // The whole point: it must not be modified the instant it installs.
         let destination = config.join("plugins").join("sample");
         let record = read_record(&destination).unwrap();
         assert!(record.files.contains_key("bin/adapter"));
@@ -2800,9 +2678,6 @@ confirm = true
         assert!(validate_relative_path(Path::new("bin\\adapter"), false).is_err());
         assert!(validate_relative_path(Path::new(RECORD), false).is_err());
         assert!(validate_relative_path(Path::new(STAGE_MARKER), false).is_err());
-        // A trailing slash used to carry a directory entry past the reserved
-        // check, and a difference in case carried a file past it — which on a
-        // case-insensitive filesystem lands on the record itself.
         for (raw, directory) in [
             (".sofka-install-stage/", true),
             (".sofka-install.json/", true),
@@ -2944,8 +2819,6 @@ confirm = true
                     b"schema_version = 1\n",
                     tar::EntryType::Regular,
                 ),
-                // A directory entry is skipped rather than written, so only a
-                // bound on the stream itself can catch its declared payload.
                 ("payload", payload.as_slice(), tar::EntryType::Directory),
             ],
         );
@@ -2999,8 +2872,6 @@ confirm = true
             serde_json::to_vec(&record).unwrap(),
         )
         .unwrap();
-        // Cleanup deletes the record before the rest of the directory, which
-        // used to leave a backup nothing could identify.
         let orphan = trash(&config).unwrap().join(".plugin-removed-sample-1-1");
         std::fs::create_dir(&orphan).unwrap();
         std::fs::write(orphan.join("leftover"), "old").unwrap();
@@ -3032,7 +2903,7 @@ confirm = true
             version: "2.0.0".into(),
             previous_version: Some("1.0.0".into()),
             conflicts: Vec::new(),
-            stage: Some(stage),
+            stage: StageDir::new(stage),
             destination: destination.clone(),
         }
         .activate()
@@ -3146,8 +3017,6 @@ confirm = true
         std::fs::write(destination.join("old"), "old").unwrap();
         write_record(&destination, &record_for("sample", "1.0.0"));
 
-        // Activation re-verifies the destination, so each stage carries the
-        // record `prepare` would have written into it.
         let activate = |version: &str, previous: &str, contents: &str| {
             let stage = unique_path(&config, ".plugin-stage-sample");
             std::fs::create_dir(&stage).unwrap();
@@ -3159,7 +3028,7 @@ confirm = true
                 version: version.into(),
                 previous_version: Some(previous.into()),
                 conflicts: Vec::new(),
-                stage: Some(stage),
+                stage: StageDir::new(stage),
                 destination: destination.clone(),
             }
             .activate()
@@ -3193,8 +3062,6 @@ confirm = true
 
     #[tokio::test]
     async fn a_package_that_contradicts_its_catalog_entry_is_refused() {
-        // `describe` reports the catalog while the loader runs the manifest, so
-        // a package that claims less than it does must never reach the disk.
         for (label, field) in [
             ("mutating", "mutating = true\n"),
             ("confirm", "confirm = true\n"),
@@ -3218,7 +3085,6 @@ confirm = true
             .unwrap_err();
             assert!(error.contains("contradicts the catalog entry"), "{error}");
             assert!(error.contains(label), "{label}: {error}");
-            // The refusal takes its staging directory with it.
             let staged: Vec<_> = std::fs::read_dir(&config)
                 .unwrap()
                 .flatten()
@@ -3285,9 +3151,6 @@ confirm = true
         let config = scratch("removed-ownership");
         std::fs::create_dir_all(config.join("plugins")).unwrap();
 
-        // A removal renames into the trash and then deletes, so an interrupted
-        // one leaves a directory here — with or without its record, since
-        // deletion can take the record first.
         let trash = trash(&config).unwrap();
         let with_record = unique_path(&trash, &format!("{REMOVED_PREFIX}sample"));
         std::fs::create_dir(&with_record).unwrap();
@@ -3296,8 +3159,6 @@ confirm = true
         std::fs::create_dir(&without_record).unwrap();
         std::fs::write(without_record.join("leftover"), "old").unwrap();
 
-        // Nothing a user put in the config directory is sofka's to delete, and
-        // a name alone never made it so — not even one shaped like sofka's own.
         let theirs = config.join(".plugin-removed-notes-4321-17b2c9f0");
         std::fs::create_dir(&theirs).unwrap();
         std::fs::write(theirs.join("keep.txt"), "mine").unwrap();
@@ -3317,33 +3178,26 @@ confirm = true
     #[test]
     fn a_trash_directory_sofka_did_not_create_is_never_emptied() {
         let config = scratch("unowned-trash");
-        // Someone else's directory that happens to have the name sofka uses.
         let theirs = config.join(TRASH);
         std::fs::create_dir_all(theirs.join("notes")).unwrap();
         std::fs::write(theirs.join("notes").join("keep.txt"), "mine").unwrap();
 
-        // Recovery runs on every plugin command and must leave it alone.
         recover(&config).unwrap();
         assert!(theirs.join("notes").join("keep.txt").is_file());
 
-        // A removal refuses it out loud rather than claiming it silently.
         let error = trash(&config).unwrap_err();
         assert!(error.contains("did not put there"), "{error}");
         assert!(theirs.join("notes").join("keep.txt").is_file());
 
-        // An empty one has nothing to lose, so it is claimed and marked.
         std::fs::remove_dir_all(theirs.join("notes")).unwrap();
         let claimed = trash(&config).unwrap();
         assert!(claimed.join(TRASH_MARKER).is_file());
-        // And claiming is idempotent.
         assert_eq!(trash(&config).unwrap(), claimed);
         let _ = std::fs::remove_dir_all(config);
     }
 
     #[test]
     fn a_trash_directory_sofka_cannot_inspect_is_never_claimed() {
-        // A stray file under the name: enumeration fails outright, and the
-        // failure must not read as "empty, therefore free to take".
         let config = scratch("uninspectable-trash");
         std::fs::create_dir_all(&config).unwrap();
         std::fs::write(config.join(TRASH), "not a directory").unwrap();
@@ -3377,9 +3231,6 @@ confirm = true
         let plugins = config.join("plugins");
         std::fs::create_dir_all(&plugins).unwrap();
 
-        // A forged `@../../...` suffix used to pass `parse_request` because its
-        // version half was discarded, letting `recover` move or inspect paths
-        // outside `plugins/`.
         for bad_id in ["sample@../../escaped", "../escaped", "a/b"] {
             let backup = unique_path(&config, ".plugin-backup-bad");
             std::fs::create_dir(&backup).unwrap();
@@ -3392,7 +3243,6 @@ confirm = true
 
         #[cfg(unix)]
         {
-            // Symlinked backup directory must be refused, not followed.
             let target = config.join("outside-target");
             std::fs::create_dir(&target).unwrap();
             write_record(&target, &record_for("sample", "1.0.0"));
@@ -3405,7 +3255,6 @@ confirm = true
             );
             std::fs::remove_file(&linked_backup).unwrap();
 
-            // Live and dangling symlink destinations must be refused.
             let backup = unique_path(&config, ".plugin-backup-sample");
             write_record(&backup, &record_for("sample", "1.0.0"));
             let dest = plugins.join("sample");
@@ -3425,8 +3274,6 @@ confirm = true
             std::fs::remove_file(&dest).unwrap();
             std::fs::remove_dir_all(&backup).unwrap();
 
-            // Staging-marker cleanup inside `plugins/*` must skip symlinks so
-            // sofka never deletes files inside user-symlinked plugin directories.
             let user_dir = config.join("user-plugin");
             std::fs::create_dir(&user_dir).unwrap();
             write_record(&user_dir, &record_for("user-plugin", "1.0.0"));
@@ -3466,7 +3313,6 @@ confirm = true
         std::fs::create_dir(&ok_out).unwrap();
         assert!(extract_verified(&source, &ok_out, &artifact).is_ok());
 
-        // Digest mismatch on the exact handle feeding decompression.
         let mut wrong_hash = artifact.clone();
         wrong_hash.blake3 = "0".repeat(64);
         let bad_hash_out = dir.join("bad-hash");
@@ -3477,7 +3323,6 @@ confirm = true
                 .contains("BLAKE3 mismatch")
         );
 
-        // Size mismatch (truncated expectation or extra trailing bytes).
         let mut wrong_size = artifact.clone();
         wrong_size.size += 1;
         let bad_size_out = dir.join("bad-size");
@@ -3488,8 +3333,6 @@ confirm = true
                 .contains("size mismatch")
         );
 
-        // Trailing junk bytes appended after a valid zstd frame on disk must
-        // fail verification (both size cap and post-frame BLAKE3 drain).
         let trailing = dir.join("trailing.tar.zst");
         let mut with_junk = bytes.clone();
         with_junk.extend_from_slice(b"trailing-junk");
@@ -3508,7 +3351,6 @@ confirm = true
                 .contains("BLAKE3 mismatch")
         );
 
-        // Oversized zstd window_log (128 MiB header memory bomb).
         let bomb = dir.join("window-bomb.tar.zst");
         let file = File::create(&bomb).unwrap();
         let mut encoder = zstd::stream::write::Encoder::new(file, 1).unwrap();
@@ -3578,7 +3420,6 @@ confirm = true
         }
 
         let dir = scratch("archive-case");
-        // Case-colliding file entries must fail everywhere.
         let collided = dir.join("collided.tar.zst");
         archive(
             &collided,
@@ -3596,7 +3437,6 @@ confirm = true
                 .contains("duplicate archive path")
         );
 
-        // Case-colliding parent directories must fail everywhere.
         let dir_collided = dir.join("dir-collided.tar.zst");
         archive(
             &dir_collided,
@@ -3614,7 +3454,6 @@ confirm = true
                 .contains("duplicate archive path")
         );
 
-        // Exact-case `plugin.toml` is required, even on case-insensitive filesystems.
         let wrong_case = dir.join("wrong-case.tar.zst");
         archive(
             &wrong_case,
@@ -3634,16 +3473,12 @@ confirm = true
     #[cfg(unix)]
     #[test]
     fn extracted_file_mode_respects_umask() {
-        // umask 0022: open(0644) -> 0644, open(0755) -> 0755
         assert_eq!(extracted_file_mode(0o644, false), 0o644);
         assert_eq!(extracted_file_mode(0o755, true), 0o755);
-        // umask 0077: open(0644) -> 0600, open(0755) -> 0700 (never world-readable)
         assert_eq!(extracted_file_mode(0o600, false), 0o600);
         assert_eq!(extracted_file_mode(0o700, true), 0o700);
-        // umask 0027: open(0644) -> 0640, open(0755) -> 0750
         assert_eq!(extracted_file_mode(0o640, false), 0o640);
         assert_eq!(extracted_file_mode(0o750, true), 0o750);
-        // Strip unwanted write/special bits even under permissive masks.
         assert_eq!(extracted_file_mode(0o4777, false), 0o644);
         assert_eq!(extracted_file_mode(0o6777, true), 0o755);
     }
@@ -3660,13 +3495,11 @@ confirm = true
         std::fs::create_dir_all(&cache).unwrap();
 
         let mut base = published(&cache, "resource-summary", "1.0.0", &manifest);
-        // A legacy catalog that omits the optional fields keeps passing.
         let prepared = prepare_below(&config, &cache, &base, &["resource-summary".into()], true)
             .await
             .unwrap();
         drop(prepared);
 
-        // Once the catalog declares these fields, mismatches are rejected.
         let mut expected_inputs = BTreeMap::new();
         expected_inputs.insert(
             "port".into(),

@@ -1,7 +1,6 @@
 use super::*;
 
 impl App {
-    /// Open the pulse / cluster-health dashboard (k9s `:pulse`).
     pub fn open_pulse(&mut self) {
         self.bump_generation();
         self.pulse = Pulse::default();
@@ -24,8 +23,6 @@ impl App {
         let tx = self.tx.clone();
         let genr = self.generation;
         let flag = self.gen_flag.clone();
-        // Cluster-health snapshot: always spans every namespace, regardless
-        // of whatever namespace filter was active in the table view.
         let ns = String::new();
 
         let handle = tokio::spawn(async move {
@@ -34,8 +31,6 @@ impl App {
                     break;
                 }
                 let mut p = Pulse::default();
-                // A denied/failed list must not render as "0 healthy" tiles —
-                // record it so the view can say the numbers are incomplete.
                 let mut warn = None;
 
                 if let Some((ar, _)) = &nodes {
@@ -123,7 +118,6 @@ impl App {
         }
     }
 
-    /// Open the xray tree for the current kind (owner → children → containers).
     pub fn open_xray(&mut self) {
         if self.kind.is_none() {
             self.flash_warn("select a resource first");
@@ -185,7 +179,6 @@ impl App {
                     }
                 }
 
-                // Index children by owner uid.
                 let mut children: HashMap<String, Vec<(String, DynamicObject)>> = HashMap::new();
                 for (label, o) in &pool {
                     if let Some(owners) = &o.metadata.owner_references {
@@ -240,7 +233,6 @@ impl App {
                     self.xray_state.select(Some(len - 1));
                 }
             }
-            // Enter on a pod/container streams logs.
             (Some(Action::Logs), _) => {
                 if let Some(i) = self.xray_state.selected()
                     && let Some(item) = self.xray_items.get(i).cloned()

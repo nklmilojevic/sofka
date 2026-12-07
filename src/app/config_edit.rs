@@ -1,17 +1,8 @@
-//! `:config edit [base|cluster|context]`: open one level's config file in
-//! the editor and reload the config when the editor closes.
-//!
-//! sofka never writes settings itself. The file stays the user's, so a file
-//! sofka cannot write in place (a symlink, or one without write access, as
-//! Home Manager leaves it) is refused instead of edited somewhere it would be
-//! replaced.
-
 use std::path::{Path, PathBuf};
 
 use super::secret_edit::{configured_editor, create_private, editor_argv};
 use super::*;
 
-/// The palette words after `:config`, in completion order.
 pub(super) const SUBCOMMANDS: &[&str] = &["edit"];
 pub(super) const LEVELS: &[&str] = &["base", "cluster", "context"];
 
@@ -35,9 +26,6 @@ impl Level {
     }
 }
 
-/// The file to open for the level in `dir`. A missing file is created empty,
-/// with its directories, so the editor has somewhere to save. Only its owner
-/// can read it: config can hold credentials, such as provider headers.
 fn editable_file(dir: &Path) -> Result<PathBuf, String> {
     let path = crate::config::level_file(dir).map_err(|e| format!("{e} (:config for details)"))?;
     let managed = || {
@@ -85,8 +73,6 @@ fn editable_file(dir: &Path) -> Result<PathBuf, String> {
     }
 }
 
-/// Which word of a `:config …` palette line is being typed: 1 for the
-/// subcommand, 2 for the level.
 pub(super) fn config_word(command: &str) -> usize {
     let words = command.split_whitespace().count();
     if command.ends_with(char::is_whitespace) {
@@ -97,8 +83,6 @@ pub(super) fn config_word(command: &str) -> usize {
 }
 
 impl App {
-    /// `:config <args>`: `edit [level]` opens that level's file for the
-    /// current context in the editor.
     pub(super) fn run_config_command(&mut self, args: &str) {
         let mut words = args.split_whitespace();
         if words.next() != Some("edit") {
@@ -150,9 +134,6 @@ impl App {
         self.config_edit = true;
     }
 
-    /// The editor closed: apply the file like `:reload`. An editor that
-    /// failed (or was quit with an error, like vim's `:cq`) leaves the
-    /// config as it was.
     pub(super) fn finish_config_edit(&mut self) {
         if !std::mem::take(&mut self.config_edit) {
             return;
@@ -164,7 +145,6 @@ impl App {
         self.reload_config();
     }
 
-    /// Palette completions for `:config <subcommand> <level>`.
     pub(super) fn suggest_config_args(&mut self) {
         let slot = config_word(&self.command);
         let words: Vec<&str> = self.command.split_whitespace().collect();
@@ -187,7 +167,6 @@ impl App {
                 Some((score, name))
             })
             .collect();
-        // Levels keep their documented order when nothing is typed.
         scored.sort_by_key(|&(score, _)| std::cmp::Reverse(score));
         self.cmd_suggestions = scored
             .into_iter()
@@ -231,7 +210,6 @@ mod tests {
                 .as_nanos()
         ));
 
-        // Directory at config.toml is rejected as non-regular.
         let dir_case = dir.join("dir-case");
         std::fs::create_dir_all(dir_case.join("config.toml")).unwrap();
         let err = editable_file(&dir_case).unwrap_err();
@@ -243,7 +221,6 @@ mod tests {
             use std::os::unix::ffi::OsStrExt as _;
             use std::os::unix::fs::symlink;
 
-            // Symlink is rejected as managed.
             let link_case = dir.join("link-case");
             std::fs::create_dir_all(&link_case).unwrap();
             let real = dir.join("real.toml");
@@ -252,7 +229,6 @@ mod tests {
             let err = editable_file(&link_case).unwrap_err();
             assert!(err.contains("managed"), "{err}");
 
-            // FIFO (named pipe) must fail immediately without blocking.
             let fifo_case = dir.join("fifo-case");
             std::fs::create_dir_all(&fifo_case).unwrap();
             let fifo = fifo_case.join("config.toml");
@@ -263,7 +239,6 @@ mod tests {
             assert!(err.contains("not a regular file"), "{err}");
         }
 
-        // Missing file creates a regular writable file; reopening succeeds.
         let ok_case = dir.join("ok-case");
         let created = editable_file(&ok_case).unwrap();
         assert!(created.is_file());

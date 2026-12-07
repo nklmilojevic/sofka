@@ -94,7 +94,6 @@ async fn context_switch_cancels_pending_confirm_and_blocks_readonly_bypass() {
     let (mut app, _rx) = multi_container_pod_app();
     app.config = crate::config::ConfigLoader::from_dir(Some(dir.clone()));
 
-    // Open a delete confirmation while on the writable context.
     app.handle_key(ctrl(KeyCode::Char('d'))).unwrap();
     assert_eq!(app.mode, Mode::Confirm);
     assert!(matches!(
@@ -102,7 +101,6 @@ async fn context_switch_cancels_pending_confirm_and_blocks_readonly_bypass() {
         Some(ConfirmAction::Delete { .. })
     ));
 
-    // Context switch to read-only prod lands before the user answers.
     let mut prod = Cluster::fake();
     prod.context = "prod".into();
     let (sent, mut requests) = mpsc::unbounded_channel();
@@ -134,7 +132,6 @@ async fn context_switch_cancels_pending_confirm_and_blocks_readonly_bypass() {
     assert!(app.confirm_action.is_none());
     assert!(app.confirm_label.is_empty());
 
-    // Pressing `y` now acts on the table, never on the discarded delete dialog.
     app.handle_key(press(KeyCode::Char('y'))).unwrap();
     assert!(app.journal.is_empty());
     assert!(
@@ -148,7 +145,6 @@ async fn context_switch_cancels_pending_confirm_and_blocks_readonly_bypass() {
 
 #[tokio::test]
 async fn context_switch_clears_all_pending_modal_states() {
-    // Prompt (scale)
     {
         let (mut app, _rx) = deployment_app();
         app.handle_key(press(KeyCode::Char('s'))).unwrap();
@@ -159,7 +155,6 @@ async fn context_switch_clears_all_pending_modal_states() {
         assert!(app.prompt_kind.is_none());
     }
 
-    // FluxMenu (CronJob action menu)
     {
         let (mut app, _rx) = test_app();
         app.cluster
@@ -185,7 +180,6 @@ async fn context_switch_clears_all_pending_modal_states() {
         assert!(app.action_menu_kind.is_none());
     }
 
-    // TransferMenu
     {
         let (mut app, _rx) = multi_container_pod_app();
         app.handle_key(press(KeyCode::Char('t'))).unwrap();
@@ -196,7 +190,6 @@ async fn context_switch_clears_all_pending_modal_states() {
         assert!(app.transfer_target.is_none());
     }
 
-    // SetImage
     {
         let (mut app, _rx) = deployment_app();
         app.handle_key(press(KeyCode::Char('i'))).unwrap();
@@ -207,7 +200,6 @@ async fn context_switch_clears_all_pending_modal_states() {
         assert!(app.image_target.is_none());
     }
 
-    // Containers
     {
         let (mut app, _rx) = multi_container_pod_app();
         app.handle_key(press(KeyCode::Enter)).unwrap();
@@ -218,7 +210,6 @@ async fn context_switch_clears_all_pending_modal_states() {
         assert!(app.container_pod.is_none());
     }
 
-    // Drain
     {
         let (mut app, _rx) = test_app();
         app.switch_kind("nodes");
@@ -235,7 +226,6 @@ async fn context_switch_clears_all_pending_modal_states() {
         assert!(app.drain.targets.is_empty());
     }
 
-    // Dir apply preview (Mode::Diff with dir.preview) and Mode::Dir
     {
         let (mut app, _rx) = test_app();
         app.dir.preview = Some(crate::app::dir::DirPlan {
@@ -254,7 +244,6 @@ async fn context_switch_clears_all_pending_modal_states() {
         assert_eq!(app.mode, Mode::Table);
     }
 
-    // Starting a context switch while in Mode::Confirm also cancels immediately.
     {
         let (mut app, _rx) = multi_container_pod_app();
         app.handle_key(ctrl(KeyCode::Char('d'))).unwrap();
@@ -264,7 +253,6 @@ async fn context_switch_clears_all_pending_modal_states() {
         assert!(app.confirm_action.is_none());
     }
 
-    // PluginForm is cleared on context switch.
     {
         let (mut app, _rx) = multi_container_pod_app();
         app.plugin_form = Some(plugins::PluginForm::new(crate::config::Plugin {
@@ -281,7 +269,6 @@ async fn context_switch_clears_all_pending_modal_states() {
 
 #[tokio::test]
 async fn stale_epoch_and_readonly_block_confirm_and_prompt_but_allow_authenticate() {
-    // Stale epoch on Mode::Confirm refuses execution.
     {
         let (mut app, _rx) = multi_container_pod_app();
         let mut requests = recording_client(&mut app);
@@ -298,7 +285,6 @@ async fn stale_epoch_and_readonly_block_confirm_and_prompt_but_allow_authenticat
         );
     }
 
-    // Readonly enabled after Confirm opened refuses mutating ConfirmAction.
     {
         let (mut app, _rx) = multi_container_pod_app();
         let mut requests = recording_client(&mut app);
@@ -315,7 +301,6 @@ async fn stale_epoch_and_readonly_block_confirm_and_prompt_but_allow_authenticat
         );
     }
 
-    // Stale epoch on GuardConfirm prompt refuses execution even on matching input.
     {
         let (mut app, _rx) = multi_container_pod_app();
         let mut requests = recording_client(&mut app);
@@ -337,7 +322,6 @@ async fn stale_epoch_and_readonly_block_confirm_and_prompt_but_allow_authenticat
         );
     }
 
-    // Stale epoch and readonly on mutating Scale prompt refuse execution.
     for flip_readonly in [false, true] {
         let (mut app, _rx) = deployment_app();
         let mut requests = recording_client(&mut app);
@@ -363,7 +347,6 @@ async fn stale_epoch_and_readonly_block_confirm_and_prompt_but_allow_authenticat
         );
     }
 
-    // Non-mutating ConfirmAction::Authenticate still works in read-only mode.
     {
         let (mut app, _rx) = test_app();
         app.readonly = true;
@@ -383,7 +366,6 @@ async fn stale_epoch_and_readonly_block_confirm_and_prompt_but_allow_authenticat
 
 #[tokio::test]
 async fn container_picker_shell_enforces_shell_guardrails() {
-    // Deny blocks shell from the container picker.
     {
         let (mut app, _rx) = multi_container_pod_app();
         app.guardrails = vec![crate::config::Guardrail {
@@ -395,7 +377,7 @@ async fn container_picker_shell_enforces_shell_guardrails() {
         }];
         app.handle_key(press(KeyCode::Enter)).unwrap();
         assert_eq!(app.mode, Mode::Containers);
-        app.handle_key(press(KeyCode::Down)).unwrap(); // sidecar
+        app.handle_key(press(KeyCode::Down)).unwrap();
         app.handle_key(press(KeyCode::Char('s'))).unwrap();
         assert!(app.pending.is_none());
         assert!(app.journal.is_empty());
@@ -406,7 +388,6 @@ async fn container_picker_shell_enforces_shell_guardrails() {
         );
     }
 
-    // Plain confirm opens Mode::Confirm and preserves the chosen container.
     {
         let (mut app, _rx) = multi_container_pod_app();
         app.guardrails = vec![crate::config::Guardrail {
@@ -415,7 +396,7 @@ async fn container_picker_shell_enforces_shell_guardrails() {
             ..Default::default()
         }];
         app.handle_key(press(KeyCode::Enter)).unwrap();
-        app.handle_key(press(KeyCode::Down)).unwrap(); // sidecar
+        app.handle_key(press(KeyCode::Down)).unwrap();
         app.handle_key(press(KeyCode::Char('s'))).unwrap();
         assert_eq!(app.mode, Mode::Confirm);
         assert!(app.pending.is_none());
@@ -433,7 +414,6 @@ async fn container_picker_shell_enforces_shell_guardrails() {
         assert_eq!(app.mode, Mode::Table);
     }
 
-    // Typed confirmation rejects mismatch and launches with `-c sidecar` on match.
     {
         let (mut app, _rx) = multi_container_pod_app();
         app.guardrails = vec![crate::config::Guardrail {
@@ -442,7 +422,7 @@ async fn container_picker_shell_enforces_shell_guardrails() {
             ..Default::default()
         }];
         app.handle_key(press(KeyCode::Enter)).unwrap();
-        app.handle_key(press(KeyCode::Down)).unwrap(); // sidecar
+        app.handle_key(press(KeyCode::Down)).unwrap();
         app.handle_key(press(KeyCode::Char('s'))).unwrap();
         assert_eq!(app.mode, Mode::Prompt);
         assert!(app.pending.is_none());
@@ -453,7 +433,7 @@ async fn container_picker_shell_enforces_shell_guardrails() {
         assert_eq!(app.mode, Mode::Table);
 
         app.handle_key(press(KeyCode::Enter)).unwrap();
-        app.handle_key(press(KeyCode::Down)).unwrap(); // sidecar
+        app.handle_key(press(KeyCode::Down)).unwrap();
         app.handle_key(press(KeyCode::Char('s'))).unwrap();
         assert_eq!(app.mode, Mode::Prompt);
         type_and_enter(&mut app, "api");
@@ -465,7 +445,6 @@ async fn container_picker_shell_enforces_shell_guardrails() {
         assert_eq!(app.journal.len(), 1);
     }
 
-    // Context-name typed confirmation gates container-picker shell too.
     {
         let (mut app, _rx) = multi_container_pod_app();
         app.guardrails = vec![crate::config::Guardrail {
@@ -474,7 +453,7 @@ async fn container_picker_shell_enforces_shell_guardrails() {
             ..Default::default()
         }];
         app.handle_key(press(KeyCode::Enter)).unwrap();
-        app.handle_key(press(KeyCode::Down)).unwrap(); // sidecar
+        app.handle_key(press(KeyCode::Down)).unwrap();
         app.handle_key(press(KeyCode::Char('s'))).unwrap();
         assert_eq!(app.mode, Mode::Prompt);
         assert!(app.pending.is_none());
@@ -489,7 +468,7 @@ async fn container_picker_shell_enforces_shell_guardrails() {
         assert!(app.flash.contains("did not match"), "{}", app.flash);
 
         app.handle_key(press(KeyCode::Enter)).unwrap();
-        app.handle_key(press(KeyCode::Down)).unwrap(); // sidecar
+        app.handle_key(press(KeyCode::Down)).unwrap();
         app.handle_key(press(KeyCode::Char('s'))).unwrap();
         assert_eq!(app.mode, Mode::Prompt);
         type_and_enter(&mut app, "test");
@@ -504,7 +483,6 @@ async fn container_picker_shell_enforces_shell_guardrails() {
 
 #[tokio::test]
 async fn delete_confirm_force_toggle_enforces_force_delete_guardrails() {
-    // Deny blocks toggling force on inside the delete confirm dialog.
     {
         let (mut app, _rx) = multi_container_pod_app();
         app.guardrails = vec![crate::config::Guardrail {
@@ -533,7 +511,6 @@ async fn delete_confirm_force_toggle_enforces_force_delete_guardrails() {
         assert!(!app.confirm_label.starts_with("Force delete"));
     }
 
-    // max_bulk blocks toggling force on for a marked bulk delete.
     {
         let (mut app, _rx) = test_app();
         app.switch_kind("pods");
@@ -564,7 +541,6 @@ async fn delete_confirm_force_toggle_enforces_force_delete_guardrails() {
         assert!(app.flash.contains("exceeds the max"), "{}", app.flash);
     }
 
-    // Typed confirmation escalates Mode::Confirm -> Mode::Prompt on `f`.
     {
         let (mut app, _rx) = multi_container_pod_app();
         let mut requests = recording_client(&mut app);
@@ -584,7 +560,6 @@ async fn delete_confirm_force_toggle_enforces_force_delete_guardrails() {
             app.prompt_label
         );
 
-        // Wrong input cancels without sending a DELETE.
         type_and_enter(&mut app, "nope");
         assert!(app.flash.contains("did not match"), "{}", app.flash);
         assert!(
@@ -593,7 +568,6 @@ async fn delete_confirm_force_toggle_enforces_force_delete_guardrails() {
                 .is_err()
         );
 
-        // Matching context name executes force delete with gracePeriodSeconds: 0.
         app.handle_key(ctrl(KeyCode::Char('d'))).unwrap();
         app.handle_key(press(KeyCode::Char('f'))).unwrap();
         assert_eq!(app.mode, Mode::Prompt);
@@ -608,7 +582,6 @@ async fn delete_confirm_force_toggle_enforces_force_delete_guardrails() {
         assert_eq!(parsed["gracePeriodSeconds"], 0);
     }
 
-    // Plain confirmation allows toggling force on in place.
     {
         let (mut app, _rx) = multi_container_pod_app();
         app.guardrails = vec![crate::config::Guardrail {
@@ -629,7 +602,6 @@ async fn delete_confirm_force_toggle_enforces_force_delete_guardrails() {
 
 #[tokio::test]
 async fn helm_uninstall_and_rollback_enforce_guardrails() {
-    // Helm uninstall: deny, max_bulk, and typed confirmation.
     {
         let (mut app, _rx) = test_app();
         let mut ran = helm_recorder(&mut app);
@@ -642,7 +614,6 @@ async fn helm_uninstall_and_rollback_enforce_guardrails() {
         }
         app.table_state.select(Some(0));
 
-        // Deny
         app.guardrails = vec![crate::config::Guardrail {
             actions: vec!["delete".into()],
             resources: vec!["helm".into()],
@@ -659,7 +630,6 @@ async fn helm_uninstall_and_rollback_enforce_guardrails() {
         );
         assert!(ran.try_recv().is_err());
 
-        // max_bulk
         app.guardrails = vec![crate::config::Guardrail {
             actions: vec!["delete".into()],
             resources: vec!["helm".into()],
@@ -674,7 +644,6 @@ async fn helm_uninstall_and_rollback_enforce_guardrails() {
         assert!(app.flash.contains("exceeds the max"), "{}", app.flash);
         assert!(ran.try_recv().is_err());
 
-        // Typed confirmation on a single release
         app.clear_marks();
         app.table_state.select(Some(0));
         app.guardrails = vec![crate::config::Guardrail {
@@ -698,7 +667,6 @@ async fn helm_uninstall_and_rollback_enforce_guardrails() {
         assert!(argv.contains(&"uninstall".to_string()) && argv.contains(&"myapp".to_string()));
     }
 
-    // Helm rollback: deny and typed confirmation.
     {
         let (mut app, _rx) = test_app();
         let mut ran = helm_recorder(&mut app);
@@ -724,7 +692,6 @@ async fn helm_uninstall_and_rollback_enforce_guardrails() {
             .unwrap();
         app.table_state.select(Some(old_idx));
 
-        // Deny
         app.guardrails = vec![crate::config::Guardrail {
             actions: vec!["rollback".into()],
             resources: vec!["helm".into()],
@@ -741,7 +708,6 @@ async fn helm_uninstall_and_rollback_enforce_guardrails() {
         );
         assert!(ran.try_recv().is_err());
 
-        // Typed confirmation
         app.guardrails = vec![crate::config::Guardrail {
             actions: vec!["rollback".into()],
             resources: vec!["helm".into()],
@@ -766,7 +732,6 @@ async fn helm_uninstall_and_rollback_enforce_guardrails() {
 
 #[tokio::test]
 async fn attach_enforces_shell_guardrails_and_records_journal() {
-    // Unguarded attach queues kubectl attach and records in the journal.
     {
         let (mut app, _rx) = multi_container_pod_app();
         app.handle_key(press(KeyCode::Char('a'))).unwrap();
@@ -783,7 +748,6 @@ async fn attach_enforces_shell_guardrails_and_records_journal() {
         );
     }
 
-    // Deny blocks attach and does not write to the journal.
     {
         let (mut app, _rx) = multi_container_pod_app();
         app.guardrails = vec![crate::config::Guardrail {
@@ -802,7 +766,6 @@ async fn attach_enforces_shell_guardrails_and_records_journal() {
         );
     }
 
-    // Typed confirmation gates attach and records in the journal only after match.
     {
         let (mut app, _rx) = multi_container_pod_app();
         app.guardrails = vec![crate::config::Guardrail {
@@ -832,7 +795,6 @@ async fn attach_enforces_shell_guardrails_and_records_journal() {
 
 #[tokio::test]
 async fn edit_enforces_guardrails_and_warns_for_argocd_managed_resources() {
-    // Guardrail `edit` deny blocks `e` from the table.
     {
         let (mut app, _rx) = multi_container_pod_app();
         app.guardrails = vec![crate::config::Guardrail {
@@ -851,8 +813,6 @@ async fn edit_enforces_guardrails_and_warns_for_argocd_managed_resources() {
         );
     }
 
-    // Guardrail `secret-edit` also blocks raw `kubectl edit` (`e`) on secrets
-    // in the table and escalates `e` in YAML view over the document.
     {
         let (mut app, _rx) = test_app();
         app.switch_kind("secrets");
@@ -881,7 +841,6 @@ async fn edit_enforces_guardrails_and_warns_for_argocd_managed_resources() {
             app.flash
         );
 
-        // Escalate to typed confirmation when editing from YAML view.
         app.guardrails = vec![crate::config::Guardrail {
             actions: vec!["secret-edit".into()],
             resources: vec!["secrets".into()],
@@ -897,7 +856,6 @@ async fn edit_enforces_guardrails_and_warns_for_argocd_managed_resources() {
         assert_eq!(app.mode, Mode::Prompt);
         assert!(app.prompt_over_document());
         assert!(app.pending.is_none());
-        // Secret values must never leak into the confirmation prompt.
         assert!(
             !app.prompt_label.contains("c2VjcmV0"),
             "{}",
@@ -915,8 +873,6 @@ async fn edit_enforces_guardrails_and_warns_for_argocd_managed_resources() {
         assert_eq!(req_path, "/api/v1/namespaces/default/secrets/creds");
     }
 
-    // Argo CD-managed object warns on `e`, and carries the warning into a typed
-    // confirmation prompt when a guardrail escalates it.
     {
         let (mut app, _rx) = test_app();
         app.switch_kind("deployments");
@@ -972,8 +928,6 @@ async fn edit_enforces_guardrails_and_warns_for_argocd_managed_resources() {
 
 #[tokio::test]
 async fn decoded_secret_edit_enforces_edit_guardrails() {
-    // `actions = ["edit"]` with `deny = true` must block `x` -> `e` before
-    // opening the temp editor file.
     {
         let (mut app, _rx) = decoded_secret_app();
         app.guardrails = vec![crate::config::Guardrail {
@@ -992,8 +946,6 @@ async fn decoded_secret_edit_enforces_edit_guardrails() {
         );
     }
 
-    // `actions = ["edit"]` with `type-context-name` must escalate saving the
-    // decoded secret edit to a context-name confirmation prompt.
     {
         let (mut app, _rx) = decoded_secret_app();
         let mut requests = recording_client(&mut app);
@@ -1016,7 +968,6 @@ async fn decoded_secret_edit_enforces_edit_guardrails() {
             app.prompt_label
         );
 
-        // Wrong confirmation cancels without patching the Secret.
         type_and_enter(&mut app, "creds");
         assert_eq!(app.mode, Mode::Detail);
         assert!(app.flash.contains("did not match"), "{}", app.flash);
@@ -1027,7 +978,6 @@ async fn decoded_secret_edit_enforces_edit_guardrails() {
                 .is_err()
         );
 
-        // Matching context name applies the Secret patch.
         let path = open_secret_editor(&mut app);
         close_secret_editor(
             &mut app,

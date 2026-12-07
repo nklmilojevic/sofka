@@ -1,5 +1,3 @@
-//! Accept an exact configured server certificate without disabling TLS checks.
-
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,19 +21,20 @@ use x509_parser::{
     prelude::*,
 };
 
-pub(crate) fn configured_roots(config: &Config) -> Option<&[Vec<u8>]> {
+pub(crate) fn pinned_server_roots(config: &Config) -> Option<&[Vec<u8>]> {
     // Insecure mode and reloading CA files keep their dedicated kube-rs verifiers.
     if config.accept_invalid_certs || config.root_cert_file.is_some() {
         return None;
     }
-    config.root_cert.as_deref().filter(|roots| {
-        // A certificate without a server name cannot pass hostname verification.
-        // Keep ordinary kubeconfigs on the standard client construction path.
-        roots.iter().any(|der| {
-            X509Certificate::from_der(der)
-                .is_ok_and(|(_, cert)| cert.subject_alternative_name().ok().flatten().is_some())
-        })
-    })
+    config
+        .root_cert
+        .as_deref()
+        .filter(|roots| roots.iter().any(|der| has_subject_alt_name(der)))
+}
+
+fn has_subject_alt_name(der: &[u8]) -> bool {
+    X509Certificate::from_der(der)
+        .is_ok_and(|(_, cert)| cert.subject_alternative_name().ok().flatten().is_some())
 }
 
 pub(crate) fn install(tls: &mut ClientConfig, roots: &[Vec<u8>]) -> anyhow::Result<()> {
@@ -110,8 +109,6 @@ impl ServerCertVerifier for ConfiguredCertificateVerifier {
         check_validity(&cert, now)?;
         check_usage(&cert)?;
         verify_server_name(&ParsedCertificate::try_from(end_entity)?, server_name)?;
-        // The exact DER match supplies trust. The TLS signature checks below still
-        // require the peer to prove that it has the corresponding private key.
         Ok(ServerCertVerified::assertion())
     }
 
@@ -226,8 +223,6 @@ fn check_usage(cert: &X509Certificate<'_>) -> Result<(), Error> {
         if !rest.is_empty() {
             return Err(bad_encoding());
         }
-        // Require explicit id-kp-serverAuth; do not accept anyExtendedKeyUsage
-        // (2.5.29.37.0) where serverAuth is required.
         if !usage.server_auth {
             return Err(CertificateError::InvalidPurpose.into());
         }
@@ -273,7 +268,6 @@ mod tests {
         )
     }
 
-    /// Encode a single ASN.1 DER TLV with tag and content bytes.
     fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
         let mut out = vec![tag];
         let len = content.len();
@@ -291,9 +285,6 @@ mod tests {
         out
     }
 
-    /// Build a syntactically valid DER X.509 v3 CA certificate carrying
-    /// `anyExtendedKeyUsage` (2.5.29.37.0) instead of `id-kp-serverAuth`,
-    /// reusing the structure/key/validity of `PROXY`.
     fn der_with_any_eku(base_pem: &[u8]) -> Vec<u8> {
         let base_der = CertificateDer::from_pem_slice(base_pem).unwrap();
         let (_, base) = X509Certificate::from_der(&base_der).unwrap();
@@ -310,24 +301,19 @@ mod tests {
             body.extend_from_slice(&der_tlv(0x04, ext.value));
             ext_items.extend_from_slice(&der_tlv(0x30, &body));
         }
-        // ExtendedKeyUsage extension (2.5.29.37) with anyExtendedKeyUsage (2.5.29.37.0).
         let any_eku_oid = der_tlv(0x06, &[0x55, 0x1d, 0x25, 0x00]);
         let eku_seq = der_tlv(0x30, &any_eku_oid);
         let mut eku_ext = der_tlv(0x06, &[0x55, 0x1d, 0x25]);
         eku_ext.extend_from_slice(&der_tlv(0x04, &eku_seq));
         ext_items.extend_from_slice(&der_tlv(0x30, &eku_ext));
 
-        // Rebuild TBS with the same fields up to SubjectPublicKeyInfo + new [3] extensions.
         let mut tbs_body = Vec::new();
-        tbs_body.extend_from_slice(&der_tlv(0xa0, &[0x02, 0x01, 0x02])); // v3
+        tbs_body.extend_from_slice(&der_tlv(0xa0, &[0x02, 0x01, 0x02]));
         tbs_body.extend_from_slice(&der_tlv(0x02, tbs.raw_serial()));
-        // Reuse algorithm, issuer, validity, subject, spki directly from the parsed DER.
         let (_, outer_seq) = x509_parser::der_parser::ber::parse_ber_sequence(&base_der).unwrap();
         let outer_items = outer_seq.as_sequence().unwrap();
         let (_, tbs_seq) = x509_parser::der_parser::ber::parse_ber_sequence(tbs.as_ref()).unwrap();
         let tbs_items = tbs_seq.as_sequence().unwrap();
-        // tbs_items: [0]=version, [1]=serial, [2]=sigAlg, [3]=issuer, [4]=validity, [5]=subject, [6]=spki, [7]=extensions
-        // Grab raw slices for items 2..=6 by locating the end of serial in tbs.as_ref().
         let tbs_raw = tbs.as_ref();
         let spki_raw = tbs.subject_pki.raw;
         let spki_end = tbs_raw
@@ -335,7 +321,6 @@ mod tests {
             .position(|w| w == spki_raw)
             .unwrap()
             + spki_raw.len();
-        // Locate start of sigAlg (item 2) right after serial.
         let serial_raw = tbs.raw_serial();
         let serial_pos = tbs_raw
             .windows(serial_raw.len())
@@ -348,7 +333,6 @@ mod tests {
         tbs_body.extend_from_slice(&der_tlv(0xa3, &der_tlv(0x30, &ext_items)));
         let new_tbs = der_tlv(0x30, &tbs_body);
 
-        // Reuse outer signatureAlgorithm + signatureValue bytes from base_der.
         let tbs_pos = base_der
             .windows(tbs_raw.len())
             .position(|w| w == tbs_raw)
@@ -367,7 +351,6 @@ mod tests {
         for time in [1_500_000_000, 5_000_000_000] {
             assert!(verify(&verifier, SERVER, "localhost", time).is_err());
         }
-        // These certificates share the server key but do not match the pin.
         for pem in [PROXY, SERVER_AUTH] {
             assert!(verify(&verifier, pem, "localhost", NOW).is_err());
         }
@@ -379,9 +362,9 @@ mod tests {
         config.root_cert = Some(vec![
             CertificateDer::from_pem_slice(SERVER).unwrap().to_vec(),
         ]);
-        assert!(configured_roots(&config).is_some());
+        assert!(pinned_server_roots(&config).is_some());
         config.auth_info.exec = Some(kube::config::ExecConfig::default());
-        assert!(configured_roots(&config).is_some());
+        assert!(pinned_server_roots(&config).is_some());
     }
 
     #[test]
@@ -413,7 +396,6 @@ mod tests {
                 "{error:?}"
             );
         }
-        // Direct check_validity enforces bounds independently of WebPKI ordering.
         let der = CertificateDer::from_pem_slice(PROXY).unwrap();
         let cert = parse_pinned_cert(&der).unwrap();
         assert!(matches!(
@@ -522,22 +504,22 @@ mod tests {
     #[test]
     fn platform_trust_insecure_mode_and_ca_reload_keep_the_kube_verifier() {
         let mut config = Config::new("https://localhost".parse().unwrap());
-        assert!(configured_roots(&config).is_none());
+        assert!(pinned_server_roots(&config).is_none());
         config.root_cert = Some(vec![CertificateDer::from_pem_slice(CA).unwrap().to_vec()]);
-        assert!(configured_roots(&config).is_none());
+        assert!(pinned_server_roots(&config).is_none());
         config.root_cert = Some(vec![
             CertificateDer::from_pem_slice(PROXY).unwrap().to_vec(),
         ]);
-        assert!(configured_roots(&config).is_some());
+        assert!(pinned_server_roots(&config).is_some());
         config.accept_invalid_certs = true;
-        assert!(configured_roots(&config).is_none());
+        assert!(pinned_server_roots(&config).is_none());
         config.accept_invalid_certs = false;
         config.root_cert_file = Some("/test/ca.pem".into());
-        assert!(configured_roots(&config).is_none());
+        assert!(pinned_server_roots(&config).is_none());
     }
 
     #[test]
-    fn configured_roots_applies_regardless_of_auth_provider() {
+    fn pinned_server_roots_applies_regardless_of_auth_provider() {
         let mut config = Config::new("https://localhost".parse().unwrap());
         config.root_cert = Some(vec![
             CertificateDer::from_pem_slice(PROXY).unwrap().to_vec(),
@@ -547,15 +529,15 @@ mod tests {
                 name: name.into(),
                 ..Default::default()
             });
-            assert!(configured_roots(&config).is_some(), "{name}");
+            assert!(pinned_server_roots(&config).is_some(), "{name}");
         }
         config.auth_info.exec = Some(kube::config::ExecConfig::default());
-        assert!(configured_roots(&config).is_some());
+        assert!(pinned_server_roots(&config).is_some());
         config.auth_info.exec = None;
         config.accept_invalid_certs = true;
-        assert!(configured_roots(&config).is_none());
+        assert!(pinned_server_roots(&config).is_none());
         config.accept_invalid_certs = false;
         config.root_cert_file = Some("/test/ca.pem".into());
-        assert!(configured_roots(&config).is_none());
+        assert!(pinned_server_roots(&config).is_none());
     }
 }

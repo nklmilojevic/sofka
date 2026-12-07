@@ -1,9 +1,3 @@
-//! Per-kind column definitions and cell extraction from DynamicObjects.
-//!
-//! This is the "render" layer of the original k9s, reimagined: instead of a
-//! hand-written renderer per resource, known kinds get curated columns and
-//! everything else falls back to NAME/AGE pulled from metadata.
-
 #[path = "columns_metrics.rs"]
 mod metrics;
 pub(crate) use metrics::NO_LOAD;
@@ -16,42 +10,27 @@ use k8s_openapi::jiff::Timestamp;
 use kube::core::DynamicObject;
 use serde_json::Value;
 
-/// Curated extractors borrow values that already live in the Kubernetes
-/// object and own only derived/formatted values. Cached full rows convert the
-/// result once; one-column filter/sort probes can consume borrowed text.
 type CellFn = for<'a> fn(&CellContext<'a>) -> Cow<'a, str>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ColumnSort {
+    Text,
+    Numeric,
+    NodePoolUsage(&'static str),
+}
 
 struct Column {
     header: &'static str,
     extract: CellFn,
     is_status: bool,
-    /// Only shown in wide mode (`w`), like kubectl's `-o wide` extras.
     wide: bool,
-    /// A `used/limit (N%)` cell for this resource of a NodePool's
-    /// `status.resources`: sorts by the raw quantity used, and the table tints
-    /// it by the utilization thresholds the percentage crosses.
-    usage: Option<&'static str>,
+    sort: ColumnSort,
 }
 
-/// Per-row scratch space shared by every column extractor for that row.
-///
-/// The derived values are lazy and computed at most once per row, because
-/// several columns are backed by the *same* expensive derivation: READY,
-/// STATUS and RESTARTS all come from `pod_summary`, and five Helm columns all
-/// come from `helm::decode` (base64 x2 + gunzip + a full JSON parse). Eagerly
-/// per column, a Helm row cost ~134 us against ~3 us for a pod row; the whole
-/// difference was decoding the same Secret five times and discarding four.
-///
-/// `age` is lazy for the same reason in reverse — most rows are rendered by
-/// column sets that never read it, and it costs a `Timestamp::now()` plus a
-/// formatted `String`.
 struct CellContext<'a> {
     obj: &'a DynamicObject,
     data: &'a Value,
     name: &'a str,
-    /// Wall clock for the frame this row belongs to, epoch seconds. Read by
-    /// every elapsed-time cell so one row cannot straddle a second boundary
-    /// mid-render and show AGE `59s` above DURATION measured a tick later.
     now: i64,
     age: OnceCell<String>,
     pod: OnceCell<(String, String, String)>,
@@ -77,13 +56,10 @@ impl<'a> CellContext<'a> {
         self.age.get_or_init(|| age(self.obj, self.now))
     }
 
-    /// `(READY, STATUS, RESTARTS)` — one walk of `containerStatuses` for all
-    /// three columns.
     fn pod(&self) -> &(String, String, String) {
         self.pod.get_or_init(|| pod_summary(self.obj))
     }
 
-    /// The decoded Helm release backing this row's Secret, decoded once.
     fn helm(&self) -> Option<&crate::helm::Summary> {
         self.helm
             .get_or_init(|| crate::helm::decode_summary(self.obj))
@@ -97,7 +73,17 @@ const fn column(header: &'static str, extract: CellFn) -> Column {
         extract,
         is_status: false,
         wide: false,
-        usage: None,
+        sort: ColumnSort::Text,
+    }
+}
+
+const fn numeric_column(header: &'static str, extract: CellFn) -> Column {
+    Column {
+        header,
+        extract,
+        is_status: false,
+        wide: false,
+        sort: ColumnSort::Numeric,
     }
 }
 
@@ -107,7 +93,7 @@ const fn status_column(header: &'static str, extract: CellFn) -> Column {
         extract,
         is_status: true,
         wide: false,
-        usage: None,
+        sort: ColumnSort::Text,
     }
 }
 
@@ -117,7 +103,7 @@ const fn wide_column(header: &'static str, extract: CellFn) -> Column {
         extract,
         is_status: false,
         wide: true,
-        usage: None,
+        sort: ColumnSort::Text,
     }
 }
 
@@ -127,15 +113,15 @@ const fn usage_column(header: &'static str, resource: &'static str, extract: Cel
         extract,
         is_status: false,
         wide: false,
-        usage: Some(resource),
+        sort: ColumnSort::NodePoolUsage(resource),
     }
 }
 
 const POD_COLUMNS: &[Column] = &[
     column("NAME", col_name),
-    column("READY", col_pod_ready),
+    numeric_column("READY", col_pod_ready),
     status_column("STATUS", col_pod_status),
-    column("RESTARTS", col_pod_restarts),
+    numeric_column("RESTARTS", col_pod_restarts),
     wide_column("IP", col_pod_ip),
     wide_column("NODE", col_pod_node),
     column("AGE", col_age),
@@ -143,35 +129,35 @@ const POD_COLUMNS: &[Column] = &[
 
 const DEPLOYMENT_COLUMNS: &[Column] = &[
     column("NAME", col_name),
-    column("READY", col_deploy_ready),
+    numeric_column("READY", col_deploy_ready),
     status_column("STATUS", col_deploy_status),
-    column("UP-TO-DATE", col_deploy_updated),
-    column("AVAILABLE", col_deploy_available),
+    numeric_column("UP-TO-DATE", col_deploy_updated),
+    numeric_column("AVAILABLE", col_deploy_available),
     column("AGE", col_age),
 ];
 
 const REPLICASET_COLUMNS: &[Column] = &[
     column("NAME", col_name),
-    column("DESIRED", col_rs_desired),
-    column("CURRENT", col_rs_current),
-    column("READY", col_rs_ready),
+    numeric_column("DESIRED", col_rs_desired),
+    numeric_column("CURRENT", col_rs_current),
+    numeric_column("READY", col_rs_ready),
     status_column("STATUS", col_rs_status),
     column("AGE", col_age),
 ];
 
 const STATEFULSET_COLUMNS: &[Column] = &[
     column("NAME", col_name),
-    column("READY", col_sts_ready),
+    numeric_column("READY", col_sts_ready),
     status_column("STATUS", col_sts_status),
     column("AGE", col_age),
 ];
 
 const DAEMONSET_COLUMNS: &[Column] = &[
     column("NAME", col_name),
-    column("DESIRED", col_ds_desired),
-    column("CURRENT", col_ds_current),
-    column("READY", col_ds_ready),
-    column("AVAILABLE", col_ds_available),
+    numeric_column("DESIRED", col_ds_desired),
+    numeric_column("CURRENT", col_ds_current),
+    numeric_column("READY", col_ds_ready),
+    numeric_column("AVAILABLE", col_ds_available),
     status_column("STATUS", col_ds_status),
     column("AGE", col_age),
 ];
@@ -213,21 +199,21 @@ const NAMESPACE_COLUMNS: &[Column] = &[
 
 const CONFIGMAP_COLUMNS: &[Column] = &[
     column("NAME", col_name),
-    column("DATA", col_configmap_data),
+    numeric_column("DATA", col_configmap_data),
     column("AGE", col_age),
 ];
 
 const SECRET_COLUMNS: &[Column] = &[
     column("NAME", col_name),
     column("TYPE", col_secret_type),
-    column("DATA", col_secret_data),
+    numeric_column("DATA", col_secret_data),
     column("AGE", col_age),
 ];
 
 const JOB_COLUMNS: &[Column] = &[
     column("NAME", col_name),
     status_column("STATUS", col_job_status),
-    column("COMPLETIONS", col_job_completions),
+    numeric_column("COMPLETIONS", col_job_completions),
     column("DURATION", col_job_duration),
     column("AGE", col_age),
 ];
@@ -237,7 +223,7 @@ const CRONJOB_COLUMNS: &[Column] = &[
     status_column("STATUS", col_cronjob_status),
     column("SCHEDULE", col_cronjob_schedule),
     column("SUSPEND", col_cronjob_suspend),
-    column("ACTIVE", col_cronjob_active),
+    numeric_column("ACTIVE", col_cronjob_active),
     column("LAST-SCHEDULE", col_cronjob_last_schedule),
     column("AGE", col_age),
 ];
@@ -296,7 +282,7 @@ const HTTPROUTE_COLUMNS: &[Column] = &[
 
 const ENDPOINT_COLUMNS: &[Column] = &[
     column("NAME", col_name),
-    column("ENDPOINTS", col_endpoint_count),
+    numeric_column("ENDPOINTS", col_endpoint_count),
     column("AGE", col_age),
 ];
 
@@ -334,7 +320,7 @@ const FLUX_OPERATOR_COLUMNS: &[Column] = &[
     column("SUSPENDED", col_flux_operator_suspended),
     column("MESSAGE", col_flux_message),
     column("REVISION", col_flux_revision),
-    column("RESOURCES", col_flux_inventory),
+    numeric_column("RESOURCES", col_flux_inventory),
     column("AGE", col_age),
 ];
 
@@ -354,16 +340,14 @@ const FLUX_INPUT_PROVIDER_COLUMNS: &[Column] = &[
     column("SUSPENDED", col_flux_operator_suspended),
     column("MESSAGE", col_flux_message),
     column("REVISION", col_flux_exported_revision),
-    column("INPUTS", col_flux_exported_inputs),
+    numeric_column("INPUTS", col_flux_exported_inputs),
     column("AGE", col_age),
 ];
 
-/// Karpenter NodePools: what they launch, how much of their limits they hold,
-/// and how many nodes a disruption may take at once.
 const NODEPOOL_COLUMNS: &[Column] = &[
     column("NAME", col_name),
     column("NODECLASS", col_nodepool_nodeclass),
-    column("NODES", col_nodepool_nodes),
+    numeric_column("NODES", col_nodepool_nodes),
     usage_column("CPU", "cpu", col_nodepool_cpu),
     usage_column("MEMORY", "memory", col_nodepool_memory),
     column("BUDGET", col_nodepool_budget),
@@ -371,8 +355,6 @@ const NODEPOOL_COLUMNS: &[Column] = &[
     column("AGE", col_age),
 ];
 
-/// Karpenter NodeClaims: which pool launched what, where, and whether
-/// disruption has its eye on it.
 const NODECLAIM_COLUMNS: &[Column] = &[
     column("NAME", col_name),
     column("POOL", col_nodeclaim_pool),
@@ -388,24 +370,20 @@ const NODECLAIM_COLUMNS: &[Column] = &[
 
 const DEFAULT_COLUMNS: &[Column] = &[column("NAME", col_name), column("AGE", col_age)];
 
-/// The `:workloads` view lists several kinds at once; each cell reads the
-/// row's own kind from its `kind` field.
 const WORKLOAD_COLUMNS: &[Column] = &[
     column("NAME", col_name),
     column("KIND", col_workload_kind),
-    column("READY", col_workload_ready),
+    numeric_column("READY", col_workload_ready),
     status_column("STATUS", col_workload_status),
     column("AGE", col_age),
 ];
 
-/// The `:ns-resources` view: one row per kind with objects in the namespace.
 const NS_RESOURCE_COLUMNS: &[Column] = &[
     column("KIND", col_ns_resource_kind),
     column("GROUP", col_ns_resource_group),
-    column("COUNT", col_ns_resource_count),
+    numeric_column("COUNT", col_ns_resource_count),
 ];
 
-/// The `:api-resources` view: one row per discovered listable API resource.
 const API_RESOURCE_COLUMNS: &[Column] = &[
     column("NAME", col_name),
     column("ALIASES", col_api_resource_aliases),
@@ -415,9 +393,6 @@ const API_RESOURCE_COLUMNS: &[Column] = &[
     wide_column("SCALABLE", col_api_resource_scalable),
 ];
 
-/// One row per release, at its latest revision — like `helm list`. Backed by
-/// the release storage `Secret`s (see `crate::helm`), not a real discovered
-/// resource kind.
 const HELM_COLUMNS: &[Column] = &[
     column("NAME", col_helm_name),
     column("REVISION", col_helm_revision),
@@ -427,7 +402,6 @@ const HELM_COLUMNS: &[Column] = &[
     column("UPDATED", col_helm_updated),
 ];
 
-/// Every revision of one release — like `helm history <release>`.
 const HELM_HISTORY_COLUMNS: &[Column] = &[
     column("REVISION", col_helm_revision),
     status_column("STATUS", col_helm_status),
@@ -437,9 +411,6 @@ const HELM_HISTORY_COLUMNS: &[Column] = &[
     column("UPDATED", col_helm_updated),
 ];
 
-/// Every revision of one workload — like `kubectl rollout history`. Backed
-/// by ReplicaSets or ControllerRevisions (see `crate::rollout`). STATUS is
-/// filled in by the app from the other revisions.
 const ROLLOUT_HISTORY_COLUMNS: &[Column] = &[
     column("REVISION", col_rollout_revision),
     status_column("STATUS", col_rollout_status),
@@ -465,8 +436,8 @@ const ARGOCD_APPSET_COLUMNS: &[Column] = &[
     column("AGE", col_age),
 ];
 
-fn columns_for(group: &str, plural: &str) -> &'static [Column] {
-    match (group, plural) {
+fn curated_columns(group: &str, plural: &str) -> Option<&'static [Column]> {
+    Some(match (group, plural) {
         ("", "pods") => POD_COLUMNS,
         ("apps" | "extensions", "deployments") => DEPLOYMENT_COLUMNS,
         ("apps" | "extensions", "replicasets") => REPLICASET_COLUMNS,
@@ -507,20 +478,18 @@ fn columns_for(group: &str, plural: &str) -> &'static [Column] {
         ("", "api-resources") => API_RESOURCE_COLUMNS,
         ("", "helmhistory") => HELM_HISTORY_COLUMNS,
         ("apps", crate::rollout::VIEW) => ROLLOUT_HISTORY_COLUMNS,
-        _ => DEFAULT_COLUMNS,
-    }
+        _ => return None,
+    })
 }
 
-/// Whether the API group and plural have curated columns beyond NAME/AGE.
-/// Other kinds can use the CRD printer-column fallback.
+fn columns_for(group: &str, plural: &str) -> &'static [Column] {
+    curated_columns(group, plural).unwrap_or(DEFAULT_COLUMNS)
+}
+
 pub fn has_curated(group: &str, plural: &str) -> bool {
-    columns_for(group, plural).as_ptr() != DEFAULT_COLUMNS.as_ptr()
+    curated_columns(group, plural).is_some()
 }
 
-/// The full curated headers for a kind (wide columns included), excluding the
-/// leading NAMESPACE column (the table view prepends that when listing across
-/// namespaces). Live views go through [`ViewSpec`] instead, which folds in
-/// user views, printer columns, and wide-mode filtering.
 #[cfg(test)]
 pub fn headers(group: &str, plural: &str) -> Vec<&'static str> {
     columns_for(group, plural)
@@ -529,8 +498,6 @@ pub fn headers(group: &str, plural: &str) -> Vec<&'static str> {
         .collect()
 }
 
-/// Cells for one object, aligned with [`headers`]. The 2nd return value is the
-/// index of the column that should be colorized as a status (or None).
 #[cfg(test)]
 pub fn cells(
     obj: &DynamicObject,
@@ -548,10 +515,6 @@ pub fn cells(
     (values, status_idx)
 }
 
-/// The resolved column layout for one table view: the kind's curated columns,
-/// overlaid with (or replaced by) a user-configured view — or CRD printer
-/// columns when the kind is unknown — then filtered by wide mode. Built once
-/// per view change, never per row.
 pub struct ViewSpec {
     group: String,
     plural: String,
@@ -568,7 +531,7 @@ struct SpecColumn {
     align: Option<crate::views::Align>,
     is_status: bool,
     wide: bool,
-    usage: Option<&'static str>,
+    sort: ColumnSort,
 }
 
 enum SpecSource {
@@ -589,7 +552,7 @@ fn spec_curated(c: &Column) -> SpecColumn {
         align: None,
         is_status: c.is_status,
         wide: c.wide,
-        usage: c.usage,
+        sort: c.sort,
     }
 }
 
@@ -605,7 +568,7 @@ fn spec_user(uc: &crate::views::UserColumn) -> SpecColumn {
         original_header: uc.header.clone(),
         width: uc.width,
         align: uc.align,
-        usage: None,
+        sort: ColumnSort::Text,
     }
 }
 
@@ -626,9 +589,6 @@ pub fn view_warnings(group: &str, plural: &str, user: Option<&crate::views::View
         .collect()
 }
 
-/// Resolve the columns for a view. `user` is the explicit view configured for
-/// the kind; `crd` is the printer-column fallback, consulted only when the
-/// user view defines no columns and this API resource has no curated ones.
 pub fn build_spec(
     group: &str,
     plural: &str,
@@ -640,9 +600,6 @@ pub fn build_spec(
         .iter()
         .map(spec_curated)
         .collect();
-    // A user view only counts as explicit column config when it has columns —
-    // a sort-only view (or one whose columns all failed validation) still
-    // benefits from the printer-column fallback.
     let view = match user {
         Some(v) if !v.columns.is_empty() => Some(v),
         _ => {
@@ -689,9 +646,7 @@ pub fn build_spec(
                     continue;
                 };
                 match cols.iter().position(|c| c.header == sc.header) {
-                    // A matching header replaces the curated column in place.
                     Some(i) => cols[i] = sc,
-                    // New columns land before a trailing AGE so it stays last.
                     None => {
                         let at = if cols.last().is_some_and(|c| c.header == "AGE") {
                             cols.len() - 1
@@ -753,7 +708,6 @@ pub fn build_spec(
     }
 }
 
-/// Use server columns for an otherwise generic resource view.
 pub fn build_table_spec(
     group: &str,
     plural: &str,
@@ -782,7 +736,7 @@ pub fn build_table_spec(
                 align: column.numeric().then_some(crate::views::Align::Right),
                 is_status: false,
                 wide: column.priority > 0,
-                usage: None,
+                sort: ColumnSort::Text,
             }
         })
         .collect();
@@ -821,9 +775,10 @@ impl ViewSpec {
         }
     }
 
-    /// Whether the column at `idx` is a curated `used/limit (N%)` cell.
     pub fn usage_at(&self, idx: usize) -> bool {
-        self.columns.get(idx).is_some_and(|c| c.usage.is_some())
+        self.columns
+            .get(idx)
+            .is_some_and(|c| matches!(c.sort, ColumnSort::NodePoolUsage(_)))
     }
 
     pub fn metric(&self, header: &str) -> Option<MetricColumn> {
@@ -848,9 +803,6 @@ impl ViewSpec {
         Some(&self.columns.get(idx)?.original_header)
     }
 
-    /// Whether `header`'s sort key depends on `now` (AGE, running-job
-    /// DURATION, user `time` columns) and so can't be cached by
-    /// resourceVersion alone.
     pub fn is_time_sort(&self, header: &str, plural: &str) -> bool {
         let idx = match self.header_index(header) {
             Some(i) => i,
@@ -873,14 +825,11 @@ impl ViewSpec {
         self.columns.iter().map(|c| c.header.clone()).collect()
     }
 
-    /// Cells for one object, aligned with [`Self::headers`], plus the index
-    /// of the status column (if any).
     pub fn cells(&self, obj: &DynamicObject, now: i64) -> (Vec<String>, Option<usize>) {
         let (cells, status_idx, _) = self.cells_with_helm_time(obj, now, None);
         (cells, status_idx)
     }
 
-    /// Keep the deployment timestamp from the same decode used by the row.
     pub(crate) fn cells_with_helm_time(
         &self,
         obj: &DynamicObject,
@@ -907,8 +856,6 @@ impl ViewSpec {
         (values, self.status_idx, helm_time)
     }
 
-    /// See [`volatile_cell`]. User `time` columns re-render every frame too:
-    /// their humanized elapsed value drifts with wall time.
     pub fn volatile(
         &self,
         obj: &DynamicObject,
@@ -926,7 +873,6 @@ impl ViewSpec {
         }
     }
 
-    /// Refresh elapsed time from cached release metadata without another decode.
     pub(crate) fn volatile_cached(
         &self,
         obj: &DynamicObject,
@@ -946,17 +892,12 @@ impl ViewSpec {
         }
     }
 
-    /// Index of `header`'s column (case-insensitive), without allocating the
-    /// header list.
     pub fn header_index(&self, header: &str) -> Option<usize> {
         self.columns
             .iter()
             .position(|c| c.header.eq_ignore_ascii_case(header))
     }
 
-    /// The single cell at `idx` for one object, without rendering the rest
-    /// of the row. Curated JSON/name cells borrow from `obj`; user columns
-    /// and computed curated cells remain owned.
     pub fn cell_at<'a>(
         &self,
         obj: &'a DynamicObject,
@@ -974,8 +915,6 @@ impl ViewSpec {
         })
     }
 
-    /// Whether `header` is a user/printer column (typed sorting applies) as
-    /// opposed to a curated one.
     pub fn is_user_column(&self, header: &str) -> bool {
         self.columns.iter().any(|c| {
             c.header == header
@@ -983,8 +922,6 @@ impl ViewSpec {
         })
     }
 
-    /// Comparable value of `header`'s cell for `obj`, or `None` when the
-    /// header isn't in this spec.
     pub fn sort_value(
         &self,
         obj: &DynamicObject,
@@ -1007,18 +944,21 @@ impl ViewSpec {
             SpecSource::Server { index, column } => {
                 column.sort_value(server.and_then(|cells| cells.get(*index)))
             }
-            SpecSource::Curated(_) if let Some(resource) = col.usage => {
-                crate::views::SortValue::Num(nodepool_used(&obj.data, resource))
-            }
-            SpecSource::Curated(extract) => {
-                let ctx = self.cell_context(obj, now);
-                let v = extract(&ctx);
-                if is_numeric_header(&self.group, &self.plural, &col.original_header) {
-                    crate::views::SortValue::Num(parse_leading_num(&v))
-                } else {
-                    crate::views::SortValue::Text(v.to_lowercase().to_string())
+            SpecSource::Curated(extract) => match col.sort {
+                ColumnSort::NodePoolUsage(resource) => {
+                    crate::views::SortValue::Num(nodepool_used(&obj.data, resource))
                 }
-            }
+                ColumnSort::Numeric => {
+                    let ctx = self.cell_context(obj, now);
+                    let v = extract(&ctx);
+                    crate::views::SortValue::Num(parse_leading_num(&v))
+                }
+                ColumnSort::Text => {
+                    let ctx = self.cell_context(obj, now);
+                    let v = extract(&ctx);
+                    crate::views::SortValue::Text(v.to_lowercase())
+                }
+            },
         })
     }
 
@@ -1029,62 +969,15 @@ impl ViewSpec {
         }
     }
 
-    /// Configured fixed width for the column at `idx`, when it's a user
-    /// column that set one.
     pub fn width_at(&self, idx: usize) -> Option<u16> {
         self.columns.get(idx)?.width
     }
 
-    /// Configured alignment for the column at `idx`.
     pub fn align_at(&self, idx: usize) -> Option<crate::views::Align> {
         self.columns.get(idx)?.align
     }
 }
 
-/// Columns whose curated cell is a count/number and should sort numerically.
-fn is_numeric_header(group: &str, plural: &str, header: &str) -> bool {
-    // READY is a count ("1/2") for workloads, but flux kinds render it as
-    // True/False/Unknown, which must sort as text.
-    if header == "READY" {
-        let cols = columns_for(group, plural);
-        return ![
-            FLUX_OBJECT_COLUMNS,
-            FLUX_SOURCE_COLUMNS,
-            FLUX_OPERATOR_COLUMNS,
-            FLUX_INPUT_PROVIDER_COLUMNS,
-            TERRAFORM_COLUMNS,
-            NODEPOOL_COLUMNS,
-            NODECLAIM_COLUMNS,
-        ]
-        .iter()
-        .any(|flux| cols.as_ptr() == flux.as_ptr());
-    }
-    if header == "COUNT" && plural == "ns-resources" {
-        return true;
-    }
-    // Inventory and input counts, named generically enough that only the
-    // flux-operator kinds' own columns are known to hold numbers.
-    if matches!(header, "RESOURCES" | "INPUTS") {
-        return group == "fluxcd.controlplane.io";
-    }
-    if header == "NODES" {
-        return group == "karpenter.sh";
-    }
-    matches!(
-        header,
-        "RESTARTS"
-            | "DATA"
-            | "ACTIVE"
-            | "DESIRED"
-            | "CURRENT"
-            | "AVAILABLE"
-            | "UP-TO-DATE"
-            | "COMPLETIONS"
-            | "ENDPOINTS"
-    )
-}
-
-/// Parse the leading number of a cell (`"3"`, `"1/2"` → 1, `"<none>"` → 0).
 pub(crate) fn parse_leading_num(s: &str) -> f64 {
     let bytes = s.as_bytes();
     let mut i = 0;
@@ -1109,9 +1002,6 @@ pub(crate) fn parse_leading_num(s: &str) -> f64 {
     0.0
 }
 
-/// Cells whose display value changes with wall time even when the Kubernetes
-/// resourceVersion is unchanged. Table rendering can override cached values
-/// with these without recomputing every curated column.
 pub fn volatile_cell(obj: &DynamicObject, plural: &str, header: &str, now: i64) -> Option<String> {
     match (plural, header) {
         (_, "AGE") => Some(age(obj, now)),
@@ -1254,15 +1144,10 @@ fn col_ds_status<'a>(ctx: &CellContext<'a>) -> Cow<'a, str> {
     ))
 }
 
-/// The replica counts a workload's health is judged by, normalized across
-/// the four controller shapes (Deployment/StatefulSet/ReplicaSet count
-/// replicas; DaemonSet counts scheduled nodes).
 struct WorkloadCounts {
     desired: i64,
     current: i64,
     ready: i64,
-    /// Replicas that satisfy the update policy, including replicas retained
-    /// by a StatefulSet partition or an OnDelete strategy.
     updated: i64,
 }
 
@@ -1313,21 +1198,6 @@ impl WorkloadCounts {
     }
 }
 
-/// Rollout-health summary for workload kinds, derived from the object's own
-/// replica counts and conditions — the same evidence `X`/explain weighs, so
-/// a red row here and an `X` verdict never disagree. The strings feed the
-/// STATUS badge and the whole-row colorer (`theme::row_color`), which is how
-/// an unhealthy deployment reads red like k9s instead of uniformly blue:
-///
-/// - `Ready` — every desired replica is ready (healthy blue row)
-/// - `ScaledDown` — desired 0, nothing running (faded, like Completed)
-/// - `Unavailable` — desired > 0 but zero ready, or Available=False (red)
-/// - `Progressing` — a rollout/scale is actively replacing or creating
-///   pods (peach, transitional)
-/// - `Degraded` — fully rolled out yet pods aren't ready: crash loops,
-///   failing probes, unschedulable (red)
-/// - `Stalled` — the Progressing condition gave up
-///   (ProgressDeadlineExceeded) or ReplicaFailure is set (red)
 fn workload_status(obj: &DynamicObject, c: WorkloadCounts) -> String {
     let d = &obj.data;
     if let Some(generation) = obj.metadata.generation
@@ -1339,7 +1209,6 @@ fn workload_status(obj: &DynamicObject, c: WorkloadCounts) -> String {
         return if c.current == 0 {
             "ScaledDown".into()
         } else {
-            // Scale-to-zero still tearing pods down.
             "Progressing".into()
         };
     }
@@ -1363,8 +1232,6 @@ fn workload_status(obj: &DynamicObject, c: WorkloadCounts) -> String {
     "Degraded".into()
 }
 
-/// Status of the condition with type `ty` equals `status`; a missing
-/// condition never matches.
 fn condition_is(d: &Value, ty: &str, status: &str) -> bool {
     condition(d, ty)
         .and_then(|c| c.get("status"))
@@ -1415,8 +1282,6 @@ fn col_csr_condition<'a>(ctx: &CellContext<'a>) -> Cow<'a, str> {
     Cow::Owned(csr_condition(ctx.data))
 }
 
-/// What `kubectl get csr` prints: the condition types in order, `Pending`
-/// when there are none, and `,Issued` once the signer has set a certificate.
 pub(crate) fn csr_condition(data: &Value) -> String {
     let mut types = csr_condition_types(data).collect::<Vec<_>>().join(",");
     if types.is_empty() {
@@ -1530,7 +1395,6 @@ fn job_status(obj: &DynamicObject) -> &'static str {
     }
 }
 
-/// Whether [`object_faulted`] judges this kind.
 pub fn has_faults_rule(group: &str, plural: &str) -> bool {
     matches!(
         (group, plural),
@@ -1555,13 +1419,6 @@ pub fn has_faults_rule(group: &str, plural: &str) -> bool {
     )
 }
 
-/// Whether an object needs attention, for the `Ctrl+Z` faults filter:
-/// a controller that is not fully ready, a Job that has not run cleanly,
-/// a CronJob that is suspended or whose last run did not succeed, a Flux
-/// object that is suspended or not `Ready`, an Argo CD Application or
-/// ApplicationSet that is not healthy and synced, or an Event whose type is
-/// not `Normal`. `None` for kinds the filter does not cover; pods have their
-/// own rules.
 pub fn object_faulted(group: &str, plural: &str, obj: &DynamicObject) -> Option<bool> {
     let d = &obj.data;
     let terminating = obj.metadata.deletion_timestamp.is_some();
@@ -1612,14 +1469,10 @@ pub fn object_faulted(group: &str, plural: &str, obj: &DynamicObject) -> Option<
     )
 }
 
-/// A CronJob is faulted when it is suspended, terminating, or its last
-/// scheduled run finished without succeeding. A run still active is not
-/// judged yet.
 fn cronjob_faulted(obj: &DynamicObject) -> bool {
     matches!(cronjob_status(obj), "Terminating" | "Suspended" | "Failed")
 }
 
-/// The last scheduled run finished without a success after it.
 fn cronjob_last_run_failed(d: &Value) -> bool {
     match (
         timestamp_secs(d, &["status", "lastScheduleTime"]),
@@ -1722,8 +1575,6 @@ fn col_cronjob_status<'a>(ctx: &CellContext<'a>) -> Cow<'a, str> {
     Cow::Borrowed(cronjob_status(ctx.obj))
 }
 
-/// A CronJob's state, from the same evidence as its faults rule, so a row
-/// the faults filter keeps is never tinted healthy.
 fn cronjob_status(obj: &DynamicObject) -> &'static str {
     let d = &obj.data;
     if obj.metadata.deletion_timestamp.is_some() {
@@ -1909,14 +1760,12 @@ fn col_flux_suspended<'a>(ctx: &CellContext<'a>) -> Cow<'a, str> {
     Cow::Owned(bget(ctx.data, &["spec", "suspend"]).to_string())
 }
 
-/// Only the revision tofu-controller applied: a planned revision waiting for
-/// approval is not applied yet.
+// Only the revision tofu-controller applied: a planned revision waiting for
+// approval is not applied yet.
 fn col_terraform_revision<'a>(ctx: &CellContext<'a>) -> Cow<'a, str> {
     Cow::Borrowed(sget(ctx.data, &["status", "lastAppliedRevision"]).unwrap_or_default())
 }
 
-/// The pending plan id, which `spec.approvePlan` takes, marked when the plan
-/// destroys.
 fn col_terraform_plan<'a>(ctx: &CellContext<'a>) -> Cow<'a, str> {
     match sget(ctx.data, &["status", "plan", "pending"]).filter(|p| !p.is_empty()) {
         Some(pending) if bget(ctx.data, &["status", "plan", "isDestroyPlan"]) => {
@@ -1949,8 +1798,8 @@ fn col_nodepool_nodeclass<'a>(ctx: &CellContext<'a>) -> Cow<'a, str> {
     )
 }
 
-/// `status.nodes` from Karpenter v1.8 on, else the `nodes` entry Karpenter
-/// has kept among the pool's `status.resources` since v1.0.
+// `status.nodes` from Karpenter v1.8 on, else the `nodes` entry Karpenter
+// has kept among the pool's `status.resources` since v1.0.
 fn col_nodepool_nodes<'a>(ctx: &CellContext<'a>) -> Cow<'a, str> {
     let nodes = iopt(ctx.data, &["status", "nodes"]).or_else(|| {
         ctx.data
@@ -1974,10 +1823,6 @@ fn col_nodepool_memory<'a>(ctx: &CellContext<'a>) -> Cow<'a, str> {
     }))
 }
 
-/// What a pool holds of `resource` against its `spec.limits`:
-/// `used/limit (N%)`, or the used amount alone when the pool has no limit
-/// for it — a percentage of nothing would read as an empty pool. The
-/// percentage is floored, so `100%` means the limit is reached.
 fn nodepool_usage(d: &Value, resource: &str, fmt: fn(f64) -> String) -> String {
     let used = nodepool_used(d, resource);
     let shown = |v: f64| {
@@ -1997,8 +1842,6 @@ fn nodepool_usage(d: &Value, resource: &str, fmt: fn(f64) -> String) -> String {
     }
 }
 
-/// How much of `resource` a pool holds, from `status.resources`, before any
-/// rounding for display: the cell and its sort key both start here.
 fn nodepool_used(d: &Value, resource: &str) -> f64 {
     nodepool_quantity(d, &format!("/status/resources/{resource}")).unwrap_or(0.0)
 }
@@ -2013,16 +1856,12 @@ fn nodepool_quantity(d: &Value, path: &str) -> Option<f64> {
         .filter(|v| v.is_finite() && *v >= 0.0)
 }
 
-/// The utilization percentage a `used/limit (N%)` cell carries, if the pool
-/// has a limit.
 pub fn usage_percent(cell: &str) -> Option<i64> {
     let start = cell.rfind('(')? + 1;
     let end = start + cell[start..].find("%)")?;
     cell[start..end].parse().ok()
 }
 
-/// The disruption budgets of a pool: how many nodes each allows to be
-/// disrupted at once, with any schedule or reasons it is limited to.
 fn col_nodepool_budget<'a>(ctx: &CellContext<'a>) -> Cow<'a, str> {
     let Some(budgets) = ctx
         .data
@@ -2089,8 +1928,8 @@ fn col_nodeclaim_consolidatable<'a>(ctx: &CellContext<'a>) -> Cow<'a, str> {
     Cow::Borrowed(condition_flag(ctx.data, "Consolidatable"))
 }
 
-/// A condition Karpenter only sets while it holds: its status when present,
-/// `False` when Karpenter has cleared it.
+// A condition Karpenter only sets while it holds: its status when present,
+// `False` when Karpenter has cleared it.
 fn condition_flag<'a>(d: &'a Value, ty: &str) -> &'a str {
     condition(d, ty)
         .and_then(|c| c.get("status"))
@@ -2098,8 +1937,8 @@ fn condition_flag<'a>(d: &'a Value, ty: &str) -> &'a str {
         .unwrap_or("False")
 }
 
-/// flux-operator kinds pause through `fluxcd.controlplane.io/reconcile:
-/// disabled` rather than `spec.suspend`.
+// flux-operator kinds pause through `fluxcd.controlplane.io/reconcile:
+// disabled` rather than `spec.suspend`.
 fn col_flux_operator_suspended<'a>(ctx: &CellContext<'a>) -> Cow<'a, str> {
     Cow::Owned(flux_operator_disabled(ctx.obj).to_string())
 }
@@ -2121,11 +1960,7 @@ fn col_argocd_health<'a>(ctx: &CellContext<'a>) -> Cow<'a, str> {
 }
 
 fn col_argocd_revision<'a>(ctx: &CellContext<'a>) -> Cow<'a, str> {
-    // Shares `argocd::revision` with the view: the fields it reads grew a
-    // multi-source form, and a second copy here missed it.
     let rev = crate::argocd::revision(ctx.obj);
-    // Full commit SHAs are abbreviated; chart versions and branch names are not
-    // SHAs and must stay readable.
     if rev.len() >= 40 && rev.chars().all(|c| c.is_ascii_hexdigit()) {
         Cow::Borrowed(&rev[..7])
     } else {
@@ -2133,9 +1968,6 @@ fn col_argocd_revision<'a>(ctx: &CellContext<'a>) -> Cow<'a, str> {
     }
 }
 
-/// Three states, not a boolean: an Application with no `automated` block is
-/// normally configured for manual syncs, and only reads as suspended when
-/// sofka is the one holding its original policy.
 fn col_argocd_auto_sync<'a>(ctx: &CellContext<'a>) -> Cow<'a, str> {
     Cow::Borrowed(crate::argocd::auto_sync(ctx.obj).label())
 }
@@ -2148,23 +1980,20 @@ fn col_argocd_appset_generators<'a>(ctx: &CellContext<'a>) -> Cow<'a, str> {
     Cow::Owned(crate::argocd::generators(ctx.obj).join(", "))
 }
 
-/// `status.resources[]` holds one entry per Application the generators
-/// produced; counting it directly avoids relying on `status.resourcesCount`,
-/// which older Argo CD versions don't write.
 fn col_argocd_appset_apps<'a>(ctx: &CellContext<'a>) -> Cow<'a, str> {
     let n = ctx
         .data
-        .pointer("/status/resources")
-        .and_then(Value::as_array)
-        .map(Vec::len)
+        .pointer("/status/resourcesCount")
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            ctx.data
+                .pointer("/status/resources")
+                .and_then(Value::as_array)
+                .map(|v| v.len() as u64)
+        })
         .unwrap_or(0);
     Cow::Owned(n.to_string())
 }
-
-// A Helm release row's underlying object is the raw storage `Secret`
-// (`ctx.name`/`ctx.obj` are the ugly `sh.helm.release.v1.<release>.v<n>`
-// name), never the release itself — every cell here goes through
-// `crate::helm` instead of `ctx.name`/`ctx.data`.
 
 fn col_helm_name<'a>(ctx: &CellContext<'a>) -> Cow<'a, str> {
     Cow::Borrowed(crate::helm::release_name(ctx.obj).unwrap_or(ctx.name))
@@ -2186,8 +2015,6 @@ fn col_rollout_revision<'a>(ctx: &CellContext<'a>) -> Cow<'a, str> {
     )
 }
 
-/// A placeholder: the real value depends on the other revisions, so the app
-/// fills it in when it renders the row.
 fn col_rollout_status<'a>(_ctx: &CellContext<'a>) -> Cow<'a, str> {
     Cow::Borrowed("superseded")
 }
@@ -2245,13 +2072,10 @@ fn helm_updated(deployed: Option<i64>, now: i64) -> String {
     }
 }
 
-// ----- helpers ------------------------------------------------------------
-
 fn service_type(d: &Value) -> &str {
     sget(d, &["spec", "type"]).unwrap_or("ClusterIP")
 }
 
-/// Comma-joined CRD version names (`spec.versions[].name`), e.g. `v1,v1beta1`.
 fn crd_versions(d: &Value) -> String {
     let names: Vec<&str> = d
         .pointer("/spec/versions")
@@ -2269,9 +2093,6 @@ fn crd_versions(d: &Value) -> String {
     }
 }
 
-/// (status, message) of the `Ready` condition, the health summary Flux (and
-/// most condition-based CRDs) maintain. Missing condition reads as Unknown —
-/// e.g. a Kustomization the controller hasn't reconciled yet.
 fn ready_condition(d: &Value) -> (&str, &str) {
     d.pointer("/status/conditions")
         .and_then(Value::as_array)
@@ -2289,9 +2110,9 @@ fn ready_condition(d: &Value) -> (&str, &str) {
         .unwrap_or(("Unknown", ""))
 }
 
-/// Last applied revision of a Flux object: Kustomizations (and HelmRelease
-/// v2beta*) expose `lastAppliedRevision`; HelmRelease v2 GA moved it into
-/// `history`, with `lastAttemptedRevision` as the pre-first-success fallback.
+// Last applied revision of a Flux object: Kustomizations (and HelmRelease
+// v2beta*) expose `lastAppliedRevision`; HelmRelease v2 GA moved it into
+// `history`, with `lastAttemptedRevision` as the pre-first-success fallback.
 fn flux_revision(d: &Value) -> &str {
     sget(d, &["status", "lastAppliedRevision"])
         .or_else(|| {
@@ -2385,7 +2206,6 @@ fn count_arr(v: &Value, path: &[&str]) -> usize {
     cur.as_array().map(|a| a.len()).unwrap_or(0)
 }
 
-/// Compact human age, e.g. `3d4h`, `12m`, `45s`.
 pub fn age(obj: &DynamicObject, now: i64) -> String {
     match age_secs(obj, now) {
         Some(secs) => humanize(secs),
@@ -2393,14 +2213,11 @@ pub fn age(obj: &DynamicObject, now: i64) -> String {
     }
 }
 
-/// Age in seconds since creation, or `None` if the object has no timestamp.
-/// Used both for the AGE column and for sorting by age.
 pub fn age_secs(obj: &DynamicObject, now: i64) -> Option<i64> {
     let ts = obj.metadata.creation_timestamp.as_ref()?;
     Some((now - ts.0.as_second()).max(0))
 }
 
-/// Last event occurrence, with creation time as the fallback.
 pub fn event_last_seen_secs(obj: &DynamicObject) -> Option<i64> {
     [
         "/series/lastObservedTime",
@@ -2433,10 +2250,6 @@ fn event_last_seen(obj: &DynamicObject, now: i64) -> String {
         .unwrap_or_else(|| "<unknown>".into())
 }
 
-/// One reading of the wall clock, in epoch seconds, for a whole frame or
-/// rebuild. Every elapsed-time cell and sort key derives from a single call so
-/// a frame is internally consistent — and so a 2,000-row table takes one
-/// syscall instead of one per visible time cell.
 pub fn now_secs() -> i64 {
     Timestamp::now().as_second()
 }
@@ -2447,14 +2260,10 @@ fn timestamp_secs(d: &Value, path: &[&str]) -> Option<i64> {
         .map(|ts| ts.as_second())
 }
 
-/// Epoch seconds of a CronJob's `status.lastScheduleTime` — the sortable
-/// value behind the humanized LAST-SCHEDULE cell.
 pub fn last_schedule_secs(obj: &DynamicObject) -> Option<i64> {
     timestamp_secs(&obj.data, &["status", "lastScheduleTime"])
 }
 
-/// Elapsed seconds behind a Job's humanized DURATION cell (running jobs
-/// measure against now).
 pub fn job_duration_secs(obj: &DynamicObject, now: i64) -> Option<i64> {
     let start = timestamp_secs(&obj.data, &["status", "startTime"])?;
     let end = timestamp_secs(&obj.data, &["status", "completionTime"]).unwrap_or(now);
@@ -2475,7 +2284,6 @@ fn job_duration(d: &Value, now: i64) -> String {
     humanize((end - start).max(0))
 }
 
-/// Compact duration, e.g. `3d4h`, `12m`, `45s`.
 pub(crate) fn humanize(secs: i64) -> String {
     let d = secs / 86_400;
     let h = (secs % 86_400) / 3600;
@@ -2500,21 +2308,19 @@ pub(crate) fn humanize(secs: i64) -> String {
     }
 }
 
-/// The array at `ptr`, or empty when the object does not carry it.
 fn array<'a>(d: &'a Value, ptr: &str) -> &'a [Value] {
     d.pointer(ptr).and_then(Value::as_array).map_or(&[], |a| a)
 }
 
-/// Restartable init containers — native sidecars — from a pod spec. They run
-/// alongside the app containers for the pod's whole life instead of finishing
-/// before it starts, so they count as containers everywhere kubectl counts.
+// Restartable init containers — native sidecars — from a pod spec. They run
+// alongside the app containers for the pod's whole life instead of finishing
+// before it starts, so they count as containers everywhere kubectl counts.
 fn sidecars(d: &Value) -> impl Iterator<Item = &Value> {
     array(d, "/spec/initContainers")
         .iter()
         .filter(|c| c.get("restartPolicy").and_then(Value::as_str) == Some("Always"))
 }
 
-/// (ready "n/m", status, restarts) for a pod, approximating kubectl logic.
 fn pod_summary(obj: &DynamicObject) -> (String, String, String) {
     let d = &obj.data;
     let statuses = array(d, "/status/containerStatuses");
@@ -2545,8 +2351,8 @@ fn pod_summary(obj: &DynamicObject) -> (String, String, String) {
     )
 }
 
-/// Restarts shown in the pod row. Normal init restarts apply only while the
-/// pod initializes; native sidecars continue to count after initialization.
+// Restarts shown in the pod row. Normal init restarts apply only while the
+// pod initializes; native sidecars continue to count after initialization.
 pub(crate) fn pod_restarts(obj: &DynamicObject) -> i64 {
     let d = &obj.data;
     let initializing = !pod_initialized(obj) && pod_init_status(obj).is_some();
@@ -2568,7 +2374,6 @@ fn pod_initialized(obj: &DynamicObject) -> bool {
     })
 }
 
-/// Init state can still report a sidecar failure after the pod initializes.
 fn pod_init_status(obj: &DynamicObject) -> Option<String> {
     let d = &obj.data;
     let init = array(d, "/spec/initContainers");
@@ -2637,7 +2442,6 @@ fn termination_reason(terminated: &Value) -> String {
     }
 }
 
-/// A pod's STATUS cell, including initialization and specific failure reasons.
 pub fn pod_status(obj: &DynamicObject) -> String {
     let d = &obj.data;
     if obj.metadata.deletion_timestamp.is_some() {
@@ -2954,9 +2758,6 @@ fn event_message(d: &Value) -> Cow<'_, str> {
     }
 }
 
-/// Rewrite every standalone `<digits> bytes` in `text` into a binary unit
-/// scaled to the value (`80474558 bytes` → `76.7 MiB`). Counts below 1 KiB
-/// stay as they are. Returns `None` when nothing changed.
 fn humanize_byte_counts(text: &str) -> Option<String> {
     const SUFFIX: &str = " bytes";
     const UNITS: [&str; 5] = ["KiB", "MiB", "GiB", "TiB", "PiB"];
@@ -3115,10 +2916,6 @@ fn hpa_metric_value(metric: &Value) -> String {
     }
 }
 
-// ----- metrics quantity parsing/formatting -------------------------------
-
-/// Parse a nonnegative Kubernetes CPU quantity (e.g. `250m`, `1`, `140736419n`,
-/// `1k`) into millicores.
 pub(crate) fn parse_cpu_quantity(s: &str) -> Option<i64> {
     let cores = crate::views::parse_quantity(s)?;
     if cores < 0.0 {
@@ -3128,18 +2925,14 @@ pub(crate) fn parse_cpu_quantity(s: &str) -> Option<i64> {
     (milli.is_finite() && milli < i64::MAX as f64).then_some(milli as i64)
 }
 
-/// Parse a Kubernetes CPU quantity (e.g. `250m`, `1`, `140736419n`) into
-/// millicores.
 pub fn parse_cpu_milli(s: &str) -> i64 {
     parse_cpu_quantity(s).unwrap_or(0)
 }
 
-/// Parse a Kubernetes memory quantity (e.g. `512Mi`, `1Gi`, `2000000`) into bytes.
 pub fn parse_mem_bytes(s: &str) -> i64 {
     parse_memory_quantity(s).unwrap_or(0)
 }
 
-/// Parse a nonnegative memory quantity with the same units as view columns.
 pub(crate) fn parse_memory_quantity(s: &str) -> Option<i64> {
     let bytes = crate::views::parse_quantity(s)?;
     if bytes < 0.0 {
@@ -3149,9 +2942,6 @@ pub(crate) fn parse_memory_quantity(s: &str) -> Option<i64> {
     (rounded.is_finite() && rounded < i64::MAX as f64).then_some(rounded as i64)
 }
 
-/// A node's allocatable CPU (millicores) and memory (bytes) from
-/// `status.allocatable` — the pool the scheduler actually hands out, i.e. the
-/// right denominator for "how full is this node".
 pub fn node_allocatable(o: &DynamicObject) -> (Option<i64>, Option<i64>) {
     let read = |field: &str, parse: fn(&str) -> i64| {
         o.data
@@ -3222,9 +3012,6 @@ pub fn fmt_mem(bytes: i64) -> String {
     }
 }
 
-/// A container's declared CPU/memory requests and limits, in millicores and
-/// bytes. `None` marks an unset request or limit so callers can tell a missing
-/// declaration apart from an explicit zero.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ContainerResources {
     pub cpu_request: Option<i64>,
@@ -3233,9 +3020,6 @@ pub struct ContainerResources {
     pub mem_limit: Option<i64>,
 }
 
-/// Usage as an integer percentage of `base` (a request or limit). `None` when
-/// the base is unset or non-positive, so the UI distinguishes a missing
-/// request/limit from a real 0%.
 pub fn usage_pct(usage: i64, base: Option<i64>) -> Option<i64> {
     match base {
         Some(b) if b > 0 => Some(((usage as f64 / b as f64) * 100.0).round() as i64),
@@ -3243,8 +3027,6 @@ pub fn usage_pct(usage: i64, base: Option<i64>) -> Option<i64> {
     }
 }
 
-/// Render a percentage from [`usage_pct`]; `None` (missing request/limit) shows
-/// as `-`.
 pub fn fmt_pct(pct: Option<i64>) -> String {
     match pct {
         Some(p) => format!("{p}%"),
@@ -3262,7 +3044,7 @@ mod tests {
         assert_eq!(parse_cpu_milli("250m"), 250);
         assert_eq!(parse_cpu_milli("1"), 1000);
         assert_eq!(parse_cpu_milli("2"), 2000);
-        assert_eq!(parse_cpu_milli("500000000n"), 500); // nanocores
+        assert_eq!(parse_cpu_milli("500000000n"), 500);
     }
 
     #[test]
@@ -3351,11 +3133,8 @@ mod tests {
 
     #[test]
     fn usage_percent_distinguishes_missing_base_from_zero() {
-        // Half of a 250m request rounds to 50%.
         assert_eq!(usage_pct(125, Some(250)), Some(50));
-        // A measured zero against a real request is 0%, not "missing".
         assert_eq!(usage_pct(0, Some(250)), Some(0));
-        // No request/limit declared -> None, so the UI shows "-".
         assert_eq!(usage_pct(125, None), None);
         assert_eq!(usage_pct(125, Some(0)), None);
         assert_eq!(fmt_pct(usage_pct(125, Some(250))), "50%");
@@ -3375,8 +3154,6 @@ mod tests {
         serde_json::from_value(v).unwrap()
     }
 
-    /// Every elapsed-time cell reads the frame's clock, never its own. Fixing
-    /// `now` makes the rendered value exact instead of racing the wall clock.
     #[test]
     fn elapsed_cells_measure_against_the_frame_clock() {
         let created = "2026-09-05T12:00:00Z";
@@ -3396,8 +3173,6 @@ mod tests {
         );
     }
 
-    /// A running Job's DURATION also ends at the frame clock, so the whole row
-    /// is measured against one instant.
     #[test]
     fn a_running_job_measures_its_duration_against_the_frame_clock() {
         let start = "2026-09-05T12:00:00Z";
@@ -3414,7 +3189,6 @@ mod tests {
             Some("45s")
         );
 
-        // A finished Job measures start-to-completion and ignores the clock.
         let done = obj(json!({
             "apiVersion": "batch/v1", "kind": "Job",
             "metadata": {"name": "backup"},
@@ -3424,9 +3198,6 @@ mod tests {
         assert_eq!(job_duration_secs(&done, now + 10_000), Some(30));
     }
 
-    /// The point of one reading per frame: two rows created a hair apart can
-    /// never be measured against two different "now"s, whatever the clock does
-    /// between them.
     #[test]
     fn one_frame_clock_keeps_rows_consistent() {
         let base = "2026-09-05T12:00:00Z"
@@ -3445,11 +3216,9 @@ mod tests {
                 "status": {"phase": "Running"}
             }))
         };
-        // Both created 59s before the frame's instant.
         let now = base + 59;
         assert_eq!(age(&row(base), now), age(&row(base), now));
         assert_eq!(age(&row(base), now), "59s");
-        // One second later both roll over together, never one at a time.
         assert_eq!(age(&row(base), now + 1), "1m");
     }
 
@@ -3475,9 +3244,9 @@ mod tests {
         }));
         let (cells, status_idx) = cells(&p, "", "pods", now_secs());
         assert_eq!(cells[0], "web");
-        assert_eq!(cells[1], "1/2"); // ready
-        assert_eq!(cells[2], "CrashLoopBackOff"); // waiting reason overrides phase
-        assert_eq!(cells[3], "2"); // total restarts
+        assert_eq!(cells[1], "1/2");
+        assert_eq!(cells[2], "CrashLoopBackOff");
+        assert_eq!(cells[3], "2");
         assert_eq!(cells[4], "10.0.0.5");
         assert_eq!(cells[5], "node-1");
         assert_eq!(status_idx, Some(2));
@@ -3485,10 +3254,6 @@ mod tests {
 
     #[test]
     fn pod_ready_counts_containers_the_kubelet_has_not_reported() {
-        // Nothing scheduled the pod, so no kubelet has published a
-        // `containerStatuses` entry for either container. kubectl reads the
-        // spec and shows `0/2`; counting statuses would show `0/0` and read
-        // like a pod with nothing in it.
         let p = obj(json!({
             "apiVersion": "v1", "kind": "Pod",
             "metadata": {"name": "web", "namespace": "default"},
@@ -3504,8 +3269,6 @@ mod tests {
         assert_eq!(c[2], "Pending");
         assert_eq!(c[3], "0");
 
-        // A truncated object with no spec still counts what did report,
-        // rather than claiming more ready containers than it has.
         let p = obj(json!({
             "apiVersion": "v1", "kind": "Pod",
             "metadata": {"name": "web", "namespace": "default"},
@@ -3546,14 +3309,10 @@ mod tests {
             }))
         };
 
-        // The sidecar runs for the pod's whole life, so it is a container on
-        // both sides of the fraction. `migrate` has already exited and is on
-        // neither side, restarts included.
         let (c, _) = cells(&pod(true), "", "pods", now_secs());
         assert_eq!(c[1], "2/2");
         assert_eq!(c[3], "4");
 
-        // A sidecar failing its readiness probe holds the pod short of ready.
         assert_eq!(cells(&pod(false), "", "pods", now_secs()).0[1], "1/2");
     }
 
@@ -3568,7 +3327,6 @@ mod tests {
 
     #[test]
     fn deployment_status_reflects_replica_health() {
-        // All ready → healthy.
         let d = deploy(
             3,
             json!({"replicas": 3, "readyReplicas": 3, "updatedReplicas": 3}),
@@ -3578,7 +3336,6 @@ mod tests {
         assert_eq!(c[2], "Ready");
         assert_eq!(status_idx, Some(2));
 
-        // Zero ready with replicas desired → unavailable (red).
         let d = deploy(
             3,
             json!({"replicas": 3, "readyReplicas": 0, "updatedReplicas": 3}),
@@ -3588,7 +3345,6 @@ mod tests {
             "Unavailable"
         );
 
-        // Rollout replacing pods (updated < desired) → progressing.
         let d = deploy(
             3,
             json!({"replicas": 4, "readyReplicas": 2, "updatedReplicas": 1}),
@@ -3598,8 +3354,6 @@ mod tests {
             "Progressing"
         );
 
-        // Fully rolled out but pods unready (crash loops, failed probes) →
-        // degraded, not "progressing" — nothing is coming to fix it.
         let d = deploy(
             3,
             json!({"replicas": 3, "readyReplicas": 2, "updatedReplicas": 3}),
@@ -3609,13 +3363,11 @@ mod tests {
             "Degraded"
         );
 
-        // Scaled to zero reads faded, not broken.
         let d = deploy(0, json!({}));
         assert_eq!(
             cells(&d, "apps", "deployments", now_secs()).0[2],
             "ScaledDown"
         );
-        // ... and still tearing down reads transitional.
         let d = deploy(0, json!({"replicas": 2, "readyReplicas": 2}));
         assert_eq!(
             cells(&d, "apps", "deployments", now_secs()).0[2],
@@ -3625,7 +3377,6 @@ mod tests {
 
     #[test]
     fn deployment_status_honors_conditions() {
-        // ProgressDeadlineExceeded → the rollout gave up.
         let d = deploy(
             3,
             json!({
@@ -3636,7 +3387,6 @@ mod tests {
         );
         assert_eq!(cells(&d, "apps", "deployments", now_secs()).0[2], "Stalled");
 
-        // Available=False overrides a numerically-satisfied ready count.
         let d = deploy(
             3,
             json!({
@@ -3658,7 +3408,6 @@ mod tests {
             "spec": {"replicas": 3},
             "status": {"replicas": 3, "readyReplicas": 2, "updatedReplicas": 2}
         }));
-        // Rolling update in flight (updated < desired) → progressing.
         assert_eq!(
             cells(&sts, "apps", "statefulsets", now_secs()).0[2],
             "Progressing"
@@ -3670,13 +3419,11 @@ mod tests {
             "status": {"desiredNumberScheduled": 5, "currentNumberScheduled": 5,
                        "numberReady": 3, "updatedNumberScheduled": 5}
         }));
-        // Fully rolled out, nodes unready → degraded. STATUS follows AVAILABLE.
         assert_eq!(
             cells(&ds, "apps", "daemonsets", now_secs()).0[5],
             "Degraded"
         );
 
-        // An old, scaled-down ReplicaSet must read faded, not broken.
         let rs = obj(json!({
             "apiVersion": "apps/v1", "kind": "ReplicaSet",
             "metadata": {"name": "web-abc", "namespace": "default"},
@@ -3688,8 +3435,6 @@ mod tests {
             "ScaledDown"
         );
 
-        // spec.replicas unset defaults to 1 — a bare RS with one ready pod
-        // is healthy, not degraded.
         let rs = obj(json!({
             "apiVersion": "apps/v1", "kind": "ReplicaSet",
             "metadata": {"name": "web-abc", "namespace": "default"},
@@ -4212,7 +3957,6 @@ mod tests {
         );
         assert_eq!(&row[2..6], ["false", "", "sha256:123", "3"]);
 
-        // Same plural in another group gets no curated columns.
         assert!(!has_curated("example.com", "resourcesets"));
     }
 
@@ -4385,14 +4129,11 @@ mod tests {
         let at = |h: &str| cells[headers.iter().position(|x| *x == h).expect(h)].clone();
         assert_eq!(at("SYNC"), "OutOfSync");
         assert_eq!(at("HEALTH"), "Degraded");
-        // A full SHA is abbreviated; a chart version is not.
         assert_eq!(at("REVISION"), "53e28ff");
         assert_eq!(at("AUTO-SYNC"), "on");
         assert_eq!(status_idx, headers.iter().position(|x| *x == "SYNC"));
     }
 
-    /// Most Applications are multi-source, and those record revisions under the
-    /// plural field, so the column has to read it or it sits empty.
     #[test]
     fn argocd_revision_reads_the_multi_source_field() {
         let a = obj(json!({
@@ -4407,8 +4148,6 @@ mod tests {
         assert_eq!(at("REVISION"), "1.2.0");
     }
 
-    /// Argo writes chart versions and branch names into the same field; only a
-    /// full commit SHA may be shortened.
     #[test]
     fn argocd_revision_leaves_non_sha_revisions_intact() {
         let with = |rev: &str| {
@@ -4499,8 +4238,6 @@ mod tests {
         }
     }
 
-    // ----- view specs (curated + user/printer columns + wide) --------------
-
     fn user_col(
         header: &str,
         pointer: &str,
@@ -4534,9 +4271,7 @@ mod tests {
         use crate::views::ColumnKind;
         let v = view(
             vec![
-                // Collides with the curated STATUS header: replaces in place.
                 user_col("STATUS", "/status/phase", ColumnKind::Status),
-                // New column: lands before the trailing AGE.
                 user_col("NODE-IP", "/status/hostIP", ColumnKind::Text),
             ],
             false,
@@ -4596,23 +4331,19 @@ mod tests {
             vec![user_col("PHASE", "/status/phase", ColumnKind::Text)],
             false,
         );
-        // Unknown kind: printer columns upgrade the NAME/AGE fallback.
         let spec = build_spec("example.com", "widgets", None, Some(&crd), false);
         assert_eq!(spec.headers(), vec!["NAME", "PHASE", "AGE"]);
-        // Curated kind: printer columns never apply.
         let spec = build_spec("", "pods", None, Some(&crd), false);
         assert_eq!(
             spec.headers(),
             vec!["NAME", "READY", "STATUS", "RESTARTS", "AGE", "CPU", "MEM"]
         );
-        // Explicit user view outranks printer columns.
         let user = view(
             vec![user_col("MINE", "/status/mine", ColumnKind::Text)],
             false,
         );
         let spec = build_spec("example.com", "widgets", Some(&user), Some(&crd), false);
         assert_eq!(spec.headers(), vec!["NAME", "MINE", "AGE"]);
-        // A sort-only user view (no columns) still gets printer columns.
         let sort_only = crate::views::View {
             sort: Some(("PHASE".into(), false)),
             ..Default::default()

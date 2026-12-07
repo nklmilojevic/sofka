@@ -19,9 +19,9 @@ fn unique_temp_dir(prefix: &str) -> std::path::PathBuf {
     dir
 }
 
-/// The fake tools run with a `PATH` that holds only themselves, and `cat` is
-/// not under `/bin` everywhere (NixOS, Nix build sandboxes), so they get the
-/// parent's `cat` through [`CAT`].
+// The fake tools run with a `PATH` that holds only themselves, and `cat` is
+// not under `/bin` everywhere (NixOS, Nix build sandboxes), so they get the
+// parent's `cat` through [`CAT`].
 fn cat() -> std::path::PathBuf {
     std::env::split_paths(&std::env::var_os("PATH").unwrap())
         .map(|dir| dir.join("cat"))
@@ -179,8 +179,6 @@ async fn copy_key_selects_clipboard_tools_and_preserves_text() {
 
 const SELECTION_CHILD: &str = "SOFKA_SELECTION_COPY_TEST_CHILD";
 
-/// Run the test `name` again in a child process whose `PATH` holds only a
-/// `pbcopy` that records its input, so the copy reaches no real clipboard.
 async fn run_with_recording_pbcopy(name: &str) {
     let directory = unique_temp_dir("sofka-selection-copy");
     let pbcopy = directory.join("pbcopy");
@@ -213,7 +211,6 @@ async fn run_with_recording_pbcopy(name: &str) {
     );
 }
 
-/// Press `code`, apply the clipboard result, and return the copied text.
 async fn copy_with(app: &mut App, rx: &mut Receiver<Msg>, code: KeyCode) -> String {
     app.handle_key(press(code)).unwrap();
     let msg = tokio::time::timeout(Duration::from_secs(5), async {

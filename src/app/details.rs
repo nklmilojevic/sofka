@@ -1,9 +1,6 @@
 use super::*;
 use crate::store::CrossDiffOutcome;
 
-/// Maximum wall-clock budget for a cross-context `:diff` fetch (connect +
-/// discovery + GET), so an unreachable cluster fails cleanly instead of
-/// hanging the loading view forever.
 const CROSS_DIFF_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -13,28 +10,19 @@ pub(super) struct CrossDiffTarget {
 }
 
 impl App {
-    // ----- detail / describe --------------------------------------------
-
-    /// Remember which view a transient sub-view (logs/detail/diff) was opened
-    /// from, so `esc` returns there (e.g. back to the xray tree, not the table).
     pub(super) fn set_return_mode(&mut self) {
         self.stop_resource_refresh();
         self.clear_document_source();
         self.stop_plugins();
-        // A transient sub-view (logs/detail/events) opened from a list-style
-        // view returns to that view, not the table underneath it.
         self.return_mode = match self.mode {
             Mode::Xray => Mode::Xray,
             Mode::Explain => Mode::Explain,
             Mode::Adjacent => Mode::Adjacent,
             _ => Mode::Table,
         };
-        // Remember the selected row so we can land back on it.
         self.return_selection = self.selected_ref().map(|o| self.key_of(o));
     }
 
-    /// Re-select the row remembered by [`set_return_mode`], by identity, so the
-    /// cursor returns to the same object even if the list shifted meanwhile.
     pub(super) fn restore_selection(&mut self) {
         let Some(key) = self.return_selection.take() else {
             return;
@@ -49,8 +37,6 @@ impl App {
         let Some(obj) = self.selected_ref() else {
             return;
         };
-        // Helm rows are backed by the raw storage Secret — `y` should show
-        // the rendered chart manifest, not that Secret's own YAML.
         if matches!(self.kind_plural.as_str(), "helm" | "helmhistory") {
             match crate::helm::decode(obj) {
                 Some(rel) => {
@@ -71,8 +57,6 @@ impl App {
         self.show_yaml(&obj);
     }
 
-    /// The YAML view of one object — the selected row, or a row of a list
-    /// view that already holds the object.
     pub(super) fn show_yaml(&mut self, obj: &DynamicObject) {
         self.stop_resource_refresh();
         self.clear_document_source();
@@ -95,17 +79,11 @@ impl App {
         self.mode = Mode::Detail;
     }
 
-    /// Show the selected Secret with its `data` base64-decoded (k9s `x`), as
-    /// it would appear in `stringData`. A plain [`Mode::Detail`] view, so `/`
-    /// search and `c` copy work like every other single-document view.
     pub(super) fn open_decoded_secret(&mut self) {
         self.set_return_mode();
         self.show_decoded_secret();
     }
 
-    /// The decoded-secret view itself, without touching the return mode — the
-    /// in-document `x` binding lands here, so esc still returns to wherever
-    /// the describe/YAML view was opened from.
     pub(super) fn show_decoded_secret(&mut self) {
         let obj = self
             .document_source
@@ -135,16 +113,11 @@ impl App {
         self.mode = Mode::Detail;
     }
 
-    /// Describe off-thread using native specialized or generic renderers.
-    /// Only the compatibility kubectl path falls back to cached YAML.
     pub(super) fn describe(&mut self) {
         self.set_return_mode();
         let Some(obj) = self.selected_ref() else {
             return;
         };
-        // No `kubectl describe` for a Helm release's storage Secret — show
-        // the rendered NOTES.txt instead, decoded synchronously (cheap, no
-        // subprocess needed).
         if matches!(self.kind_plural.as_str(), "helm" | "helmhistory") {
             match crate::helm::decode(obj) {
                 Some(rel) => {
@@ -170,12 +143,10 @@ impl App {
         self.describe_object(resource, &obj);
     }
 
-    /// Describe one object, retaining the backend and identity for refresh.
     pub(super) fn describe_object(&mut self, resource: String, obj: &DynamicObject) {
         let name = obj.metadata.name.clone().unwrap_or_default();
         let ns = obj.metadata.namespace.clone();
 
-        // Cached YAML remains a compatibility fallback only in kubectl-default mode.
         let yaml = (!self.native_describe).then(|| self.object_yaml(obj));
 
         let tx = self.tx.clone();
@@ -237,7 +208,6 @@ impl App {
         }));
     }
 
-    /// Render an object as YAML lines, stamping its type if missing.
     pub(super) fn object_yaml(&self, obj: &DynamicObject) -> Vec<String> {
         let mut obj = obj.clone();
         if let Some(kind) = &self.kind
@@ -255,13 +225,6 @@ impl App {
             .collect()
     }
 
-    /// Diff the live object against its `last-applied-configuration`
-    /// (k9s-style), or — when that annotation is absent, as it is for every
-    /// Flux/Helm-managed object — against the previous revision this session's
-    /// watch saw, so "what just changed?" has an answer on GitOps clusters.
-    ///
-    /// When two visible rows are marked with `space`, compares those two rows
-    /// directly instead (including decoded Helm revisions in `helmhistory`).
     pub fn open_diff(&mut self) {
         if !self.marked.is_empty() {
             let marked: Vec<DynamicObject> = self
@@ -335,7 +298,6 @@ impl App {
         self.mode = Mode::Diff;
     }
 
-    /// Compare two marked rows directly as a static unified diff.
     fn open_two_object_diff(&mut self, first: DynamicObject, second: DynamicObject) {
         if matches!(self.kind_plural.as_str(), "helm" | "helmhistory") {
             let (Some(mut left), Some(mut right)) =
@@ -427,9 +389,6 @@ impl App {
         }
     }
 
-    /// `:diff @<context> [namespace]` — fetch the selected object's counterpart
-    /// from another kubeconfig context (or another namespace in the current
-    /// context) off-thread and render a static unified diff.
     pub(super) fn open_diff_command(&mut self, args: &str) {
         let target = match parse_cross_diff_args(args) {
             Ok(target) => target,
@@ -826,9 +785,6 @@ impl App {
         }
     }
 
-    /// Live Events for the selected object, filtered by object UID when
-    /// available. Uses the discovered `events` resource, so core/v1 Events are
-    /// preferred but events.k8s.io clusters still work.
     pub(super) fn open_events(&mut self) {
         let Some(obj) = self.selected_ref() else {
             self.flash_warn("no selection for events");
@@ -840,10 +796,6 @@ impl App {
         self.open_events_for(name, ns, uid);
     }
 
-    /// Live Events for an object identified by coordinates (rather than the
-    /// current table selection), so the explain view can open the event stream
-    /// for a blocking pod. `uid` scopes precisely when known; otherwise we fall
-    /// back to a name(+namespace) selector.
     pub(super) fn open_events_for(&mut self, name: String, ns: String, uid: Option<String>) {
         self.set_return_mode();
         let Some(kind) = self.cluster.resolve("events") else {
@@ -889,7 +841,7 @@ impl App {
         let handle = tokio::spawn(async move {
             let api = crate::k8s::dynamic_api(client, &ar, namespaced, &watch_ns);
             let cfg = watcher::Config::default().any_semantic().fields(&selector);
-            let mut stream = watcher(api, cfg).boxed();
+            let mut stream = watcher(api.clone(), cfg.clone()).boxed();
             let mut items: HashMap<String, DynamicObject> = HashMap::new();
 
             while let Some(event) = stream.next().await {
@@ -909,10 +861,12 @@ impl App {
                         items.remove(&row_key(&obj));
                     }
                     Ok(watcher::Event::InitDone) => {}
-                    // Self-healing desync (410 Expired) — the watcher
-                    // re-lists on its own; don't scribble an error line
-                    // over the events document.
-                    Err(e) if crate::k8s::watch_error_is_benign(&e) => continue,
+                    Err(e) if crate::k8s::watch_error_is_benign(&e) => {
+                        if crate::k8s::needs_watch_reset(&e) {
+                            stream = watcher(api.clone(), cfg.clone()).boxed();
+                        }
+                        continue;
+                    }
                     Err(e) => {
                         let _ = tx
                             .send(Msg::Events {
@@ -933,15 +887,12 @@ impl App {
         self.event_task = Some(handle);
     }
 
-    /// Replace the events document and show it through the faults filter.
     pub(super) fn show_events(&mut self, title: String, lines: Vec<EventLine>) {
         self.events_title = title;
         self.events_doc = lines;
         self.render_events();
     }
 
-    /// `Ctrl+Z` in the events view: show only events that are not `Normal`,
-    /// or all of them again.
     pub(super) fn toggle_events_faults(&mut self) {
         self.events_faults_only = !self.events_faults_only;
         self.render_events();
@@ -968,10 +919,6 @@ impl App {
                 .collect()
         };
         self.detail.title = title;
-        // Through `replace_lines`, not a direct assignment: a refreshed or
-        // refiltered list can have the same line count as the one it
-        // replaces, which would otherwise leave a stale search-match cache
-        // behind.
         self.detail.replace_lines(lines.into());
     }
 
@@ -983,9 +930,6 @@ impl App {
     }
 }
 
-/// Render an object as YAML cleaned for a readable side-by-side: no
-/// managedFields, no last-applied annotation (it *is* one of the sides), and
-/// no resourceVersion (it differs on every change — pure noise in a diff).
 pub(super) fn diffable_yaml(mut obj: DynamicObject) -> String {
     if let Some(ann) = obj.metadata.annotations.as_mut() {
         ann.remove("kubectl.kubernetes.io/last-applied-configuration");
@@ -995,7 +939,6 @@ pub(super) fn diffable_yaml(mut obj: DynamicObject) -> String {
     serde_yaml::to_string(&obj).unwrap_or_default()
 }
 
-/// Unified-diff lines (`-`/`+`/` ` prefixed) between two documents.
 pub(super) fn diff_lines(before: &str, after: &str) -> Vec<String> {
     use similar::{ChangeTag, TextDiff};
     let diff = TextDiff::from_lines(before, after);
@@ -1011,8 +954,6 @@ pub(super) fn diff_lines(before: &str, after: &str) -> Vec<String> {
         .collect()
 }
 
-/// Unified-diff lines prefixed with `---`/`+++` headers, plus whether the two
-/// documents were byte-identical.
 pub(super) fn unified_diff_lines(
     left_header: &str,
     right_header: &str,
@@ -1028,8 +969,6 @@ pub(super) fn unified_diff_lines(
     (lines, identical)
 }
 
-/// Render a decoded Helm release revision as a diffable document containing
-/// both its user-supplied values and its rendered manifest.
 fn helm_diffable_doc(rel: &crate::helm::Release) -> String {
     let mut out = String::new();
     out.push_str("# values\n");
@@ -1144,10 +1083,6 @@ fn sanitize_diff_error(raw: &str) -> String {
     crate::text::ellipsize(first, 200)
 }
 
-/// Render one Secret `data` entry as stringData-style YAML lines: single-line
-/// values inline (`key: value`), multiline ones as a literal block (`key: |`).
-/// Values that aren't valid base64 or don't decode to UTF-8 text (TLS certs
-/// in DER, random binary) get a placeholder instead of mojibake.
 fn decoded_secret_entry(key: &str, value: &Value) -> Vec<String> {
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD as BASE64;

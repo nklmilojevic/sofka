@@ -36,8 +36,6 @@ async fn rediscovery_and_api_resources_refresh_use_independent_request_counters(
     let rediscovery_req = app.rediscovery_request;
     let api_req_before = app.api_resources_request;
 
-    // Opening `:api-resources` and refreshing it increments `api_resources_request`
-    // without touching `rediscovery_request`.
     app.handle_key(ctrl(KeyCode::Char('a'))).unwrap();
     assert!(app.api_resources_active());
     app.handle_key(press(KeyCode::Char('r'))).unwrap();
@@ -97,8 +95,6 @@ async fn short_lived_renewed_cert_does_not_storm_renewals_and_backoff_is_monoton
     app.renew_credentials_with(now, mono);
     let attempt = app.credential_attempt.expect("renewal started");
 
-    // Plugin hands back a different short-lived certificate (30s left, still
-    // inside the 60s RENEW_BEFORE window).
     let replacement_expiry = now + SignedDuration::from_secs(30);
     let replacement =
         kube::Client::try_from(kube::Config::new("https://127.0.0.1:6443".parse().unwrap()))
@@ -112,9 +108,6 @@ async fn short_lived_renewed_cert_does_not_storm_renewals_and_backoff_is_monoton
     );
     assert!(app.credential_attempt.is_none());
 
-    // Subsequent 1s ticks must NOT storm renewals even though the replacement
-    // cert is inside RENEW_BEFORE, and a backward wall-clock jump must not
-    // disturb the monotonic retry timer.
     app.renew_credentials_with(
         now + SignedDuration::from_secs(1),
         mono + Duration::from_secs(1),
@@ -129,14 +122,12 @@ async fn short_lived_renewed_cert_does_not_storm_renewals_and_backoff_is_monoton
     );
     assert!(app.credential_attempt.is_none());
 
-    // Once the monotonic retry delay elapses (30s), renewal runs again.
     app.renew_credentials_with(
         now + SignedDuration::from_secs(25),
         mono + Duration::from_secs(31),
     );
     assert!(app.credential_attempt.is_some());
 
-    // UI stays responsive through handle_key.
     app.handle_key(press(KeyCode::Char('j'))).unwrap();
 }
 
@@ -222,19 +213,15 @@ async fn resumed_watch_200_followed_by_inline_error_does_not_clear_watch_error_f
                 "\"metadata\":{\"resourceVersion\":\"10\"}}}\n"
             );
             let frames = match attempt {
-                // Attempt 0: initial sync succeeds, then body drops to trigger WatchError.
                 Some(0) => stream::iter(vec![
                     Ok(Frame::data(Bytes::from_static(initial_bookmark.as_bytes()))),
                     Err(disconnected()),
                 ])
                 .boxed(),
-                // Attempt 1: HTTP 200 OK followed immediately by inline ERROR event.
-                // Must NOT emit WatchRecovered!
                 Some(1) => stream::iter(vec![Ok(Frame::data(Bytes::from_static(
                     inline_error.as_bytes(),
                 )))])
                 .boxed(),
-                // Attempt 2: HTTP 200 OK followed by a genuine BOOKMARK event -> recovers.
                 Some(_) => stream::iter(vec![Ok(Frame::data(Bytes::from_static(
                     resumed_bookmark.as_bytes(),
                 )))])
@@ -384,7 +371,7 @@ async fn provider_autodiscovery_multi_namespace_ambiguity_surfaces_error_on_log_
     });
     let (mut app, mut rx) = app_with_pod();
     app.cluster.client = kube::Client::new(service, "default");
-    app.log_provider = Some(crate::providers::LogProvider::default());
+    app.log_backend = LogBackendState::Stream(Box::default());
 
     app.handle_key(press(KeyCode::Char('L'))).unwrap();
     let msg = tokio::time::timeout(Duration::from_secs(5), async {
@@ -454,7 +441,6 @@ async fn loki_autodiscovery_fallback_detects_labels_retitles_and_streams_logs() 
                     .unwrap(),
             );
         }
-        // Service discovery: no VictoriaLogs, one Loki gateway in monitoring.
         let selector = form_urlencoded::parse(query.as_bytes())
             .find(|(k, _)| k == "labelSelector")
             .map(|(_, v)| v.into_owned())
@@ -492,7 +478,7 @@ async fn loki_autodiscovery_fallback_detects_labels_retitles_and_streams_logs() 
 
     let (mut app, mut rx) = app_with_pod();
     app.cluster.client = kube::Client::new(service, "default");
-    assert!(app.log_provider.is_none());
+    assert!(app.log_provider().is_none());
 
     app.handle_key(press(KeyCode::Char('L'))).unwrap();
     assert_eq!(app.mode, Mode::Logs);
@@ -525,7 +511,7 @@ async fn loki_autodiscovery_fallback_detects_labels_retitles_and_streams_logs() 
         "title should retitle to loki on discovery: {}",
         app.logs.view.title
     );
-    let provider = app.log_provider.as_ref().expect("provider cached");
+    let provider = app.log_provider().expect("provider cached");
     assert_eq!(provider.kind_label(), "loki");
     assert_eq!(
         provider.field_names(),

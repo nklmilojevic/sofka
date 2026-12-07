@@ -29,14 +29,10 @@ fn skip_columns_keeps_styles_and_pads_split_wide_glyphs() {
     assert_eq!(skip_columns(joined, 1).to_string(), " xEND");
 }
 
-/// The PVC browser pads file names into a fixed column. A CJK name is
-/// twice as wide as it is long, so counting characters would push the size
-/// column through the pane border.
 #[test]
 fn clip_to_width_measures_terminal_columns() {
     assert_eq!(clip_to_width("abc", 5), "abc");
     assert_eq!(clip_to_width("abcdef", 4), "abc…");
-    // Six characters, twelve columns wide.
     assert_eq!("日本語ファイル".width(), 14);
     let clipped = clip_to_width("日本語ファイル", 8);
     assert!(
@@ -45,7 +41,6 @@ fn clip_to_width_measures_terminal_columns() {
         clipped.width()
     );
     assert!(clipped.ends_with('…'));
-    // No room even for the ellipsis.
     assert_eq!(clip_to_width("abc", 0), "");
 }
 
@@ -171,8 +166,6 @@ async fn help_cache_tracks_inputs_and_reuses_lines_when_scrolling() {
             }
             _ => terminal.backend_mut().resize(60, 30),
         }
-        // The scrollbar hides on a timer; a slow run must not let it
-        // vanish between the cached and the fresh draw.
         app.scrollbar_activity = None;
         let previous_key = app.help_cache.as_ref().unwrap().key;
         terminal.draw(|f| draw(f, &mut app)).unwrap();
@@ -287,8 +280,6 @@ fn render_slice_matches_full_render_across_scroll_offsets() {
                             let mut actual = Buffer::empty(dst);
                             cell.render_slice(col_width, start, dst, &mut actual, row, sel);
 
-                            // Build expected slice by copying whole symbols from the full render,
-                            // leaving split wide glyphs at either edge as spaces.
                             let mut expected = Buffer::empty(dst);
                             expected.set_style(dst, row);
                             expected.set_style(dst, cell_style);
@@ -356,8 +347,6 @@ fn render_slice_handles_u16_max_column_and_oversized_content() {
     }
 }
 
-/// A describe/YAML/diff document is a snapshot — the status bar must not
-/// claim it's live (#175 follow-up report from Discord).
 #[test]
 fn sync_indicator_labels_static_documents() {
     assert_eq!(
@@ -376,22 +365,18 @@ fn sync_indicator_labels_static_documents() {
         sync_indicator(Mode::Diff, Mode::Detail, true, false).0,
         "○ static"
     );
-    // `/` search inside a document keeps the static label…
     assert_eq!(
         sync_indicator(Mode::DocFilter, Mode::Detail, true, false).0,
         "○ static"
     );
-    // …but searching help (not resource data) doesn't.
     assert_eq!(
         sync_indicator(Mode::DocFilter, Mode::Help, true, false).0,
         "● live"
     );
-    // Events are watch-backed, genuinely live.
     assert_eq!(
         sync_indicator(Mode::Events, Mode::Detail, true, false).0,
         "● live"
     );
-    // A view RBAC only lets list is current to the last poll, not live.
     assert_eq!(
         sync_indicator(Mode::Table, Mode::Detail, true, true).0,
         "● polling"
@@ -423,36 +408,25 @@ fn header_title_shows_an_available_update() {
     );
 }
 
-/// Deficit: a Flex column whose content fits inside its weight-share takes
-/// only what it needs — the padding it would have hoarded under a pure
-/// Fill split goes to the column that's actually starved (#166).
 #[test]
 fn width_deficit_trims_padding_before_data() {
-    // NAME needs 10 but weighs 6; EXTERNAL-IP needs 15 and weighs 1.
     let cols = [
         (ColWidth::Flex(6), 10),
         (ColWidth::Flex(1), 15),
         (ColWidth::Cap(7), 3),
     ];
     let widths = distribute_column_widths(28, &cols);
-    // 28 - AGE(3) = 25 for the flex pair: NAME's share (25*6/7 = 21)
-    // covers its 10, so EXTERNAL-IP gets the remaining 15 in full.
     assert_eq!(widths, vec![10, 15, 3]);
 }
 
-/// Surplus: everyone gets their content width, then the leftover spreads
-/// by weight so NAME still dominates a wide window.
 #[test]
 fn width_surplus_spreads_by_weight() {
     let cols = [(ColWidth::Flex(6), 10), (ColWidth::Flex(2), 5)];
     let widths = distribute_column_widths(55, &cols);
-    // 55 - 15 needed = 40 surplus → 30/10 by weight.
     assert_eq!(widths, vec![40, 15]);
     assert_eq!(widths.iter().map(|&w| u32::from(w)).sum::<u32>(), 55);
 }
 
-/// A genuinely too-narrow window falls back to weight shares for the
-/// unsatisfiable columns — the old Fill behavior, minus the padding.
 #[test]
 fn width_hard_deficit_shares_by_weight() {
     let cols = [(ColWidth::Flex(6), 100), (ColWidth::Flex(1), 100)];
@@ -460,8 +434,6 @@ fn width_hard_deficit_shares_by_weight() {
     assert_eq!(widths, vec![18, 3]);
 }
 
-/// Exact widths are honored verbatim; caps shrink to content but never
-/// grow past the ceiling.
 #[test]
 fn width_exact_and_cap_rules() {
     let cols = [
@@ -474,13 +446,9 @@ fn width_exact_and_cap_rules() {
     assert_eq!(widths[0], 12, "user width kept even when content is short");
     assert_eq!(widths[1], 7, "cap shrinks to the widest visible value");
     assert_eq!(widths[2], 19, "cap still bounds long content");
-    // Flex takes its 5 plus the whole surplus (60 - 12 - 7 - 19 = 22).
     assert_eq!(widths[3], 22);
 }
 
-/// `set_background(true)` fills the whole frame — including cells no widget
-/// draws on and popup regions cleared by `Clear` — with the skin's `base`,
-/// while `false` leaves the terminal background (Reset) untouched.
 #[tokio::test]
 async fn background_fill_paints_base_when_enabled() {
     use crate::app::Suggestion;
@@ -492,7 +460,7 @@ async fn background_fill_paints_base_when_enabled() {
     let (tx, _rx) = tokio::sync::mpsc::channel(16);
     let mut app = App::new(Cluster::fake(), tx);
     app.command = "de".into();
-    app.mode = Mode::Command; // draw a popup so a Clear region is exercised
+    app.mode = Mode::Command;
     app.cmd_suggestions = vec![Suggestion {
         label: "deployments".into(),
         kind: SuggestKind::Resource,
@@ -504,17 +472,12 @@ async fn background_fill_paints_base_when_enabled() {
         term.backend().buffer().clone()
     };
 
-    // Assertions avoid the exact palette value (theme state is a shared
-    // global that parallel tests mutate); they check the fill *behavior*.
     theme::set_background(false);
     let off = render(&mut app);
-    // Off: an untouched corner keeps the terminal default background.
     assert_eq!(off[(0, 0)].bg, ratatui::style::Color::Reset);
 
     theme::set_background(true);
     let on = render(&mut app);
-    // On: the corner (no widget draws there) is now a solid fill, and at
-    // least one full row — popup interior included — shares that one color.
     let fill = on[(0, 0)].bg;
     assert_ne!(fill, ratatui::style::Color::Reset);
     assert!(
@@ -522,7 +485,7 @@ async fn background_fill_paints_base_when_enabled() {
         "expected a row uniformly filled with the background color"
     );
 
-    theme::set_background(false); // don't leak global state to other tests
+    theme::set_background(false);
 }
 
 #[tokio::test]
@@ -567,7 +530,6 @@ async fn a_running_copy_draws_its_bar_in_the_size_column() {
             .map(|x| buffer[(x, y)].symbol())
             .collect::<String>()
     };
-    // The volume pane is the right half; find the two rows in it.
     let copying = (0..buffer.area.height)
         .map(row)
         .find(|line| line.contains("big.tar"))
@@ -577,16 +539,12 @@ async fn a_running_copy_draws_its_bar_in_the_size_column() {
         .find(|line| line.contains("small.txt"))
         .unwrap_or_default();
 
-    // Half of a 5 GB copy: four filled cells and four of track, in the
-    // eight columns the size would have occupied.
     assert!(
         copying.contains("\u{2588}\u{2588}\u{2588}\u{2588}\u{2591}\u{2591}\u{2591}\u{2591}"),
         "{copying:?}"
     );
     assert!(!copying.contains("5.0G"), "the bar replaces the size");
-    // And the row next to it is untouched, so the column still lines up.
     assert!(idle.contains("12B"), "{idle:?}");
-    // Char columns, not byte offsets: a box-drawing cell is three bytes.
     let column = |line: &str, needle: &str| {
         line.find(needle)
             .map(|at| line[..at].chars().count())
@@ -601,9 +559,6 @@ async fn a_running_copy_draws_its_bar_in_the_size_column() {
 
 #[tokio::test]
 async fn a_local_row_wears_its_bar_too() {
-    // The two panes are looked up by different strings — the volume's
-    // directory and the local path — so a renderer that asked for one
-    // when it meant the other would lose every upload's bar.
     use crate::app::{TransferAnchor, TransferProgress};
     use crate::k8s::Cluster;
     use crate::pvcexplore::{Entry, EntryKind};
@@ -658,12 +613,9 @@ fn all_ready_requires_full_fraction() {
     assert!(all_ready("0/0"));
     assert!(!all_ready("1/2"));
     assert!(!all_ready("0/1"));
-    // Non-fraction cells (other kinds' status columns) never trigger it.
     assert!(all_ready("Ready"));
 }
 
-/// The scroll math (`wrapped_height`) and the renderer (`wrap_line`) must
-/// produce the same row count for any input, or follow/clamping drifts.
 #[test]
 fn wrapped_height_matches_wrap_line() {
     let cases = [
@@ -671,15 +623,10 @@ fn wrapped_height_matches_wrap_line() {
         "short",
         "exactly-ten",
         "a much longer plain ascii log line that wraps a few times over",
-        // Tabs and other ASCII controls are zero-width.
         "column\tvalue\tthat wraps near a boundary",
-        // ANSI escapes are zero-width.
         "\x1b[33mwarn\x1b[0m something colorful happened in the reconcile loop",
-        // Wide CJK glyphs take two columns and never straddle a break.
         "日本語のログ行 with mixed ascii ワイド文字",
-        // Combining mark (zero width) + multi-byte.
         "cafe\u{301} naïve élan über — dash",
-        // Lone ESC and non-SGR CSI are swallowed.
         "\x1bodd \x1b[2Kcleared line",
     ];
     for w in [1usize, 3, 10, 37, 120] {
@@ -697,13 +644,11 @@ fn wrapped_height_matches_wrap_line() {
 
 #[test]
 fn wrapped_height_counts_columns_not_bytes() {
-    assert_eq!(wrapped_height("", 10), 1); // empty line still takes a row
-    assert_eq!(wrapped_height("aaaaaaaaaa", 10), 1); // exact fit
+    assert_eq!(wrapped_height("", 10), 1);
+    assert_eq!(wrapped_height("aaaaaaaaaa", 10), 1);
     assert_eq!(wrapped_height("aaaaaaaaaab", 10), 2);
-    // 5 wide chars = 10 columns → one row at width 10, not "5 chars fit".
     assert_eq!(wrapped_height("五五五五五", 10), 1);
     assert_eq!(wrapped_height("五五五五五五", 10), 2);
-    // ANSI escapes don't consume columns.
     assert_eq!(wrapped_height("\x1b[31maaaaaaaaaa\x1b[0m", 10), 1);
 }
 
@@ -760,8 +705,6 @@ async fn confirm_hint_mentions_force_only_when_supported() {
     );
 }
 
-/// `⏎` on an Argo CD row opens the Argo CD view, so the hint must not
-/// also call it YAML.
 #[tokio::test]
 async fn argocd_rows_hint_enter_as_the_argo_view() {
     let (tx, _rx) = tokio::sync::mpsc::channel(16);
@@ -804,8 +747,6 @@ async fn csr_rows_hint_both_approve_and_deny() {
     assert!(text.contains("N deny"), "{text}");
 }
 
-/// `⏎` on a ResourceSet or FluxInstance opens the GitOps view; the same
-/// plural in another group still opens YAML.
 #[tokio::test]
 async fn flux_operator_owner_rows_hint_enter_as_the_gitops_view() {
     for (group, gitops) in [("fluxcd.controlplane.io", true), ("example.com", false)] {
@@ -856,8 +797,6 @@ async fn the_header_names_a_non_default_layout() {
     );
 }
 
-/// With a configured drill, `⏎` runs the drill, so the hint names its
-/// target and keeps YAML on its own key.
 #[tokio::test]
 async fn a_configured_drill_is_hinted_instead_of_yaml() {
     let (tx, _rx) = tokio::sync::mpsc::channel(16);
@@ -944,27 +883,22 @@ async fn machinedeployment_header_hint_matches_enter_target() {
 
 #[test]
 fn log_levels_colorize() {
-    // Space-delimited level, with "error" later in the message: warn wins.
     assert_eq!(
         log_level_color("pod vmagent 2026-06-30T12:00:26.985Z warn lib: the last error: x"),
         theme::peach()
     );
-    // Glued-after-timestamp info (config-reloader style) stays default.
     assert_eq!(
         log_level_color("[config-reloader] 2026-06-27T04:56:24.216Zinfo k8s_watch.go:153 x"),
         theme::text()
     );
-    // Tab-delimited info.
     assert_eq!(
         log_level_color("ts 2026\tinfo\tVictoriaMetrics added targets"),
         theme::text()
     );
-    // Plain error level.
     assert_eq!(
         log_level_color("2026-06-30T12 error connection refused"),
         theme::red()
     );
-    // klog prefix.
     assert_eq!(
         log_level_color("E0627 12:00:00.000 controller failed"),
         theme::red()
@@ -973,7 +907,6 @@ fn log_levels_colorize() {
         log_level_color("W0627 12:00:00.000 retrying"),
         theme::peach()
     );
-    // logfmt level=debug.
     assert_eq!(
         log_level_color("msg=hi level=debug caller=x"),
         theme::overlay1()
@@ -1000,26 +933,21 @@ fn json_log_levels_colorize() {
         theme::peach()
     );
     assert_eq!(log_level_color(&line("ERROR", "boom")), theme::red());
-    // JSON level is authoritative: "error" in the message can't override WARN.
     assert_eq!(
         log_level_color(&line("WARN", "the last error occurred")),
         theme::peach()
     );
-    // Whitespace after the colon is tolerated.
     assert_eq!(log_level_color(r#"{"level": "warning"}"#), theme::peach());
-    // Non-structured rod lines have no level → default color.
     assert_eq!(log_level_color("[rod] Killed PID: 25258"), theme::text());
 }
 
 #[test]
 fn source_prefix_detection() {
-    // "[rod] " is 6 bytes including the trailing space.
     assert_eq!(source_prefix("[rod] Close ws://x").map(|(e, _)| e), Some(6));
     assert_eq!(
         source_prefix("[main] {\"level\":\"info\"}").map(|(e, _)| e),
         Some(7)
     );
-    // No trailing space still detected.
     assert_eq!(source_prefix("[x]done").map(|(e, _)| e), Some(3));
     assert_eq!(source_prefix("no prefix here"), None);
     assert_eq!(source_prefix("[]empty"), None);
@@ -1027,30 +955,25 @@ fn source_prefix_detection() {
 
 #[test]
 fn source_color_is_stable_and_distinct() {
-    // Same label → same color across calls.
     assert_eq!(source_color("rod"), source_color("rod"));
-    // Reserved severity/highlight colors are never used for a source.
     for label in ["rod", "main", "istio-proxy", "app", "vmagent"] {
         let c = source_color(label);
         assert_ne!(c, theme::red());
         assert_ne!(c, theme::peach());
         assert_ne!(c, theme::yellow());
     }
-    // The two prefixes in the screenshot land on different colors.
     assert_ne!(source_color("rod"), source_color("main"));
 }
 
 #[test]
 fn render_colors_prefix_then_body() {
     let line = render_log_line("[rod] Killed PID: 25258", "");
-    // First span is the colored source prefix, kept verbatim.
     assert_eq!(line.spans[0].content, "[rod] ");
     assert_eq!(line.spans[0].style.fg, Some(source_color("rod")));
 }
 
 #[test]
 fn leading_timestamp_detection() {
-    // Space-terminated RFC3339 → dimmed.
     assert_eq!(
         leading_timestamp("2026-06-30T12:52:20.876Z hello"),
         Some(24)
@@ -1060,25 +983,20 @@ fn leading_timestamp_detection() {
         leading_timestamp("2026-06-30T12:52:20.5+02:00 msg"),
         Some(27)
     );
-    // Glued to the message (config-reloader style) → NOT a timestamp.
     assert_eq!(
         leading_timestamp("2026-06-27T04:56:24.216Zinfo k8s_watch"),
         None
     );
-    // Not a timestamp at all.
     assert_eq!(leading_timestamp("Close ws://127.0.0.1"), None);
 }
 
 #[test]
 fn strips_and_interprets_ansi() {
-    // Caddy-style line: level token wrapped in an SGR color, escapes must
-    // not survive into the rendered text.
     let raw = "2026/07/01 08:43:13 \x1b[34mINFO\x1b[0m WAF started";
     let line = render_log_line(raw, "");
     let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
     assert_eq!(text, "2026/07/01 08:43:13 INFO WAF started");
     assert!(!text.contains('\x1b') && !text.contains("[34m"));
-    // The "INFO" run picked up the ANSI blue → theme blue.
     let info = line.spans.iter().find(|s| s.content == "INFO").unwrap();
     assert_eq!(info.style.fg, Some(theme::blue()));
 }
@@ -1101,7 +1019,6 @@ fn ansi_truecolor_passes_through() {
 
 #[test]
 fn ecma48_parser_handles_csi_osc_strings_esc_and_truncated_sequences() {
-    // Private CSI (`?`, `>`), intermediates, and colon-separated SGR.
     assert_eq!(
         strip_ansi("\x1b[?25l\x1b[?2004h\x1b[>4;2m\x1b[2 qvisible\x1b[?25h"),
         "visible"
@@ -1117,14 +1034,12 @@ fn ecma48_parser_handles_csi_osc_strings_esc_and_truncated_sequences() {
     assert_eq!(colon_short[1].color, Some(Color::Indexed(196)));
     assert_eq!(colon_short[2].color, None);
 
-    // Extended background/underline codes must not corrupt foreground/bold.
     let bg = ansi_runs("\x1b[48;5;31mX\x1b[48;2;1;32;0mY\x1b[58;5;33mZ");
     assert_eq!(bg.len(), 1);
     assert_eq!(bg[0].text, "XYZ");
     assert_eq!(bg[0].color, None);
     assert!(!bg[0].bold);
 
-    // OSC terminated by BEL, 7-bit ST, and 8-bit ST (U+009C).
     assert_eq!(
         strip_ansi("\x1b]8;;https://example.com\x07click\x1b]8;;\x07"),
         "click"
@@ -1134,17 +1049,13 @@ fn ecma48_parser_handles_csi_osc_strings_esc_and_truncated_sequences() {
         "bodyend"
     );
 
-    // DCS, SOS, PM, APC control strings.
     assert_eq!(
         strip_ansi("a\x1bP+q544e\x1b\\b\x1bXsos\x1b\\c\x1b^pm\x1b\\d\x1b_Gapc\x1b\\e"),
         "abcde"
     );
 
-    // 2-byte / nF ESC sequences.
     assert_eq!(strip_ansi("\x1b(B\x1b7hello\x1b8\x1b)0"), "hello");
 
-    // Truncated, cancelled (CAN/SUB), and interrupted escapes never panic
-    // and preserve subsequent text/escapes.
     for truncated in [
         "\x1b",
         "ok\x1b",
@@ -1173,7 +1084,6 @@ fn ecma48_parser_handles_csi_osc_strings_esc_and_truncated_sequences() {
 
 #[test]
 fn render_log_line_parses_ansi_before_source_prefix() {
-    // ANSI SGR inside `[...]` must not leak ESC bytes or lose its color.
     let colored_level = render_log_line("[\x1b[34mINFO\x1b[0m] WAF started", "");
     let text: String = colored_level
         .spans
@@ -1189,18 +1099,15 @@ fn render_log_line_parses_ansi_before_source_prefix() {
         .unwrap();
     assert_eq!(info.style.fg, Some(theme::blue()));
 
-    // OSC (`ESC ]`) inside `[...]` must not split the OSC at `]`.
     let osc = render_log_line("[pod\x1b]0;title\x07] hello", "");
     let osc_text: String = osc.spans.iter().map(|s| s.content.as_ref()).collect();
     assert_eq!(osc_text, "[pod] hello");
     assert!(!osc_text.contains('\x1b'));
 
-    // A leading app-colored `[ERROR]` keeps its ANSI red color.
     let app_colored = render_log_line("\x1b[31m[ERROR]\x1b[0m failed", "");
     assert_eq!(app_colored.spans[0].content, "[ERROR]");
     assert_eq!(app_colored.spans[0].style.fg, Some(theme::red()));
 
-    // Plain `[source]` followed by ANSI keeps both source color and body color.
     let prefixed = render_log_line("[rod] \x1b[31mboom\x1b[0m", "");
     assert_eq!(prefixed.spans[0].content, "[rod] ");
     assert_eq!(prefixed.spans[0].style.fg, Some(source_color("rod")));
@@ -1229,18 +1136,15 @@ fn wrap_line_and_wrapped_height_keep_grapheme_clusters_intact() {
                 wrapped.len(),
                 "height/wrap disagree for {raw:?} at width {width}"
             );
-            // Rejoining wrapped rows preserves every grapheme cluster intact.
             let rejoined: String = wrapped.iter().map(Line::to_string).collect();
             assert_eq!(rejoined, strip_ansi(raw));
         }
     }
-    // Combining mark stays attached to its base character on wrap.
     let rows: Vec<String> = wrap_line(Line::from("cafe\u{301}"), 3)
         .into_iter()
         .map(|l| l.to_string())
         .collect();
     assert_eq!(rows, ["caf", "e\u{301}"]);
-    // ZWJ emoji is 2 columns, not 4, and stays on one row at width 2.
     let emoji_rows: Vec<String> = wrap_line(Line::from("👩‍💻a"), 2)
         .into_iter()
         .map(|l| l.to_string())
@@ -1266,12 +1170,10 @@ fn wide_char_preserves_cell_and_span_background() {
     ]));
     RenderCell::from(text).render(area, &mut buf, Style::default(), None);
 
-    // Both the leading and trailing cells of "界" keep the base background.
     assert_eq!(buf[(0, 0)].symbol(), "界");
     assert_eq!(buf[(0, 0)].bg, base_bg);
     assert_eq!(buf[(1, 0)].symbol(), " ");
     assert_eq!(buf[(1, 0)].bg, base_bg);
-    // Both cells of highlighted "日" carry the span's highlight background.
     assert_eq!(buf[(2, 0)].symbol(), "日");
     assert_eq!(buf[(2, 0)].bg, hl_bg);
     assert_eq!(buf[(3, 0)].symbol(), " ");
@@ -1288,7 +1190,6 @@ async fn help_places_range_selection_note_under_table_keys_and_filters_cleanly()
     let mut app = App::new(crate::k8s::Cluster::fake(), tx);
     let key = |c| KeyEvent::new(c, KeyModifiers::NONE);
 
-    // Drive `?` through handle_key.
     app.handle_key(key(KeyCode::Char('?'))).unwrap();
     assert_eq!(app.mode, Mode::Help);
     let (lines, _, sections) = build_help(&app, 120);
@@ -1308,7 +1209,6 @@ async fn help_places_range_selection_note_under_table_keys_and_filters_cleanly()
         "note at row {note_row} must sit inside Keys: table ({table_start}..{table_end})"
     );
 
-    // Filtering for the note via `/` keeps its `Keys: table` heading.
     app.handle_key(key(KeyCode::Char('/'))).unwrap();
     for c in "separate marks".chars() {
         app.handle_key(key(KeyCode::Char(c))).unwrap();
@@ -1343,14 +1243,11 @@ fn value_styling() {
 
 #[test]
 fn yaml_highlighting() {
-    // Comment dimmed.
     assert_eq!(highlight_yaml("  # note")[0].style.fg, theme::dim().fg);
-    // Section header in mauve.
     assert_eq!(
         highlight_yaml("Containers:")[0].style.fg,
         Some(theme::mauve())
     );
-    // key: value — key in sky, value tinted by status.
     let spans = highlight_yaml("Status:    Running");
     assert_eq!(spans[0].content, "Status");
     assert_eq!(spans[0].style.fg, Some(theme::sky()));
@@ -1358,9 +1255,6 @@ fn yaml_highlighting() {
     assert_eq!(spans.last().unwrap().style.fg, Some(theme::green()));
 }
 
-/// Fullscreen logs (`F`) own the entire frame: no header above, no status
-/// line below, and no border glyphs anywhere — so a terminal text
-/// selection copies clean log lines.
 #[tokio::test]
 async fn fullscreen_logs_take_the_whole_frame_without_borders() {
     use crate::k8s::Cluster;
@@ -1386,7 +1280,6 @@ async fn fullscreen_logs_take_the_whole_frame_without_borders() {
             .collect::<Vec<String>>()
     };
 
-    // Bordered by default: the pane sits under the 7-line header.
     let normal = render(&mut app);
     assert!(
         normal.iter().any(|r| r.contains('╭')),
@@ -1440,7 +1333,6 @@ async fn narrowing_a_scrolled_table_pulls_earlier_rows_into_view() {
         }
     };
 
-    // 10 pods matching `a` plus 4 pods matching `ap`, all sorted in order.
     for i in 0..10 {
         app.handle_msg(pod(&format!("alpha-{i:02}")));
     }
@@ -1449,7 +1341,6 @@ async fn narrowing_a_scrolled_table_pulls_earlier_rows_into_view() {
     }
     app.handle_msg(Msg::Synced { generation });
 
-    // 18 rows = 7 header + 9 table (6 data rows) + 1 prompt + 1 status.
     let mut term = Terminal::new(TestBackend::new(80, 18)).unwrap();
     let render = |term: &mut Terminal<TestBackend>, app: &mut App| {
         term.draw(|f| draw(f, app)).unwrap();
@@ -1465,7 +1356,6 @@ async fn narrowing_a_scrolled_table_pulls_earlier_rows_into_view() {
     };
     let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
 
-    // Scroll to the last pod (`api-4`) so the table has a non-zero offset.
     render(&mut term, &mut app);
     for _ in 0..13 {
         app.handle_key(key(KeyCode::Down)).unwrap();
@@ -1474,7 +1364,6 @@ async fn narrowing_a_scrolled_table_pulls_earlier_rows_into_view() {
     assert_eq!(app.table_state.selected(), Some(13));
     assert!(app.table_state.offset() > 0);
 
-    // `/a` keeps all 14 pods; all 4 `api-*` pods remain in the viewport.
     app.handle_key(key(KeyCode::Char('/'))).unwrap();
     app.handle_key(key(KeyCode::Char('a'))).unwrap();
     let screen = render(&mut term, &mut app);
@@ -1482,8 +1371,6 @@ async fn narrowing_a_scrolled_table_pulls_earlier_rows_into_view() {
         assert!(screen.contains(&format!("api-{i}")), "{screen}");
     }
 
-    // `/ap` narrows to the 4 `api-*` pods while keeping `api-4` selected:
-    // the offset must pull back to 0 so earlier matches stay visible.
     app.handle_key(key(KeyCode::Char('p'))).unwrap();
     let screen = render(&mut term, &mut app);
     assert_eq!(app.table_state.selected(), Some(3));
@@ -1492,8 +1379,6 @@ async fn narrowing_a_scrolled_table_pulls_earlier_rows_into_view() {
         assert!(screen.contains(&format!("api-{i}")), "{screen}");
     }
 
-    // Deleting rows from a scrolled table with more rows than the viewport
-    // still keeps the viewport filled instead of leaving blank lines below.
     app.handle_key(key(KeyCode::Esc)).unwrap();
     render(&mut term, &mut app);
     for _ in 0..13 {
@@ -1516,7 +1401,7 @@ async fn narrowing_a_scrolled_table_pulls_earlier_rows_into_view() {
 
 #[tokio::test]
 async fn argocd_view_renders_marks_and_action_menu_titles() {
-    use crate::argocd::{ArgocdSubject, ManagedResource, ResourceRef};
+    use crate::argocd::{ArgocdSubject, ArgocdSubjectKind, ManagedResource, ResourceRef};
     use crate::explain::{Finding, Level};
     use crate::k8s::Cluster;
     use ratatui::{Terminal, backend::TestBackend};
@@ -1527,7 +1412,7 @@ async fn argocd_view_renders_marks_and_action_menu_titles() {
     app.mode = Mode::Argocd;
     app.argocd_title = "root — Argo CD".into();
     app.argocd_subject = Some(ArgocdSubject {
-        is_app: true,
+        kind: ArgocdSubjectKind::Application,
         name: "root".into(),
         namespace: "argocd".into(),
     });
@@ -1589,7 +1474,6 @@ async fn argocd_view_renders_marks_and_action_menu_titles() {
     assert!(screen.contains("✓1"), "{screen}");
     assert!(screen.contains("✓ ConfigMap/cfg: OutOfSync"), "{screen}");
 
-    // Selective sync menu names the parent Application and the selected resource.
     app.mode = Mode::FluxMenu;
     app.action_menu_return = Mode::Argocd;
     app.action_menu_kind = app.cluster.resolve_in_group("Application", "argoproj.io");
@@ -1607,8 +1491,6 @@ async fn argocd_view_renders_marks_and_action_menu_titles() {
         "{selective_screen}"
     );
 
-    // Bulk child `t` menu uses the target kind's plural ("applications"),
-    // not the underlying table's plural ("deployments").
     app.action_menu_selective.clear();
     app.action_menu_targets = vec![
         ("child-a".into(), "argocd".into()),
@@ -1663,30 +1545,25 @@ async fn preview_split_pane_renders_right_bottom_and_autohides_below_min_width()
         obj: Box::new(pod),
     });
 
-    // Enable preview via handle_key (`alt-p`).
     app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::ALT))
         .unwrap();
     assert!(app.preview.enabled);
 
-    // Wide terminal (140 >= 120): right split pane renders with header & YAML content.
     let wide = buffer_text(&render_buffer(&mut app, 140, 28));
     assert!(wide.contains("web-0"), "{wide}");
     assert!(wide.contains("[YAML]"), "{wide}");
     assert!(wide.contains("nginx:1.27"), "{wide}");
     assert!(app.preview.hit.borrow().is_some());
 
-    // Narrow terminal (100 < 120): auto-hides split pane without losing `enabled`.
     let narrow = buffer_text(&render_buffer(&mut app, 100, 28));
     assert!(app.preview.enabled, "narrow hide must keep toggle enabled");
     assert!(!narrow.contains("[YAML]"), "{narrow}");
     assert!(app.preview.hit.borrow().is_none());
 
-    // Widening back restores the split pane automatically.
     let restored = buffer_text(&render_buffer(&mut app, 140, 28));
     assert!(restored.contains("[YAML]"), "{restored}");
     assert!(restored.contains("nginx:1.27"), "{restored}");
 
-    // Switch to bottom layout and verify vertical split geometry.
     app.preview.layout = PreviewLayout::Bottom;
     let bottom = buffer_text(&render_buffer(&mut app, 140, 28));
     assert!(bottom.contains("[YAML]"), "{bottom}");
@@ -1721,8 +1598,6 @@ async fn preview_renders_explain_severity_events_and_scroll_indicator() {
         obj: Box::new(pod),
     });
 
-    // Drive preview Explain mode through the real key path (`alt-p` then cycle to Explain),
-    // then deliver the matching PreviewReady payload.
     app.preview.debounce = std::time::Duration::from_secs(10);
     app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::ALT))
         .unwrap();
@@ -1758,8 +1633,6 @@ async fn preview_renders_explain_severity_events_and_scroll_indicator() {
     assert!(text.contains("[Explain]"), "{text}");
     assert!(text.contains("OOMKilled container"), "{text}");
 
-    // Verify Critical finding renders in red, matching by cell column rather
-    // than UTF-8 byte offset so multi-byte box-drawing borders cannot shift x.
     let needle: Vec<String> = "OOMKilled".chars().map(|c| c.to_string()).collect();
     let mut found_red = false;
     for y in 0..buf.area.height {
@@ -1777,7 +1650,6 @@ async fn preview_renders_explain_severity_events_and_scroll_indicator() {
         "expected Critical finding line in buffer:\n{text}"
     );
 
-    // Cycle to Events (Explain -> YAML -> Describe -> Events) and deliver Events payload.
     for _ in 0..3 {
         app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::ALT))
             .unwrap();
@@ -1807,7 +1679,6 @@ async fn preview_renders_explain_severity_events_and_scroll_indicator() {
     assert!(ev_text.contains("[Events]"), "{ev_text}");
     assert!(ev_text.contains(" 1/"), "{ev_text}");
 
-    // Scroll preview down and confirm the header scroll indicator advances.
     app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT))
         .unwrap();
     let scrolled_text = buffer_text(&render_buffer(&mut app, 140, 24));
@@ -1848,7 +1719,6 @@ async fn preview_works_with_compact_mode_overlays_and_mouse_wheel() {
         });
     }
 
-    // Enable preview (`alt-p`) and compact mode (`Ctrl+E`).
     app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::ALT))
         .unwrap();
     app.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL))
@@ -1860,7 +1730,6 @@ async fn preview_works_with_compact_mode_overlays_and_mouse_wheel() {
     assert!(compact_text.contains("[YAML]"), "{compact_text}");
     let hit = app.preview.hit.borrow().expect("preview hit rect");
 
-    // Mouse wheel over preview pane scrolls preview, leaving table selection at row 0.
     app.handle_mouse(MouseEvent {
         kind: MouseEventKind::ScrollDown,
         column: hit.x + 2,
@@ -1871,7 +1740,6 @@ async fn preview_works_with_compact_mode_overlays_and_mouse_wheel() {
     assert_eq!(app.table_state.selected(), Some(0));
     assert!(app.preview.doc.scroll > 0);
 
-    // Mouse wheel over table pane moves table selection and updates preview to the new row.
     app.handle_mouse(MouseEvent {
         kind: MouseEventKind::ScrollDown,
         column: 2,
@@ -1882,7 +1750,6 @@ async fn preview_works_with_compact_mode_overlays_and_mouse_wheel() {
     assert!(app.table_state.selected().unwrap() > 0);
     assert_eq!(app.preview.doc.scroll, 0);
 
-    // Command palette (`:`) and help (`?`) overlays render cleanly over table + preview.
     app.handle_key(KeyEvent::new(KeyCode::Char(':'), KeyModifiers::NONE))
         .unwrap();
     let palette_screen = buffer_text(&render_buffer(&mut app, 140, 20));

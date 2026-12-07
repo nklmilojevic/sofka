@@ -102,7 +102,6 @@ async fn restart_patches_only_confirmed_targets_and_continues_after_failure() {
                     );
                 }
                 assert!(received.try_recv().is_err());
-                // Changes after confirmation opens must not change its targets.
                 app.marked.clear();
                 app.marked.insert("c/untouched".into());
                 app.table_state.select(Some(0));

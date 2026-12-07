@@ -1,5 +1,3 @@
-//! All ratatui rendering.
-
 mod ansi;
 mod document;
 mod header;
@@ -39,7 +37,6 @@ use self::preview::draw_table_with_preview;
 use crate::app::{App, Mode};
 use crate::theme;
 
-/// Keep terminal output in one synchronized update per frame.
 pub fn present<W: std::io::Write>(
     terminal: &mut ratatui::Terminal<ratatui::backend::CrosstermBackend<W>>,
     app: &mut App,
@@ -47,8 +44,6 @@ pub fn present<W: std::io::Write>(
     present_with(terminal, |frame| draw(frame, app))
 }
 
-/// Run `render` inside a synchronized terminal update with an RAII drop guard
-/// so even a panic mid-frame emits `EndSynchronizedUpdate` and flushes.
 pub fn present_with<W: std::io::Write>(
     terminal: &mut ratatui::Terminal<ratatui::backend::CrosstermBackend<W>>,
     render: impl FnOnce(&mut Frame),
@@ -81,12 +76,10 @@ pub fn present_with<W: std::io::Write>(
         ended: false,
     };
     let drawn = guard.terminal.draw(render).map(|_| ());
-    // Attempt to release the screen even if the draw failed.
     let ended = guard.finish();
     drawn.and(ended)
 }
 
-/// Refresh layout after a resize before another input event can use its dimensions.
 pub fn resize<B: ratatui::backend::Backend>(
     terminal: &mut ratatui::Terminal<B>,
     app: &mut App,
@@ -105,29 +98,17 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
 fn draw_base(frame: &mut Frame, app: &mut App) {
     let show_scrollbars = app.scrollbars_visible();
-    // Fill the whole frame with the skin's background first (when enabled), so
-    // every view that only sets foreground colors sits on it. Widgets that set
-    // their own background (the selection bar, gauges, search highlights) still
-    // win where they draw.
     if let Some(bg) = theme::background() {
         let area = frame.area();
         frame.buffer_mut().set_style(area, Style::default().bg(bg));
     }
 
-    // Compact mode (ctrl-e) trades the 7-line header + footer for a single
-    // header line, so a small tiled pane is almost all table. The prompt line
-    // still appears while typing a command/filter; the status line and hint
-    // crumbs are folded away (a flash + sync dot ride in the compact header).
     let compact = app.compact;
     let needs_prompt = matches!(
         app.mode,
         Mode::Command | Mode::Filter | Mode::LogFilter | Mode::DocFilter
     );
 
-    // Fullscreen logs (F): the pane takes the whole frame — no header, status
-    // line, or crumbs — so terminal text selection copies clean lines. The
-    // prompt line stays while typing a filter, and the lookback prompt still
-    // pops up over the logs.
     if app.logs.fullscreen
         && (matches!(app.mode, Mode::Logs | Mode::LogFilter)
             || (app.mode == Mode::Prompt && app.prompt_over_logs()))
@@ -203,8 +184,8 @@ fn draw_base(frame: &mut Frame, app: &mut App) {
             1
         } else {
             7
-        }), // header
-        Constraint::Min(3), // body
+        }),
+        Constraint::Min(3),
     ];
     let prompt_idx = if !compact || needs_prompt {
         constraints.push(Constraint::Length(1));
@@ -250,10 +231,7 @@ fn draw_base(frame: &mut Frame, app: &mut App) {
             theme::peach(),
         ),
         Mode::Logs | Mode::LogFilter => draw_logs(frame, app, chunks[1]),
-        // The lookback prompt opens from the logs view — keep it underneath.
         Mode::Prompt if app.prompt_over_logs() => draw_logs(frame, app, chunks[1]),
-        // While typing a doc search, keep drawing the view it was opened from
-        // so the matches narrow live under the prompt.
         Mode::DocFilter => match app.doc_filter_return {
             Mode::Diff => draw_diff(frame, show_scrollbars, false, &mut app.detail, chunks[1]),
             Mode::Events => draw_scrollable(
@@ -293,15 +271,9 @@ fn draw_base(frame: &mut Frame, app: &mut App) {
         Mode::Confirm | Mode::Prompt if app.over_argocd_view() => {
             draw_argocd(frame, app, chunks[1])
         }
-        // A transfer confirmation or a guardrail prompt raised from the PVC
-        // browser keeps the two panes underneath it, so you can still see what
-        // is being copied where. Only that dialog: drawing an unrelated one
-        // over the panes would suggest it was about them.
         Mode::Confirm | Mode::Prompt if app.over_pvc_browser() => {
             draw_pvc_explore(frame, app, chunks[1])
         }
-        // The Flux warning for `e` in a document view, and the decoded Secret
-        // update, keep the document underneath, like the view they return to.
         Mode::Confirm if app.confirm_over_document() => draw_scrollable(
             frame,
             show_scrollbars,
@@ -318,8 +290,6 @@ fn draw_base(frame: &mut Frame, app: &mut App) {
             chunks[1],
             theme::sky(),
         ),
-        // While the palette is open, keep drawing the view it was opened
-        // from, so a global `:` never flashes the table underneath it.
         Mode::Command => match app.palette_return {
             Mode::Diff => draw_diff(frame, show_scrollbars, false, &mut app.detail, chunks[1]),
             Mode::Events => draw_scrollable(
@@ -402,8 +372,6 @@ fn draw_base(frame: &mut Frame, app: &mut App) {
         Mode::Containers => draw_containers(frame, app, chunks[1]),
         Mode::SetImage => draw_set_image(frame, app, chunks[1]),
         Mode::Confirm => draw_confirm(frame, app, chunks[1]),
-        // The rename prompt opens from the context switcher — keep the
-        // picker visible underneath it.
         Mode::Prompt if app.prompt_over_contexts() => {
             draw_contexts(frame, app, chunks[1]);
             draw_prompt_popup(frame, app, chunks[1]);

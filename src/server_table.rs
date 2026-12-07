@@ -1,5 +1,3 @@
-//! Server column definitions and cells, kept separate from resource objects.
-
 use std::collections::HashMap;
 
 use anyhow::{Context, Result, ensure};
@@ -73,7 +71,7 @@ pub struct Table {
 }
 
 impl Table {
-    /// Later watch events can omit definitions. Their cells use the last schema.
+    // Later watch events can omit definitions. Their cells use the last schema.
     pub fn decode(value: Value, previous: &[Column]) -> Result<Self> {
         ensure!(
             value["kind"] == "Table" && value["apiVersion"] == "meta.k8s.io/v1",
@@ -150,6 +148,12 @@ pub enum Update {
     Unavailable,
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct TableDelta {
+    pub layout_changed: bool,
+    pub changed_keys: Vec<String>,
+}
+
 #[derive(Default)]
 pub struct State {
     pub columns: Vec<Column>,
@@ -167,34 +171,36 @@ impl State {
             .map(|row| row.cells.as_slice())
     }
 
-    /// Return whether the layout changed and which rows need a new render.
-    pub fn apply(&mut self, update: Update) -> (bool, Vec<String>) {
+    pub fn apply(&mut self, update: Update) -> TableDelta {
         let (table, replace, delete) = match update {
             Update::Replace(table) => (table, true, false),
             Update::Apply(table) => (table, false, false),
             Update::Delete(table) => (table, false, true),
             Update::Unavailable => {
-                let changed = !self.columns.is_empty();
+                let layout_changed = !self.columns.is_empty();
                 self.columns.clear();
-                return (changed, self.clear_cells());
+                return TableDelta {
+                    layout_changed,
+                    changed_keys: self.clear_cells(),
+                };
             }
         };
         let layout_changed = self.columns != table.columns;
-        let mut changed = Vec::new();
+        let mut changed_keys = Vec::new();
         if layout_changed {
-            changed.extend(self.rows.keys().cloned());
+            changed_keys.extend(self.rows.keys().cloned());
             self.rows.clear();
             self.columns = table.columns;
         }
         if replace {
             let fresh: HashMap<_, _> = table.rows.into_iter().map(|r| (r.key.clone(), r)).collect();
-            changed.extend(
+            changed_keys.extend(
                 self.rows
                     .keys()
                     .filter(|k| !fresh.contains_key(*k))
                     .cloned(),
             );
-            changed.extend(
+            changed_keys.extend(
                 fresh
                     .iter()
                     .filter(|(k, r)| self.rows.get(*k) != Some(*r))
@@ -210,15 +216,18 @@ impl State {
                         .is_some_and(|old| old.uid == row.uid)
                     {
                         self.rows.remove(&row.key);
-                        changed.push(row.key);
+                        changed_keys.push(row.key);
                     }
                 } else if self.rows.get(&row.key) != Some(&row) {
-                    changed.push(row.key.clone());
+                    changed_keys.push(row.key.clone());
                     self.rows.insert(row.key.clone(), row);
                 }
             }
         }
-        (layout_changed, changed)
+        TableDelta {
+            layout_changed,
+            changed_keys,
+        }
     }
 
     pub fn clear_cells(&mut self) -> Vec<String> {

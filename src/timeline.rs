@@ -1,15 +1,3 @@
-//! Session-local resource timeline.
-//!
-//! [`Timeline::observe_as`] compares each watched object version with the
-//! previous version. It records generation, replica, readiness, pod phase,
-//! restart, and condition changes in a bounded history for each object.
-//! The explain/timeline view then presents them as a causal, chronological log.
-//!
-//! This is deliberately session-local: it observes only what happens while
-//! sofka is watching, cannot reconstruct anything from before it started, and
-//! keeps nothing on disk. The transition logic is pure and unit-tested; the app
-//! layer feeds it watch events and renders the history.
-
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
@@ -17,19 +5,10 @@ use k8s_openapi::jiff::Timestamp;
 use kube::core::DynamicObject;
 use serde_json::Value;
 
-/// How many entries to keep per object before dropping the oldest. The
-/// detail view only ever shows one object's history at a time and far fewer
-/// than 200 transitions are useful there — kept modest to bound
-/// `MAX_PER_OBJECT * MAX_OBJECTS` worst-case memory.
 const MAX_PER_OBJECT: usize = 50;
-/// How many distinct objects to keep history for before evicting the
-/// least-recently-touched one.
 const MAX_OBJECTS: usize = 2000;
-/// How many distinct keys to remember as already seen (so relists do not
-/// re-fire "created") before evicting the oldest key.
 const MAX_SEEN: usize = 20_000;
 
-/// Coloring/severity of a timeline entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Level {
     Info,
@@ -38,10 +17,8 @@ pub enum Level {
     Bad,
 }
 
-/// One recorded state change.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
-    /// Epoch seconds when sofka observed the change.
     pub at: i64,
     pub level: Level,
     pub text: String,
@@ -52,17 +29,11 @@ struct ObjectHistory {
     last_touch: u64,
 }
 
-/// Per-object session-local history, keyed by `plural/namespace/name`.
 pub struct Timeline {
-    /// Epoch seconds when this timeline started observing.
     started: i64,
     history: HashMap<Arc<str>, ObjectHistory>,
-    /// Touch order for [`MAX_OBJECTS`] LRU eviction (smallest seq = oldest).
     order: BTreeMap<u64, Arc<str>>,
     touch_seq: u64,
-    /// Keys observed at least once, so "created" fires only on genuine first
-    /// sight (not on a watcher relist, which re-applies everything), capped at
-    /// [`MAX_SEEN`].
     seen: HashSet<Arc<str>>,
     seen_order: VecDeque<Arc<str>>,
 }
@@ -81,8 +52,6 @@ impl Default for Timeline {
 }
 
 impl Timeline {
-    /// Wipe all history (e.g. on a context switch — a new cluster's objects are
-    /// unrelated). Keeps `started` so creation detection stays anchored.
     pub fn clear(&mut self) {
         self.history.clear();
         self.order.clear();
@@ -91,7 +60,6 @@ impl Timeline {
         self.seen_order.clear();
     }
 
-    /// Record changes for one object under its own resource kind.
     pub fn observe(
         &mut self,
         plural: &str,
@@ -102,9 +70,6 @@ impl Timeline {
         self.observe_as(plural, plural, rk, prev, new);
     }
 
-    /// Record changes for a resource of kind `plural` under `view`.
-    /// On first sight, record creation only if the object was created after
-    /// this session started. A repeated initial list adds no creation entry.
     pub fn observe_as(
         &mut self,
         view: &str,
@@ -117,9 +82,6 @@ impl Timeline {
         let key: Arc<str> = Arc::from(tkey(view, rk));
         let first_ever = self.mark_seen(Arc::clone(&key));
         match prev {
-            // First sight (initial list / post-relist). Record a creation only
-            // for an object genuinely born after we started watching, and only
-            // once — so a relisted fleet doesn't flood the log.
             None => {
                 if first_ever && created_after(new, self.started) {
                     self.push(
@@ -138,12 +100,10 @@ impl Timeline {
         }
     }
 
-    /// Record a deletion.
     pub fn observe_delete(&mut self, plural: &str, rk: &str) {
         self.observe_delete_as(plural, plural, rk);
     }
 
-    /// Record deletion of a resource of kind `plural` under `view`.
     pub fn observe_delete_as(&mut self, view: &str, plural: &str, rk: &str) {
         let now = Self::now();
         self.push(
@@ -154,7 +114,6 @@ impl Timeline {
         );
     }
 
-    /// The recorded history for one object, oldest first.
     pub fn entries(&self, plural: &str, rk: &str) -> Option<&VecDeque<Entry>> {
         self.history
             .get(tkey(plural, rk).as_str())
@@ -218,7 +177,6 @@ fn tkey(plural: &str, rk: &str) -> String {
     format!("{plural}/{rk}")
 }
 
-/// A rough singular for display ("deployments" -> "Deployment").
 fn singular(plural: &str) -> String {
     let base = plural.strip_suffix('s').unwrap_or(plural);
     let mut c = base.chars();
@@ -228,7 +186,6 @@ fn singular(plural: &str) -> String {
     }
 }
 
-/// Whether the object was created at or after `since` (epoch seconds).
 fn created_after(obj: &DynamicObject, since: i64) -> bool {
     obj.metadata
         .creation_timestamp
@@ -237,7 +194,6 @@ fn created_after(obj: &DynamicObject, since: i64) -> bool {
         .unwrap_or(false)
 }
 
-/// Format an entry timestamp as `HH:MM:SS` (UTC, matching the events view).
 pub fn clock(at: i64) -> String {
     match Timestamp::from_second(at) {
         Ok(ts) => {
@@ -250,11 +206,6 @@ pub fn clock(at: i64) -> String {
     }
 }
 
-// ----- transition detection (pure) ----------------------------------------
-
-/// Pure transition detection between two revisions of one object — what the
-/// timeline records, and what `:notify` reports. `pub(crate)` so the notify
-/// watch shares exactly the timeline's definition of "a state change".
 pub(crate) fn transitions(
     prev: &DynamicObject,
     new: &DynamicObject,
@@ -262,7 +213,6 @@ pub(crate) fn transitions(
 ) -> Vec<(Level, String)> {
     let mut out = Vec::new();
 
-    // Spec (generation) change — the rollout trigger.
     if let (Some(a), Some(b)) = (prev.metadata.generation, new.metadata.generation)
         && a != b
     {
@@ -280,7 +230,6 @@ pub(crate) fn transitions(
 }
 
 fn pod_transitions(prev: &DynamicObject, new: &DynamicObject, out: &mut Vec<(Level, String)>) {
-    // Phase.
     let (p0, p1) = (str_at(prev, "/status/phase"), str_at(new, "/status/phase"));
     if p0 != p1 && !p1.is_empty() {
         let level = match p1.as_str() {
@@ -291,7 +240,6 @@ fn pod_transitions(prev: &DynamicObject, new: &DynamicObject, out: &mut Vec<(Lev
         out.push((level, format!("phase {} → {}", or_none(&p0), p1)));
     }
 
-    // Restarts (summed across containers).
     let (r0, r1) = (restarts_sum(prev), restarts_sum(new));
     if r1 > r0 {
         out.push((
@@ -300,7 +248,6 @@ fn pod_transitions(prev: &DynamicObject, new: &DynamicObject, out: &mut Vec<(Lev
         ));
     }
 
-    // Waiting reason (CrashLoopBackOff, ImagePullBackOff, …).
     let (w0, w1) = (waiting_reason(prev), waiting_reason(new));
     if w0 != w1 {
         match &w1 {
@@ -334,7 +281,6 @@ fn workload_transitions(
         out.push((level, format!("ready replicas {a} → {b} (of {total})")));
     }
 
-    // Available / Progressing conditions.
     for ty in ["Available", "Progressing"] {
         if let Some(t) = cond_transition(prev, new, ty) {
             out.push(t);
@@ -342,22 +288,18 @@ fn workload_transitions(
     }
 }
 
-/// Ready-condition transition (pods, Flux objects, most condition-based CRDs).
 fn ready_transition(prev: &DynamicObject, new: &DynamicObject, out: &mut Vec<(Level, String)>) {
     if let Some(t) = cond_transition(prev, new, "Ready") {
         out.push(t);
     }
 }
 
-/// A `(status, reason)` change on condition `ty`, rendered with a sensible
-/// severity. `None` when the status didn't change.
 fn cond_transition(prev: &DynamicObject, new: &DynamicObject, ty: &str) -> Option<(Level, String)> {
     let (s0, _) = condition(prev, ty)?;
     let (s1, reason) = condition(new, ty)?;
     if s0 == s1 {
         return None;
     }
-    // For Progressing/Available/Ready, True is the healthy state.
     let level = match s1.as_str() {
         "True" => Level::Good,
         "False" => Level::Bad,
@@ -370,8 +312,6 @@ fn cond_transition(prev: &DynamicObject, new: &DynamicObject, ty: &str) -> Optio
     };
     Some((level, format!("{ty}: {s0} → {s1}{suffix}")))
 }
-
-// ----- accessors -----------------------------------------------------------
 
 fn str_at(obj: &DynamicObject, ptr: &str) -> String {
     obj.data
@@ -386,8 +326,6 @@ fn i_at(obj: &DynamicObject, ptr: &str) -> i64 {
 }
 
 fn restarts_sum(obj: &DynamicObject) -> i64 {
-    // Keep completed init counts in history so initialization does not reset
-    // the baseline or hide a restart in the same update that completes init.
     ["/status/containerStatuses", "/status/initContainerStatuses"]
         .into_iter()
         .filter_map(|path| obj.data.pointer(path).and_then(Value::as_array))
@@ -409,7 +347,6 @@ fn waiting_reason(obj: &DynamicObject) -> Option<String> {
     })
 }
 
-/// `(status, reason)` of condition `ty`, if present.
 fn condition(obj: &DynamicObject, ty: &str) -> Option<(String, String)> {
     obj.data
         .pointer("/status/conditions")
@@ -465,7 +402,6 @@ mod tests {
         let all = kinds(&t).join("|");
         assert!(all.contains("generation 17 → 18"), "{all}");
         assert!(all.contains("ready replicas 3 → 1 (of 3)"), "{all}");
-        // A drop is a warning.
         assert!(
             t.iter()
                 .any(|(l, s)| *l == Level::Warn && s.contains("ready replicas"))
@@ -526,7 +462,6 @@ mod tests {
     #[test]
     fn observe_baselines_first_sight_without_created_for_old_objects() {
         let mut tl = Timeline::default();
-        // An object created long ago (epoch 1000s) — no "created" on first sight.
         let old = obj(json!({
             "apiVersion":"v1","kind":"Pod",
             "metadata":{"name":"p","creationTimestamp":"1970-01-01T00:16:40Z"},
@@ -534,7 +469,6 @@ mod tests {
         }));
         tl.observe_as("pods", "pods", "ns/p", None, &old);
         assert!(tl.entries("pods", "ns/p").is_none());
-        // A later phase change records.
         let changed = obj(json!({
             "apiVersion":"v1","kind":"Pod",
             "metadata":{"name":"p","creationTimestamp":"1970-01-01T00:16:40Z"},
@@ -549,7 +483,6 @@ mod tests {
     #[test]
     fn created_fires_once_for_session_born_objects_only() {
         let mut tl = Timeline::default();
-        // Born far in the future → unambiguously after `started`.
         let born = obj(json!({
             "apiVersion":"v1","kind":"Pod",
             "metadata":{"name":"new","creationTimestamp":"2999-01-01T00:00:00Z"},
@@ -559,7 +492,6 @@ mod tests {
         let e = tl.entries("pods", "ns/new").unwrap();
         assert_eq!(e.len(), 1);
         assert!(e[0].text.contains("Pod created"));
-        // A relist (prev=None again) must not record a second creation.
         tl.observe_as("pods", "pods", "ns/new", None, &born);
         assert_eq!(tl.entries("pods", "ns/new").unwrap().len(), 1);
     }
@@ -610,7 +542,6 @@ mod tests {
 
     #[test]
     fn clock_formats_hms() {
-        // 08:45:12 UTC on 2026-07-13 → 1_752_396_312.
         assert_eq!(clock(1_752_396_312), "08:45:12");
     }
 
@@ -676,7 +607,6 @@ mod tests {
         for i in 0..MAX_OBJECTS {
             tl.observe_as("pods", "pods", &format!("default/p-{i}"), None, &born);
         }
-        // Touch p-0 so p-1 becomes the least-recently-used key.
         tl.observe_as("pods", "pods", "default/p-0", Some(&born), &running);
         tl.observe_as("pods", "pods", "default/p-new", None, &born);
 

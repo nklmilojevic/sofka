@@ -1,5 +1,3 @@
-//! Full-pane document, diff, findings, dashboard, directory, and PVC Explorer views.
-
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -15,7 +13,7 @@ use super::ansi::{
 use super::draw_document_scrollbars;
 use super::logs::{SELECTION_GUTTER, selection_row, visible_wrapped_rows};
 use super::popups::{render_framed_list, render_framed_list_rows};
-use crate::app::{App, Pane};
+use crate::app::{App, LineMark, Pane};
 use crate::text::ellipsize as truncate_cols;
 use crate::theme;
 
@@ -38,8 +36,6 @@ pub(super) fn draw_scrollable(
     );
 }
 
-/// A scrollable document with its search highlights and `V` selection.
-/// `style` colors one source line before the highlights are applied.
 pub(super) fn draw_document(
     frame: &mut Frame,
     show_scrollbars: bool,
@@ -74,15 +70,23 @@ pub(super) fn draw_document(
                 .into_iter()
                 .zip(start..)
                 .flat_map(|(line, i)| {
-                    let mark = range.contains(&i).then_some(i == selection.cursor);
+                    let mark = range.contains(&i).then_some(if i == selection.cursor {
+                        LineMark::Cursor
+                    } else {
+                        LineMark::Selected
+                    });
                     let rows = if view.wrap {
                         wrap_line(line, content_w)
                     } else {
                         vec![skip_columns(line, view.hscroll)]
                     };
-                    rows.into_iter()
-                        .enumerate()
-                        .map(move |(row, line)| (line, mark.map(|cursor| cursor && row == 0)))
+                    rows.into_iter().enumerate().map(move |(row, line)| {
+                        let row_mark = mark.map(|mark| match mark {
+                            LineMark::Cursor if row == 0 => LineMark::Cursor,
+                            LineMark::Cursor | LineMark::Selected => LineMark::Selected,
+                        });
+                        (line, row_mark)
+                    })
                 })
                 .skip(row_offset)
                 .take(inner_h)
@@ -103,8 +107,6 @@ pub(super) fn draw_document(
         .border_style(Style::default().fg(accent))
         .title(Span::styled(doc_title(view), theme::title()));
     let p = Paragraph::new(text).block(block);
-    // Wrapped lines are already sliced to the exact visible display rows;
-    // otherwise honor the horizontal offset for content past the right edge.
     let p = if view.wrap || selection.is_some() {
         p
     } else {
@@ -116,7 +118,6 @@ pub(super) fn draw_document(
     }
 }
 
-/// Unified-diff view with +/- line coloring.
 pub(super) fn draw_diff(
     frame: &mut Frame,
     show_scrollbars: bool,
@@ -142,8 +143,6 @@ pub(super) fn draw_diff(
     );
 }
 
-/// Doc-view title, extended with the active search query and the current
-/// match position (` title · /query [2/5] `, or `[no matches]`), vim-style.
 pub(super) fn doc_title(view: &crate::app::Scrollable) -> String {
     let selected = view.selection().map_or_else(String::new, |selection| {
         format!("▌{} selected ", selection.range().count())
@@ -166,21 +165,17 @@ pub(super) fn doc_title(view: &crate::app::Scrollable) -> String {
     }
 }
 
-/// YAML / `kubectl describe` colorization: comments dimmed, section headers in
-/// mauve, keys in sky, and values tinted by kind (numbers, booleans, statuses).
 pub(super) fn highlight_yaml(line: &str) -> Vec<Span<'static>> {
     let trimmed = line.trim_start();
 
-    // Comments.
     if trimmed.starts_with('#') {
         return vec![Span::styled(line.to_string(), theme::dim())];
     }
 
-    // `key: value` — color the key, keep alignment, tint the value.
     if let Some(idx) = line.find(": ") {
         let (key, rest) = line.split_at(idx);
         if is_keyish(key) {
-            let after = &rest[2..]; // value text after the first ": "
+            let after = &rest[2..];
             let ws = after.len() - after.trim_start().len();
             let value = &after[ws..];
             let mut spans = vec![
@@ -188,7 +183,7 @@ pub(super) fn highlight_yaml(line: &str) -> Vec<Span<'static>> {
                 Span::styled(": ".to_string(), theme::dim()),
             ];
             if ws > 0 {
-                spans.push(Span::raw(after[..ws].to_string())); // alignment padding
+                spans.push(Span::raw(after[..ws].to_string()));
             }
             if !value.is_empty() {
                 spans.push(Span::styled(value.to_string(), value_style(value)));
@@ -197,7 +192,6 @@ pub(super) fn highlight_yaml(line: &str) -> Vec<Span<'static>> {
         }
     }
 
-    // Section header, e.g. `Containers:` / `Events:` (a bare key + colon).
     if let Some(head) = trimmed.strip_suffix(':')
         && is_keyish(head)
     {
@@ -215,8 +209,6 @@ pub(super) fn highlight_yaml(line: &str) -> Vec<Span<'static>> {
     )]
 }
 
-/// A bare identifier (allowing spaces, as in `Start Time`) — used to tell a
-/// real key/header from arbitrary text or URLs.
 fn is_keyish(s: &str) -> bool {
     let t = s.trim();
     !t.is_empty()
@@ -224,8 +216,6 @@ fn is_keyish(s: &str) -> bool {
             .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | ' '))
 }
 
-/// Tint a value: numbers peach, booleans/null mauve, status words by their
-/// status color, everything else default text.
 pub(super) fn value_style(value: &str) -> Style {
     let t = value.trim_end();
     if matches!(
@@ -244,14 +234,10 @@ pub(super) fn value_style(value: &str) -> Style {
     Style::default().fg(theme::text())
 }
 
-/// Background port-forwards (`:pf`). A full-width view, not a popup — closing
-/// it (`esc`) does not stop the forwards; only `x`/`s` on a row does.
 pub(super) fn draw_port_forwards(frame: &mut Frame, app: &mut App, area: Rect) {
     use crate::k8s::portforward::ForwardState;
 
     let show_scrollbars = app.scrollbars_visible();
-    // Running forwards first, then the saved-but-stopped [[forwards]]
-    // entries — one keystroke away instead of retyped.
     let mut items: Vec<ListItem> = app
         .port_forwards
         .iter()
@@ -506,8 +492,6 @@ pub(super) fn draw_adjacent(frame: &mut Frame, app: &mut App, area: Rect) {
         };
         vec![ListItem::new(Span::styled(msg, theme::dim()))]
     } else {
-        // Columns sized to their widest cell, so a long relation or kind name
-        // never pushes its row out of line with the others.
         let relation =
             |it: &crate::store::AdjacentItem| format!("{} {}", it.direction.arrow(), it.relation);
         let relation_w = app
@@ -560,7 +544,6 @@ pub(super) fn draw_adjacent(frame: &mut Frame, app: &mut App, area: Rect) {
     );
 }
 
-/// Xray hierarchical tree (owner → children → containers).
 pub(super) fn draw_rbac(frame: &mut Frame, app: &mut App, area: Rect) {
     let show_scrollbars = app.scrollbars_visible();
     if app.rbac.pending {
@@ -754,15 +737,6 @@ pub(super) fn draw_fleet(frame: &mut Frame, app: &mut App, area: Rect) {
     );
 }
 
-/// Explain-unhealthy view: a ranked, evidence-backed list of findings for the
-/// selected object. Lines carrying a navigation target are marked with a `→`.
-/// Render a list of [`crate::explain::Finding`]s (shared by the explain and
-/// GitOps views): coloured by level, indented, with a `→` on lines that carry
-/// a jump target — `jumps` says which rows have one, since a view may know of
-/// jumps its findings do not carry. Shows `empty_msg` while the findings are
-/// still gathering. With `wrap`, a finding wider than the list folds onto
-/// further rows indented under its first, so the selection still covers the
-/// whole finding.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_findings(
     frame: &mut Frame,
@@ -787,7 +761,6 @@ pub(super) fn draw_findings(
         Level::Evidence => theme::subtext0(),
     };
 
-    // Inside the border and the two-column highlight gutter.
     let text_width = usize::from(area.width.saturating_sub(4));
     let visible = usize::from(area.height.saturating_sub(2)).max(1);
     let rows: Vec<Vec<Line>> = if findings.is_empty() {
@@ -858,8 +831,6 @@ pub(super) fn draw_findings(
             })
             .collect()
     };
-    // A finding taller than the list shows the window `j`/`k` scrolled to;
-    // the list itself only scrolls between findings.
     scroll.heights = rows.iter().map(Vec::len).collect();
     scroll.visible = visible;
     let selected = state.selected();
@@ -988,9 +959,6 @@ pub(super) fn draw_gitops(frame: &mut Frame, app: &mut App, area: Rect) {
     );
 }
 
-/// The PVC browser: local files on the left, the volume on the right, one
-/// cursor per pane and a copy that always runs from the focused pane into the
-/// other one.
 pub(super) fn draw_pvc_explore(frame: &mut Frame, app: &mut App, area: Rect) {
     let cols = Layout::default()
         .direction(Direction::Horizontal)
@@ -1013,9 +981,6 @@ pub(super) fn draw_pvc_explore(frame: &mut Frame, app: &mut App, area: Rect) {
         remote_title.push_str("· loading… ");
     }
 
-    // A copy in flight replaces its row's size with a bar. Looked up per
-    // pane *and* directory, so a copy out of a directory the browser has
-    // since left does not leave a bar on a same-named row here.
     let local_dir = app.pvc.local_path.to_string_lossy().into_owned();
     let local_items = pvc_pane_items(
         &app.pvc.local,
@@ -1068,9 +1033,6 @@ fn render_pvc_pane(
         .highlight_style(if focused {
             theme::selected_row()
         } else {
-            // The unfocused pane keeps its cursor visible but quiet, so you
-            // can see where a copy would land without it competing for
-            // attention with the pane you are driving.
             Style::default().add_modifier(Modifier::REVERSED)
         })
         .highlight_symbol("▌ ")
@@ -1085,8 +1047,6 @@ fn render_pvc_pane(
     frame.render_stateful_widget(list, area, state);
 }
 
-/// One pane's rows. Sizes are right-aligned against the pane width so both
-/// sides line up as a pair of columns rather than two ragged lists.
 fn pvc_pane_items(
     entries: &[crate::pvcexplore::Entry],
     error: Option<&str>,
@@ -1112,7 +1072,6 @@ fn pvc_pane_items(
             theme::dim(),
         )))];
     }
-    // 2 borders + the 2-cell highlight symbol.
     let inner = usize::from(width).saturating_sub(4);
     let size_width = 8usize;
     let name_width = inner.saturating_sub(size_width + 1).max(4);
@@ -1128,25 +1087,17 @@ fn pvc_pane_items(
                 EntryKind::Link => (e.name.clone(), theme::teal()),
                 EntryKind::File => (e.name.clone(), theme::text()),
             };
-            // Padded by terminal columns, not characters: a CJK filename is
-            // twice as wide as it is long, and `{:<n}` would push the size
-            // column through the pane border.
             let label = clip_to_width(&label, name_width);
             let pad = name_width.saturating_sub(label.width());
             let size = match (e.kind, e.size) {
                 (EntryKind::Dir, _) => String::new(),
                 (_, Some(bytes)) => crate::pvcexplore::human_size(bytes),
-                // Nothing could stat it — not the same as an empty file.
                 (_, None) => "?".to_string(),
             };
             let name = Span::styled(
                 format!("{label}{:pad$}", "", pad = pad),
                 Style::default().fg(color),
             );
-            // A copy of this entry is running: the size is what the bar
-            // measures against, so the bar goes where the size was. Both
-            // halves together are exactly `size_width` columns, so the rows
-            // around it stay aligned.
             match copying.iter().find(|(n, _, _)| *n == e.name) {
                 Some(&(_, done, total)) => {
                     let (fill, track) = crate::pvcexplore::progress_bar(done, total, size_width);
@@ -1165,8 +1116,6 @@ fn pvc_pane_items(
         })
         .collect();
     if truncated {
-        // Not "N more": both panes stop at the cap without counting past it —
-        // the volume side because `head` closes the pipe inside the container.
         items.push(ListItem::new(Line::from(Span::styled(
             format!(
                 "… showing the first {} entries",
@@ -1178,8 +1127,6 @@ fn pvc_pane_items(
     items
 }
 
-/// Session-local timeline: the state changes observed for one object while
-/// sofka has been watching, oldest first.
 pub(super) fn draw_timeline(frame: &mut Frame, app: &mut App, area: Rect) {
     let show_scrollbars = app.scrollbars_visible();
     use crate::timeline::Level;
@@ -1225,7 +1172,6 @@ pub(super) fn draw_timeline(frame: &mut Frame, app: &mut App, area: Rect) {
     );
 }
 
-/// Pulse dashboard: cluster-health tiles.
 pub(super) fn draw_pulse(frame: &mut Frame, app: &App, area: Rect) {
     let p = &app.pulse;
     let rows = Layout::default()

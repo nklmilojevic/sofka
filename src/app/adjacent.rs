@@ -11,7 +11,6 @@ mod children;
 
 type ListCache = HashMap<(GroupVersionResource, String), Vec<DynamicObject>>;
 
-/// The cluster's registry, answering the plan's kind lookups.
 struct ClusterKinds<'a>(&'a crate::k8s::Cluster);
 
 impl Kinds for ClusterKinds<'_> {
@@ -33,23 +32,15 @@ fn kind_ref(k: crate::k8s::Kind) -> KindRef {
 }
 
 impl App {
-    /// `u` / `:adjacent` — list the objects directly connected to the
-    /// selection: its owners, the objects it owns, the objects its spec names,
-    /// and the objects whose specs name it. Gathered off-thread; arrives as
-    /// [`Msg::Adjacent`]. `⏎` lands on one in its regular view.
     pub(super) fn open_adjacent(&mut self) {
         if self.kind.is_none() {
             self.flash_warn("select a resource first");
             return;
         }
-        // Helm rows are synthetic (backed by storage Secrets): nothing in
-        // the API references them, and their references are the chart's.
         if matches!(self.kind_plural.as_str(), "helm" | "helmhistory") {
             self.flash_warn("adjacent is not available for Helm releases");
             return;
         }
-        // A namespace's neighbourhood is everything in it — that's what
-        // `enter` re-scopes to, not a list of one-hop connections.
         if self.kind_plural == "namespaces" {
             self.flash_warn("adjacent is not available for namespaces — enter re-scopes to one");
             return;
@@ -72,7 +63,6 @@ impl App {
         self.spawn_adjacent();
     }
 
-    /// `r` in the adjacent view — gather again for the same object.
     pub(super) fn refresh_adjacent(&mut self) {
         if self.adjacent_source.is_some() {
             self.cancel_children();
@@ -82,12 +72,10 @@ impl App {
         }
     }
 
-    /// Whether a gather is still running (the view says "gathering…").
     pub fn adjacent_pending(&self) -> bool {
         self.adjacent_claim.is_some()
     }
 
-    /// Read the current source before planning its connections.
     fn spawn_adjacent(&mut self) {
         let Some(obj) = self.adjacent_source.clone() else {
             return;
@@ -127,7 +115,6 @@ impl App {
         });
     }
 
-    /// Plan on the UI thread, then read the connected objects in a task.
     pub(super) fn gather_adjacent(&mut self, request: u64, claim: StatusClaim) {
         let Some(obj) = self.adjacent_source.clone() else {
             return;
@@ -153,12 +140,12 @@ impl App {
                 .backward
                 .into_iter()
                 .flat_map(|backward| {
-                    if backward.scope == self.namespace {
+                    if backward.scope.as_deref() == Some(self.namespace.as_str()) {
                         self.watch_namespaces()
                             .into_iter()
                             .map(|scope| {
                                 let mut scoped = backward.clone();
-                                scoped.scope = scope;
+                                scoped.scope = (!scope.is_empty()).then_some(scope);
                                 scoped
                             })
                             .collect::<Vec<_>>()
@@ -215,7 +202,8 @@ impl App {
                 default,
             } in plan.backward
             {
-                for o in cached_list(&mut lists, &client, &from, &scope, &mut warn).await {
+                let scope = scope.as_deref().unwrap_or_default();
+                for o in cached_list(&mut lists, &client, &from, scope, &mut warn).await {
                     if names_source(o, &rule, default.as_ref(), &source, &source_name, source_ns) {
                         items.push(item(Direction::NamedBy, &rule.relation, &from, o.clone()));
                     }
@@ -285,8 +273,6 @@ impl App {
             .cloned()
     }
 
-    /// ⏎ — land on the object in its own kind's view, name-filtered, where
-    /// every action applies to it.
     fn adjacent_goto(&mut self) {
         let Some(it) = self.adjacent_selected() else {
             self.flash_warn("no object selected");
@@ -299,7 +285,6 @@ impl App {
         });
     }
 
-    /// `y` — the row's YAML, already fetched by the gather; `esc` returns here.
     fn adjacent_yaml(&mut self) {
         let Some(it) = self.adjacent_selected() else {
             self.flash_warn("no object selected");
@@ -309,7 +294,6 @@ impl App {
         self.show_yaml(&it.object);
     }
 
-    /// `d` — `kubectl describe` the row; `esc` returns here.
     fn adjacent_describe(&mut self) {
         let Some(it) = self.adjacent_selected() else {
             self.flash_warn("no object selected");
@@ -356,8 +340,6 @@ async fn cached_list<'a>(
     }
 }
 
-/// Read one object by name. A 404 is "not there" (a reference to something
-/// gone), any other failure is recorded in `warn`.
 async fn get_or_warn(
     client: &Client,
     r: &KindRef,

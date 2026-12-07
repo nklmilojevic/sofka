@@ -1,5 +1,3 @@
-//! Popups, modals, pickers, menus, command palette, plugin forms, and drain dialog.
-
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -143,8 +141,6 @@ pub(super) fn draw_namespaces(frame: &mut Frame, app: &mut App, area: Rect) {
             if n == "<all>" {
                 spans.push(Span::styled(n.clone(), Style::default().fg(theme::teal())));
             } else {
-                // Only tag favourites/recents while browsing (the pinned ordering);
-                // a filtered list is ranked by match, so a tag there would mislead.
                 let (tag, color) = if !browsing {
                     ("", theme::text())
                 } else if app.is_favorite_namespace(n) {
@@ -173,7 +169,6 @@ pub(super) fn draw_namespaces(frame: &mut Frame, app: &mut App, area: Rect) {
             Text::from(Line::from(spans))
         })
         .collect();
-    // Show the type-to-filter buffer in the title so it reads like an input.
     let title = if app.ns_filter.is_empty() {
         " Namespaces (★ favorites and recent) ".to_string()
     } else {
@@ -198,7 +193,6 @@ pub(super) fn draw_contexts(frame: &mut Frame, app: &mut App, area: Rect) {
         .iter()
         .map(|c| {
             let marker = if *c == current { "● " } else { "  " };
-            // Fleet membership (`space` toggles) in the bulk-mark style.
             let fleet = if app.is_fleet_context(c) {
                 "✓ "
             } else {
@@ -226,8 +220,6 @@ pub(super) fn draw_contexts(frame: &mut Frame, app: &mut App, area: Rect) {
             Text::from(line)
         })
         .collect();
-    // While typing, show the filter buffer in the title so it reads like an
-    // input.
     let title = if app.ctx_filtering {
         format!(" Contexts · /{}_ ", app.ctx_filter)
     } else if !app.ctx_filter.is_empty() {
@@ -246,9 +238,6 @@ pub(super) fn draw_contexts(frame: &mut Frame, app: &mut App, area: Rect) {
     );
 }
 
-/// Sort-column picker (`S`): the default ordering pinned first, then the
-/// displayed columns in table order (so it doubles as a column reference).
-/// The active sort is marked with its direction arrow in the sorter color.
 pub(super) fn draw_sort_picker(frame: &mut Frame, app: &mut App, area: Rect) {
     let show_scrollbars = app.scrollbars_visible();
     let active = app.sort_column.and_then(|i| {
@@ -273,7 +262,6 @@ pub(super) fn draw_sort_picker(frame: &mut Frame, app: &mut App, area: Rect) {
             }
         })
         .collect();
-    // Show the type-to-filter buffer in the title so it reads like an input.
     let title = if app.sort_picker_filter.is_empty() {
         " Sort by ".to_string()
     } else {
@@ -290,9 +278,6 @@ pub(super) fn draw_sort_picker(frame: &mut Frame, app: &mut App, area: Rect) {
     );
 }
 
-/// Copy-field picker (`Y`): each displayed column of the selected row with
-/// its full value; ⏎ copies the value to the clipboard. Headers are padded
-/// to a common width so the values read as a column.
 pub(super) fn draw_copy_picker(frame: &mut Frame, app: &mut App, area: Rect) {
     let show_scrollbars = app.scrollbars_visible();
     let entries = app.filtered_copy_entries();
@@ -310,7 +295,6 @@ pub(super) fn draw_copy_picker(frame: &mut Frame, app: &mut App, area: Rect) {
             ]))
         })
         .collect();
-    // Show the type-to-filter buffer in the title so it reads like an input.
     let title = if app.copy_picker_filter.is_empty() {
         " Copy ".to_string()
     } else {
@@ -327,9 +311,6 @@ pub(super) fn draw_copy_picker(frame: &mut Frame, app: &mut App, area: Rect) {
     );
 }
 
-/// Flux suspend/resume / CronJob trigger action menu (`t`). Deliberately a
-/// menu rather than a single-key toggle, so acting on a live resource always
-/// takes an explicit, visible choice.
 pub(super) fn draw_flux_menu(frame: &mut Frame, app: &mut App, area: Rect) {
     let show_scrollbars = app.scrollbars_visible();
     let title = if !app.action_menu_selective.is_empty() {
@@ -384,9 +365,6 @@ pub(super) fn draw_flux_menu(frame: &mut Frame, app: &mut App, area: Rect) {
     );
 }
 
-/// Port-forward picker (`f` on a pod/service): lists the object's declared
-/// ports for single-select, plus a "Custom…" entry for manual input. A
-/// mapping whose local port was taken when the picker opened says `in use`.
 pub(super) fn draw_port_forward_picker(frame: &mut Frame, app: &mut App, area: Rect) {
     let show_scrollbars = app.scrollbars_visible();
     let target = app
@@ -425,8 +403,6 @@ pub(super) fn draw_port_forward_picker(frame: &mut Frame, app: &mut App, area: R
     );
 }
 
-/// Pod file-transfer menu (`t` on a pod): download from or upload to the pod
-/// via `kubectl cp`, then two prompts for the source and destination paths.
 pub(super) fn draw_transfer_menu(frame: &mut Frame, app: &mut App, area: Rect) {
     let show_scrollbars = app.scrollbars_visible();
     let target = match &app.transfer_target {
@@ -502,10 +478,6 @@ pub(super) fn draw_snapshots(frame: &mut Frame, app: &mut App, area: Rect) {
     );
 }
 
-/// Color a resource utilization percentage against the configured band: close
-/// to the base (a request or, more importantly, a limit) is dangerous. A
-/// missing base dims to a muted tone so it reads as "not set" rather than
-/// "healthy"; a present percentage below the warning line reads green.
 pub(super) fn util_color(pct: Option<i64>, band: crate::thresholds::Band) -> Color {
     use crate::thresholds::Severity;
     match pct {
@@ -518,9 +490,6 @@ pub(super) fn util_color(pct: Option<i64>, band: crate::thresholds::Band) -> Col
     }
 }
 
-/// Build the `%req/%lim` utilization cell for one resource, plus the color that
-/// reflects the worse (limit-first) utilization. `usage` is `None` when Metrics
-/// Server data is unavailable, in which case percentages cannot be computed.
 pub(super) fn util_cell(
     usage: Option<i64>,
     request: Option<i64>,
@@ -537,8 +506,6 @@ pub(super) fn util_cell(
     (text, util_color(lim_pct.or(req_pct), band))
 }
 
-// Numeric column widths for the container table, shared by the header and the
-// data rows so they line up exactly. `CPU%`/`MEM%` hold a `%req/%lim` pair.
 const C_CPU: usize = 7;
 const C_CPU_PCT: usize = 9;
 const C_MEM: usize = 8;
@@ -1333,8 +1300,6 @@ pub(super) fn draw_plugin_form(frame: &mut Frame, app: &App) {
         Constraint::Length(footer_height),
     ])
     .areas(inner);
-    // Keep the focused field and its wrapped rows visible when the form is
-    // taller than the screen.
     let skip = focus_rows
         .end
         .saturating_sub(usize::from(body.height))
@@ -1383,8 +1348,6 @@ pub(super) fn draw_palette(frame: &mut Frame, app: &mut App, area: Rect) {
         .cmd_suggestions
         .iter()
         .map(|s| match s.kind {
-            // Commands stand out (peach `:name` + a tag) so they read as actions
-            // rather than resource kinds.
             SuggestKind::Command => Text::from(Line::from(vec![
                 Span::styled(format!(":{}", s.label), Style::default().fg(theme::peach())),
                 Span::styled("  cmd", theme::dim()),
@@ -1393,8 +1356,6 @@ pub(super) fn draw_palette(frame: &mut Frame, app: &mut App, area: Rect) {
                 s.label.clone(),
                 Style::default().fg(theme::text()),
             )),
-            // Argument completions echo the header colors (namespace green,
-            // context mauve) with a tag, so they read as an argument choice.
             SuggestKind::Namespace => Text::from(Line::from(vec![
                 Span::styled(s.label.clone(), Style::default().fg(theme::green())),
                 Span::styled("  ns", theme::dim()),
@@ -1415,7 +1376,6 @@ pub(super) fn draw_palette(frame: &mut Frame, app: &mut App, area: Rect) {
                 Span::styled(s.label.clone(), Style::default().fg(theme::sky())),
                 Span::styled("  preview", theme::dim()),
             ])),
-            // Saved bookmarks read as a distinct, high-value jump (a ★ tag).
             SuggestKind::Bookmark => Text::from(Line::from(vec![
                 Span::styled(
                     format!("★ {}", s.label),
@@ -1453,9 +1413,9 @@ pub(super) fn draw_palette(frame: &mut Frame, app: &mut App, area: Rect) {
     );
 }
 
-/// Clear a popup region before drawing on top of it. `Clear` resets the cells
-/// to the terminal default; with the skin background enabled that would punch a
-/// transparent hole through the fill, so repaint `base` over the cleared cells.
+// Clear a popup region before drawing on top of it. `Clear` resets the cells
+// to the terminal default; with the skin background enabled that would punch a
+// transparent hole through the fill, so repaint `base` over the cleared cells.
 pub(super) fn clear_region(frame: &mut Frame, area: Rect) {
     frame.render_widget(Clear, area);
     if let Some(bg) = theme::background() {
@@ -1541,7 +1501,6 @@ where
             .len()
             .min(usize::from(inner.height.saturating_sub(1))) as u16;
         frame.render_widget(Paragraph::new(heading), Rect { height, ..inner });
-        // Keep one item per selection, including items with multiple rows.
         let list_area = Rect {
             y: inner.y + height,
             height: inner.height.saturating_sub(height),
@@ -1580,8 +1539,6 @@ where
     }
 }
 
-/// How many items starting at `offset` fit in `rows`, so a page move skips
-/// what is on screen even when items wrap onto several rows.
 fn visible_items(heights: &[usize], offset: usize, rows: usize) -> usize {
     let mut used = 0;
     let fit = heights
@@ -1618,10 +1575,6 @@ pub(super) fn render_framed_list<'a, T>(
     );
 }
 
-/// [`render_framed_list`] with the scrollbar measured from `heights`, the full
-/// row count of each item, plus `skip` rows already scrolled inside the item at
-/// the top. A findings view shortens a tall finding to the rows on screen, so
-/// the items alone would hide how much of it is left.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_framed_list_rows<'a, T>(
     frame: &mut Frame,
@@ -1661,8 +1614,6 @@ pub(super) fn render_framed_list_rows<'a, T>(
     );
 }
 
-/// Center a fixed-size rectangle within `r`, clamped to `r`'s bounds. Used by
-/// popups that size themselves to their content rather than a percentage.
 pub(super) fn centered_rect_exact(width: u16, height: u16, r: Rect) -> Rect {
     let width = width.min(r.width);
     let height = height.min(r.height);

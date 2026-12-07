@@ -1,16 +1,16 @@
-//! Decoding of Helm release storage `Secret`s.
-//!
-//! Helm (the package manager, not Flux's `HelmRelease` CRD) stores each
-//! release revision as a `Secret` named `sh.helm.release.v1.<release>.v<rev>`
-//! with `type: helm.sh/release.v1` and labels `owner=helm`, `name=<release>`,
-//! `version=<revision>`, `status=<status>`. `data.release` is the release
-//! JSON, base64-encoded and gzip-compressed by Helm itself, then base64
-//! re-encoded by Kubernetes' own wire JSON for `Secret.data` bytes — so
-//! decoding needs base64 twice, then gunzip, then JSON
-//! (see helm/helm `pkg/storage/driver/util.go`).
-//!
-//! Only the Secret storage driver is supported (Helm's default; the
-//! ConfigMap driver is out of scope).
+// Decoding of Helm release storage `Secret`s.
+//
+// Helm (the package manager, not Flux's `HelmRelease` CRD) stores each
+// release revision as a `Secret` named `sh.helm.release.v1.<release>.v<rev>`
+// with `type: helm.sh/release.v1` and labels `owner=helm`, `name=<release>`,
+// `version=<revision>`, `status=<status>`. `data.release` is the release
+// JSON, base64-encoded and gzip-compressed by Helm itself, then base64
+// re-encoded by Kubernetes' own wire JSON for `Secret.data` bytes — so
+// decoding needs base64 twice, then gunzip, then JSON
+// (see helm/helm `pkg/storage/driver/util.go`).
+//
+// Only the Secret storage driver is supported (Helm's default; the
+// ConfigMap driver is out of scope).
 
 use std::io::Read;
 
@@ -20,14 +20,14 @@ use kube::core::DynamicObject;
 use serde::Deserialize;
 use serde_json::Value;
 
-/// The base64 engine for release payloads.
-///
-/// Helm double-encodes the payload, so one decode runs base64 twice over the
-/// whole body — the only place base64 is on a hot path here rather than reading
-/// a short annotation. The SIMD engine detects the instruction set once, on
-/// first use, and produces byte-identical output to the scalar one for the same
-/// alphabet; it exists only for the architectures sofka ships binaries for, so
-/// everything else keeps the scalar engine.
+// The base64 engine for release payloads.
+//
+// Helm double-encodes the payload, so one decode runs base64 twice over the
+// whole body — the only place base64 is on a hot path here rather than reading
+// a short annotation. The SIMD engine detects the instruction set once, on
+// first use, and produces byte-identical output to the scalar one for the same
+// alphabet; it exists only for the architectures sofka ships binaries for, so
+// everything else keeps the scalar engine.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 static BASE64: std::sync::LazyLock<base64::engine::Simd> =
     std::sync::LazyLock::new(|| base64::engine::Simd::standard(Default::default()));
@@ -35,9 +35,6 @@ static BASE64: std::sync::LazyLock<base64::engine::Simd> =
 static BASE64: std::sync::LazyLock<base64::engine::general_purpose::GeneralPurpose> =
     std::sync::LazyLock::new(|| base64::engine::general_purpose::STANDARD);
 
-/// A decoded Helm release revision. The k8s namespace is deliberately not
-/// carried here — callers already have the storage Secret's own namespace,
-/// which is the trustworthy source (not whatever the embedded JSON claims).
 pub struct Release {
     pub name: String,
     pub revision: i64,
@@ -46,28 +43,18 @@ pub struct Release {
     pub chart_version: String,
     pub app_version: String,
     pub description: String,
-    /// `info.last_deployed` as a unix timestamp, when parseable.
     pub last_deployed_secs: Option<i64>,
     pub notes: String,
-    /// User-supplied value overrides (`helm install/upgrade -f`/`--set`) —
-    /// the "values" k9s' History-view Enter shows. The chart's own default
-    /// `values.yaml` ("all values") isn't surfaced; see the plan's explicit
-    /// scope note.
     pub config: Value,
     pub manifest: String,
 }
 
-/// The fields the release *list* renders. Deliberately excludes `manifest`
-/// and `config`: those are the bulk of a release payload (a rendered manifest
-/// runs to hundreds of KB) and no column reads them, so the list's parse walks
-/// past them instead of allocating a `String` and a `Value` DOM per row.
 pub struct Summary {
     pub status: String,
     pub chart_name: String,
     pub chart_version: String,
     pub app_version: String,
     pub description: String,
-    /// `info.last_deployed` as a unix timestamp, when parseable.
     pub last_deployed_secs: Option<i64>,
 }
 
@@ -115,7 +102,6 @@ struct RawMetadata {
     app_version: String,
 }
 
-/// [`RawRelease`] minus the two heavy payloads, and minus `info.notes`.
 #[derive(Deserialize, Default)]
 struct RawSummary {
     #[serde(default)]
@@ -134,17 +120,11 @@ struct RawInfoSummary {
     status: String,
 }
 
-/// The serde step of [`decode`] in isolation, so a benchmark can price the
-/// JSON parse against the base64 + gunzip in front of it. Deserializes into
-/// the same typed struct the real path uses — a `Value` DOM parse would
-/// overstate the parse share.
 #[cfg(feature = "bench")]
 pub fn parse_release_json(json: &[u8]) -> bool {
     serde_json::from_slice::<RawRelease>(json).is_ok()
 }
 
-/// The release payload as JSON: `data.release` is base64 twice over, then
-/// gzipped. Shared by [`decode`] and [`decode_summary`].
 fn release_json(secret: &DynamicObject) -> Option<Vec<u8>> {
     #[cfg(test)]
     RELEASE_DECODES.with(|count| count.set(count.get() + 1));
@@ -167,18 +147,17 @@ pub(crate) fn release_decode_count() -> usize {
     RELEASE_DECODES.with(std::cell::Cell::get)
 }
 
-/// Capacity to give the gunzip buffer, from gzip's ISIZE trailer — the
-/// uncompressed length mod 2^32 in the last four bytes. A release manifest
-/// inflates several times over, so growing from empty re-allocates and copies
-/// the whole payload repeatedly.
-///
-/// ISIZE comes off the cluster and is not trusted: it is a hint a corrupt or
-/// hostile Secret could set to 4 GiB. Clamped to what this input could
-/// plausibly inflate to, so a wrong value costs a resize, never a reservation
-/// the payload cannot fill. Deflate's ceiling is about 1032:1; the absolute cap
-/// is well above any real release and keeps the product in range.
+// Capacity to give the gunzip buffer, from gzip's ISIZE trailer — the
+// uncompressed length mod 2^32 in the last four bytes. A release manifest
+// inflates several times over, so growing from empty re-allocates and copies
+// the whole payload repeatedly.
+//
+// ISIZE comes off the cluster and is not trusted: it is a hint a corrupt or
+// hostile Secret could set to 4 GiB. Clamped to what this input could
+// plausibly inflate to, so a wrong value costs a resize, never a reservation
+// the payload cannot fill. Deflate's ceiling is about 1032:1; the absolute cap
+// is well above any real release and keeps the product in range.
 fn inflated_hint(gzipped: &[u8]) -> usize {
-    /// Refuse to reserve more than this up front, however large ISIZE claims.
     const MAX_HINT: usize = 64 << 20;
 
     let Some(trailer) = gzipped.last_chunk::<4>() else {
@@ -194,10 +173,6 @@ fn last_deployed_secs(raw: Option<&str>) -> Option<i64> {
         .map(|ts| ts.as_second())
 }
 
-/// Like [`decode`], but only the columns the release list shows. Half of a
-/// decode is the JSON parse, and most of that is the `manifest` string and the
-/// `config` DOM — neither of which the list reads. Use [`decode`] wherever
-/// they are.
 pub fn decode_summary(secret: &DynamicObject) -> Option<Summary> {
     let json = release_json(secret)?;
     let raw: RawSummary = serde_json::from_slice(&json).ok()?;
@@ -211,10 +186,6 @@ pub fn decode_summary(secret: &DynamicObject) -> Option<Summary> {
     })
 }
 
-/// Decode a release Secret into its `Release`. `None` if the secret doesn't
-/// carry a `data.release` payload or it can't be decoded (corrupt, unknown
-/// format, or not a Helm release secret at all) — callers treat that as
-/// "unrenderable", not a crash.
 pub fn decode(secret: &DynamicObject) -> Option<Release> {
     let json = release_json(secret)?;
     let raw: RawRelease = serde_json::from_slice(&json).ok()?;
@@ -235,7 +206,6 @@ pub fn decode(secret: &DynamicObject) -> Option<Release> {
     })
 }
 
-/// The release name from the secret's `name` label — cheap, no decode needed.
 pub fn release_name(secret: &DynamicObject) -> Option<&str> {
     secret
         .metadata
@@ -245,11 +215,11 @@ pub fn release_name(secret: &DynamicObject) -> Option<&str> {
         .map(String::as_str)
 }
 
-/// Where helm-controller stores a Flux `HelmRelease`'s underlying Helm
-/// release: `(release name, storage namespace)`. The release name is
-/// `spec.releaseName`, defaulting to helm-controller's own composition
-/// `[<targetNamespace>-]<name>`; storage is `spec.storageNamespace`,
-/// defaulting to the object's namespace.
+// Where helm-controller stores a Flux `HelmRelease`'s underlying Helm
+// release: `(release name, storage namespace)`. The release name is
+// `spec.releaseName`, defaulting to helm-controller's own composition
+// `[<targetNamespace>-]<name>`; storage is `spec.storageNamespace`,
+// defaulting to the object's namespace.
 pub fn helmrelease_storage(obj: &DynamicObject) -> (String, String) {
     let name = obj.metadata.name.clone().unwrap_or_default();
     let field = |p: &str| obj.data.pointer(p).and_then(Value::as_str);
@@ -266,9 +236,6 @@ pub fn helmrelease_storage(obj: &DynamicObject) -> (String, String) {
     (release, ns)
 }
 
-/// The revision number from the secret's `version` label — cheap, no decode
-/// needed. Used to pick the latest revision per release without decoding
-/// every revision's payload.
 pub fn revision(secret: &DynamicObject) -> Option<i64> {
     secret
         .metadata
@@ -314,8 +281,6 @@ mod tests {
         serde_json::from_value(data).unwrap()
     }
 
-    /// The SIMD engine must decode byte-for-byte what the scalar one did,
-    /// including the padding and rejection behaviour of a malformed payload.
     #[test]
     fn simd_and_scalar_base64_agree() {
         let scalar = base64::engine::general_purpose::STANDARD;
@@ -325,7 +290,6 @@ mod tests {
             assert_eq!(BASE64.encode(&raw), encoded, "encode len {len}");
             assert_eq!(BASE64.decode(&encoded).unwrap(), raw, "decode len {len}");
         }
-        // Both reject the same malformed input.
         for bad in ["!!!!", "aGVsbG8", "a", "====", "aGVs bG8="] {
             assert_eq!(
                 BASE64.decode(bad).is_err(),
@@ -335,7 +299,6 @@ mod tests {
         }
     }
 
-    /// Escapes and multibyte text have to survive the decode intact.
     #[test]
     fn escaped_and_multibyte_payloads_decode_intact() {
         let secret = fixture_secret(
@@ -355,7 +318,6 @@ mod tests {
         assert_eq!(release.notes, "café — done\nsecond line");
     }
 
-    /// A payload that is not JSON at all is unrenderable, not a panic.
     #[test]
     fn a_corrupt_payload_decodes_to_none() {
         let secret = fixture_secret("{not json at all");
@@ -363,7 +325,6 @@ mod tests {
         assert!(decode_summary(&secret).is_none());
     }
 
-    /// `decode` and `decode_summary` read the same payload and must agree.
     #[test]
     fn decode_and_summary_agree_on_the_same_secret() {
         let secret = fixture_secret(
@@ -384,7 +345,6 @@ mod tests {
         assert_eq!(full.app_version, summary.app_version);
         assert_eq!(full.description, summary.description);
         assert_eq!(full.last_deployed_secs, summary.last_deployed_secs);
-        // Re-decoding the same secret is stable.
         assert_eq!(decode(&secret).unwrap().notes, full.notes);
     }
 
@@ -400,7 +360,6 @@ mod tests {
 
     #[test]
     fn inflated_hint_clamps_a_lying_trailer_to_what_deflate_could_produce() {
-        // A hostile Secret claiming 4 GiB - 1 from a handful of bytes.
         let mut gzipped = vec![0u8; 16];
         gzipped.extend_from_slice(&u32::MAX.to_le_bytes());
 
@@ -415,8 +374,6 @@ mod tests {
 
     #[test]
     fn a_release_that_inflates_past_the_hint_still_decodes() {
-        // Highly compressible: the true inflated size far exceeds any hint
-        // derived from the compressed bytes, so `read_to_end` must still grow.
         let notes = "n".repeat(400_000);
         let secret = fixture_secret(&format!(
             r#"{{"name":"big","version":1,"info":{{"status":"deployed","notes":"{notes}"}}}}"#
@@ -468,9 +425,6 @@ mod tests {
         assert_eq!(revision(&secret), Some(2));
     }
 
-    /// `decode_summary` skips `manifest`/`config`/`notes` for speed, so the
-    /// fields it does return must still agree with the full decode — a
-    /// divergence here would show up as wrong cells in the release list.
     #[test]
     fn summary_decode_agrees_with_the_full_decode() {
         let secret = fixture_secret(

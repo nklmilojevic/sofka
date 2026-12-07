@@ -357,8 +357,6 @@ async fn gitops_on_a_terraform_follows_its_own_source_and_terraform_dependencies
             None => "Terraform/vpc — Flux Terraform".to_string(),
         };
         assert_eq!(texts[0], headline, "{texts:?}");
-        // The headline follows the Terraform waiting for approval, not its
-        // healthy owner.
         assert_eq!(app.gitops_items[0].level, crate::explain::Level::Warn);
         if let Some(kind) = owner {
             let owner_line = format!("{kind}/apps");

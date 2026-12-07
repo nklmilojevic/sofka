@@ -1,27 +1,12 @@
 use super::*;
 
-/// Longest note kept, so a pasted paragraph can't push the change itself out
-/// of the 300-character delivered message.
 const NOTE_MAX: usize = 80;
 
-/// Cap on concurrent notifier subprocesses so a burst or hung notifier script
-/// cannot spawn unbounded background processes.
 pub(super) const NOTIFY_MAX_CONCURRENT: usize = 4;
 
-/// Ceiling on how long one notifier subprocess may run before being killed.
 const NOTIFY_CMD_TIMEOUT: Duration = Duration::from_secs(15);
 
 impl App {
-    /// `:notify` — toggle a watch-notification on the selected object. While
-    /// active, every state change the watch sees for it (the same transitions
-    /// the timeline records: rollout progress, readiness, phase, restarts,
-    /// waiting reasons, conditions) flashes, rings the terminal bell, and
-    /// emits a desktop notification (`[notify]`). Each notify is its own bounded
-    /// single-object watch, so it keeps firing no matter which view is open,
-    /// until toggled off, the context changes, or the session ends. Nothing
-    /// touches disk. A non-empty `note` is prepended to the watch's messages;
-    /// on an already watched object it replaces the note instead of toggling
-    /// the watch off.
     pub(super) fn toggle_notify(&mut self, note: &str) {
         let note = crate::text::ellipsize(note.trim(), NOTE_MAX);
         let note = note.as_str();
@@ -80,8 +65,6 @@ impl App {
                 .fields(&format!("metadata.name={name}"));
             let mut stream = watcher(api, cfg).boxed();
             let mut prev: Option<DynamicObject> = None;
-            // The initial list describes the state the user just looked at —
-            // only changes after that are news.
             let mut synced = false;
             while let Some(event) = stream.next().await {
                 match event {
@@ -151,8 +134,6 @@ impl App {
         self.flash_err = false;
     }
 
-    /// Stop watches tied to the old cluster and invalidate anything they
-    /// already queued before their cancellation completed.
     pub(super) fn stop_notifications(&mut self) {
         self.notify_epoch += 1;
         for (_, task) in self.notify_tasks.drain() {
@@ -162,10 +143,10 @@ impl App {
         self.pending_notify.clear();
     }
 
-    /// The message the main loop should deliver (bell, escape sequence,
-    /// notifier subprocess), if any arrived since the last frame. Multiple
-    /// pending notifications join into one message — one delivery per frame,
-    /// bounded, so bursts survive sink rate limiting.
+    // The message the main loop should deliver (bell, escape sequence,
+    // notifier subprocess), if any arrived since the last frame. Multiple
+    // pending notifications join into one message — one delivery per frame,
+    // bounded, so bursts survive sink rate limiting.
     pub fn take_notification(&mut self) -> Option<String> {
         if self.pending_notify.is_empty() {
             return None;
@@ -175,11 +156,11 @@ impl App {
         Some(crate::text::ellipsize(&text, 300))
     }
 
-    /// Deliver one `:notify` event through the notifier subprocess, when one
-    /// applies (`[notify] command`, or the herdr auto-detection) — the route
-    /// that survives terminal multiplexers, which swallow pane escape
-    /// sequences. Fire-and-forget with nulled stdio; a notifier that can't
-    /// even start is worth one warning, not a broken TUI.
+    // Deliver one `:notify` event through the notifier subprocess, when one
+    // applies (`[notify] command`, or the herdr auto-detection) — the route
+    // that survives terminal multiplexers, which swallow pane escape
+    // sequences. Fire-and-forget with nulled stdio; a notifier that can't
+    // even start is worth one warning, not a broken TUI.
     pub fn run_notify_command(&mut self, text: &str) {
         let Some(argv) = notification_command(&self.notify_cfg, in_herdr_pane(), text) else {
             return;
@@ -219,19 +200,19 @@ impl App {
     }
 }
 
-/// Whether this process runs inside a herdr pane (herdr exports its socket
-/// path into every pane's environment). Always false under test, so a suite
-/// run inside a herdr pane doesn't pop real toasts.
+// Whether this process runs inside a herdr pane (herdr exports its socket
+// path into every pane's environment). Always false under test, so a suite
+// run inside a herdr pane doesn't pop real toasts.
 fn in_herdr_pane() -> bool {
     !cfg!(test) && std::env::var_os("HERDR_SOCKET_PATH").is_some()
 }
 
-/// The notifier argv for one notification, if any applies. An explicit
-/// `[notify] command` wins: `$MESSAGE` substitutes as whole arguments (never
-/// spliced into a shell string), and with no placeholder the message is
-/// appended. With no command configured, a herdr pane auto-routes through
-/// `herdr notification show`, which delivers via herdr's own `ui.toast`
-/// setting — pane escape sequences would be swallowed there anyway.
+// The notifier argv for one notification, if any applies. An explicit
+// `[notify] command` wins: `$MESSAGE` substitutes as whole arguments (never
+// spliced into a shell string), and with no placeholder the message is
+// appended. With no command configured, a herdr pane auto-routes through
+// `herdr notification show`, which delivers via herdr's own `ui.toast`
+// setting — pane escape sequences would be swallowed there anyway.
 pub fn notification_command(
     cfg: &crate::config::NotifyConfig,
     in_herdr: bool,
@@ -268,19 +249,6 @@ pub fn notification_command(
     None
 }
 
-/// The terminal escape sequences that deliver one `:notify` event, per the
-/// `[notify]` config: an optional BEL, then the chosen desktop-notification
-/// protocol(s). Control characters are stripped so object content can't
-/// smuggle sequences; BEL-terminated OSC matches every terminal's documented
-/// examples.
-///
-/// - `osc9` — iTerm2-style, body only: iTerm2, Ghostty, kitty, WezTerm,
-///   foot, Windows Terminal.
-/// - `osc777` — rxvt-style `notify;title;body`: Ghostty (which recommends
-///   it), kitty, WezTerm, foot, urxvt.
-///
-/// An unknown `desktop` value behaves as the default `osc777` (it warned at
-/// config load).
 pub fn notification_sequence(text: &str, cfg: &crate::config::NotifyConfig) -> String {
     let clean: String = text.chars().filter(|c| !c.is_control()).collect();
     let mut seq = String::new();

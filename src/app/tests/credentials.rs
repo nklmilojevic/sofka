@@ -3,14 +3,12 @@ use crate::k8s::ExecClient;
 use k8s_openapi::jiff::SignedDuration;
 use std::sync::LazyLock;
 
-/// When the installed certificate expired.
 fn expiry() -> Timestamp {
     static EXPIRY: LazyLock<Timestamp> =
         LazyLock::new(|| Timestamp::now() - SignedDuration::from_hours(1));
     *EXPIRY
 }
 
-/// The expiry of a freshly issued certificate.
 pub(super) fn fresh() -> Timestamp {
     Timestamp::now() + SignedDuration::from_hours(2)
 }
@@ -33,8 +31,6 @@ fn token_client() -> kube::Client {
     kube::Client::try_from(config).unwrap()
 }
 
-/// A pod view whose client holds an exec certificate that expires at
-/// [`expiry`], issued by a plugin that now fails as an expired login does.
 fn app_with_exec_certificate() -> (App, Receiver<Msg>) {
     app_with_exec_certificate_until(expiry())
 }
@@ -45,8 +41,6 @@ fn app_with_exec_certificate_until(valid_until: Timestamp) -> (App, Receiver<Msg
     (app, rx)
 }
 
-/// Connect `app` through an exec plugin whose certificate expires at
-/// `valid_until`, and which now fails as an expired login does.
 pub(super) fn give_exec_certificate(app: &mut App, valid_until: Timestamp) {
     app.cluster.client = client_until(valid_until);
     let mut config = kube::Config::new("https://127.0.0.1:6443".parse().unwrap());
@@ -97,7 +91,6 @@ fn renewed_token(app: &App) -> Msg {
     }
 }
 
-/// The plugin runs and fails, as with an expired login.
 pub(super) async fn fail_renewal(app: &mut App, rx: &mut Receiver<Msg>, at: Timestamp) {
     app.renew_credentials_at(at);
     assert!(app.credential_attempt.is_some());
@@ -110,7 +103,6 @@ pub(super) async fn fail_renewal(app: &mut App, rx: &mut Receiver<Msg>, at: Time
     );
 }
 
-/// A watch error the API server answered, such as a forbidden resource.
 fn answered(app: &mut App, error: &str) {
     app.handle_msg(Msg::WatchError {
         generation: app.generation,
@@ -119,7 +111,6 @@ fn answered(app: &mut App, error: &str) {
     });
 }
 
-/// A watch request that got no answer, as through an outage.
 fn unanswered(app: &mut App, error: &str) {
     app.handle_msg(Msg::WatchError {
         generation: app.generation,
@@ -128,7 +119,6 @@ fn unanswered(app: &mut App, error: &str) {
     });
 }
 
-/// A watch error the server's refusal of the credentials caused.
 fn refused(app: &mut App, error: &str) {
     app.handle_msg(Msg::WatchError {
         generation: app.generation,
@@ -143,7 +133,6 @@ fn recovered(app: &mut App) {
     });
 }
 
-/// Switch to `name`, landing a client whose certificate expires at `expiry`.
 fn switch_to(app: &mut App, name: &str, expiry: Timestamp) {
     palette(app, &format!("ctx {name}"));
     let mut cluster = Cluster::fake();
@@ -240,8 +229,6 @@ async fn a_failed_renewal_explains_refused_requests_and_retries_later() {
         app.flash
     );
 
-    // With the certificate expired, a refusal or a request that got no
-    // answer keeps its own text and carries the renewal failure after it.
     for failure in [WatchFailure::CredentialsRefused, WatchFailure::NoResponse] {
         app.handle_msg(Msg::WatchError {
             generation: app.generation,
@@ -256,7 +243,6 @@ async fn a_failed_renewal_explains_refused_requests_and_retries_later() {
         );
         assert!(app.flash.contains(LOGIN), "{failure:?}: {}", app.flash);
     }
-    // A missing permission is the API server's answer, not the credentials.
     answered(&mut app, "ApiError: pods is forbidden: Forbidden");
     assert_eq!(
         app.flash,
@@ -350,8 +336,6 @@ async fn a_renewal_for_a_replaced_client_is_dropped() {
     app.renew_credentials_at(expiry());
     let msg = renewed(&app, fresh(), RENEWED);
     app.all_contexts = vec!["test".into(), "west".into()];
-    // Back on the same context, with a client whose certificate expires at
-    // the same time as the one the renewal was for.
     switch_to(&mut app, "west", expiry());
     switch_to(&mut app, "test", expiry());
     assert!(app.credential_attempt.is_none());
@@ -379,13 +363,11 @@ async fn refused_credentials_renew_a_certificate_before_its_expiry() {
     app.renew_credentials_at(now);
     assert!(app.credential_attempt.is_none());
 
-    // An outage or a forbidden resource is not the credentials' fault.
     unanswered(&mut app, SEND_REQUEST);
     answered(&mut app, "ApiError: pods is forbidden: Forbidden");
     app.renew_credentials_at(now);
     assert!(app.credential_attempt.is_none());
 
-    // A TLS alert against the certificate, or an Unauthorized response.
     refused(&mut app, SEND_REQUEST);
     app.renew_credentials_at(now);
     assert!(app.credential_attempt.is_some());
@@ -398,7 +380,6 @@ async fn refused_credentials_retry_on_the_timer_until_the_watch_recovers() {
     refused(&mut app, SEND_REQUEST);
     fail_renewal(&mut app, &mut rx, now).await;
 
-    // No further watch error is needed: the watch backs off between them.
     let after = Instant::now();
     app.renew_credentials_with(
         now + SignedDuration::from_secs(10),

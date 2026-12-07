@@ -1,5 +1,3 @@
-//! Live preview split pane rendered alongside the main resource table.
-
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -13,14 +11,12 @@ use super::draw_border_scrollbar;
 use super::logs::visible_wrapped_rows;
 use super::table::draw_table;
 use crate::app::App;
-use crate::app::preview::PreviewBody;
+use crate::app::preview::{EventRowKind, PreviewBody};
 use crate::config::{PREVIEW_PERCENT_MAX, PREVIEW_PERCENT_MIN, PreviewLayout, PreviewMode};
 use crate::explain::Level;
 use crate::text::ellipsize;
 use crate::theme;
 
-/// Render the resource table, splitting the area with the live preview pane
-/// when preview is enabled and the terminal meets `min_width`.
 pub(super) fn draw_table_with_preview(frame: &mut Frame, app: &mut App, area: Rect) {
     let visible = app.sync_preview_visibility(frame.area().width);
     let geometry_ok = match app.preview.layout {
@@ -143,12 +139,12 @@ fn draw_preview(frame: &mut Frame, app: &mut App, area: Rect) {
             let clean = strip_ansi_if_present(raw);
             match &app.preview.body {
                 PreviewBody::Yaml | PreviewBody::Describe => Line::from(highlight_yaml(&clean)),
-                PreviewBody::Events(normals) => {
+                PreviewBody::Events(kinds) => {
                     let style = if i == 0 || clean.starts_with('(') {
                         theme::dim()
                     } else if clean.starts_with("error:") {
                         Style::default().fg(theme::red())
-                    } else if normals.get(i) == Some(&false) {
+                    } else if kinds.get(i) == Some(&EventRowKind::Warning) {
                         Style::default().fg(theme::peach())
                     } else {
                         Style::default().fg(theme::text())

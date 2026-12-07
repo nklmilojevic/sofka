@@ -26,7 +26,6 @@ impl PluginActivity {
     }
 }
 
-/// The input form for a plugin command started without arguments.
 pub(crate) struct PluginForm {
     pub plugin: crate::config::Plugin,
     pub fields: Vec<PluginFormField>,
@@ -61,7 +60,6 @@ impl PluginForm {
         &self.plugin.inputs[&self.fields[field].name]
     }
 
-    /// The values a field cycles through, or `None` for a typed field.
     pub fn options(&self, field: usize) -> Option<Vec<String>> {
         let spec = self.spec(field);
         if !spec.choices.is_empty() {
@@ -88,13 +86,11 @@ impl PluginForm {
         field.error = None;
     }
 
-    /// Validate every field, recording each error on its field.
     fn values(&mut self) -> Option<std::collections::BTreeMap<String, String>> {
         let mut values = std::collections::BTreeMap::new();
         for i in 0..self.fields.len() {
             let spec = self.spec(i);
             let value = &self.fields[i].value;
-            // An empty field for an input without a default is still missing.
             let error = if value.is_empty() && spec.default.is_none() {
                 Some("required".into())
             } else {
@@ -165,11 +161,6 @@ impl App {
         }
     }
 
-    /// Run a config-defined plugin bound to `c` if it applies to the current
-    /// kind. Blocked in read-only mode: plugins shell out to arbitrary
-    /// commands, so we can't know they won't mutate the cluster. Returns
-    /// whether a plugin matched (so the caller can stop treating the event as
-    /// an unhandled key).
     pub(super) fn try_plugin_key(&mut self, key: KeyEvent) -> bool {
         let Some(plugin) = self
             .plugins
@@ -186,10 +177,7 @@ impl App {
         true
     }
 
-    /// Resolve placeholders, then run the plugin — after a confirmation prompt
-    /// when it's marked `confirm`/`dangerous`.
     pub(super) fn run_plugin(&mut self, plugin: crate::config::Plugin, arguments: &str) {
-        // `:ns-resources` and `:api-resources` rows are kinds, not objects a plugin could act on.
         if self.ns_resources_active() && plugin.target.as_deref() != Some("context") {
             self.flash_warn(&format!(
                 "plugin '{}' acts on objects; ns-resources rows are kinds",
@@ -208,8 +196,6 @@ impl App {
             self.flash_warn(&e);
             return;
         }
-        // A mutating plugin (the default) is blocked in read-only mode; one
-        // explicitly declared read-only stays available.
         if (plugin.mutating.unwrap_or(true) || plugin.network_load) && self.readonly {
             let reason = if plugin.network_load {
                 "generates network load"
@@ -240,7 +226,6 @@ impl App {
         self.start_plugin(plugin, inputs);
     }
 
-    /// Run a plugin with validated input values.
     fn start_plugin(
         &mut self,
         plugin: crate::config::Plugin,
@@ -272,7 +257,6 @@ impl App {
             .unwrap_or(30)
             .max(1) as u64;
 
-        // Marked rows drive a bulk run; otherwise the single selection.
         let targets = if plugin.target.as_deref() == Some("context") {
             if self.namespace_is_pattern() {
                 self.flash_warn("select one namespace or all namespaces for a context plugin");
@@ -286,8 +270,6 @@ impl App {
             self.flash_warn("no selection for plugin");
             return;
         }
-        // An interactive terminal command can't compose over a marked set:
-        // refuse rather than surprise the user by running on just one row.
         if mode == PluginMode::Terminal && targets.len() > 1 {
             self.flash_warn(&format!(
                 "'{}': a marked set needs output = popup or background",
@@ -308,9 +290,6 @@ impl App {
             .map(|k| (k.ar.group.clone(), k.ar.version.clone(), k.ar.kind.clone()))
             .unwrap_or_default();
 
-        // One (label, argv) job per target. Placeholders are substituted as
-        // whole arguments — never spliced into a shell string. `$NAMESPACE`
-        // before `$NS`/`$NAME` so the longer token wins.
         let remote = if let Some(port) = &plugin.port_forward {
             match crate::plugins::input_arg(port, &inputs).parse::<u16>() {
                 Ok(n) if n > 0 => Some(n),
@@ -330,7 +309,6 @@ impl App {
             .iter()
             .map(|(name, ns)| {
                 let subst = |s: &str| {
-                    // Inputs are literal argv values, never re-expanded as context placeholders.
                     if s.starts_with("${input.") {
                         return crate::plugins::input_arg(s, &inputs);
                     }
@@ -534,7 +512,6 @@ impl App {
         );
     }
 
-    /// Dispatch resolved plugin jobs (one per target) by output mode.
     pub(super) fn launch_plugin(
         &mut self,
         jobs: Vec<crate::plugins::Job>,
@@ -556,7 +533,6 @@ impl App {
         );
         match mode {
             PluginMode::Terminal => {
-                // Terminal runs are single (enforced in run_plugin).
                 let argv = jobs
                     .into_iter()
                     .next()
@@ -586,11 +562,6 @@ impl App {
         }
     }
 
-    /// Run every job off-thread with a per-job timeout, bounded output capture,
-    /// and bounded concurrency, then report back via [`Msg`]. A hung command
-    /// can't freeze the UI — the timeout aborts it — and the aggregated result
-    /// is generation-gated like every other stream. For a bulk run this is
-    /// where partial failures are counted.
     fn spawn_plugin(
         &mut self,
         jobs: Vec<crate::plugins::Job>,
@@ -622,7 +593,6 @@ impl App {
         };
         self.plugin_task = Some(crate::plugins::Task(tokio::spawn(async move {
             let dur = Duration::from_secs(timeout);
-            // Bounded concurrency, results in the marked order.
             let total = jobs.len();
             let mut results =
                 futures_util::stream::iter(jobs.into_iter().enumerate().map(|(id, job)| {
@@ -712,7 +682,6 @@ impl App {
                     ..result
                 };
                 self.mode = Mode::Detail;
-                // Opening the retained document is not navigation cancellation.
                 self.plugin_run = self.plugin_run.wrapping_add(1);
             } else {
                 activity.visible = true;
@@ -805,13 +774,9 @@ impl App {
     }
 }
 
-/// Bound the number of captured output lines and total bytes from a
-/// popup/background plugin, so a chatty command can't balloon memory or the
-/// redraw. Mirrors the log view's tail-buffer discipline.
 const PLUGIN_MAX_LINES: usize = 5_000;
-const PLUGIN_MAX_BYTES: usize = 1 << 20; // 1 MiB
+const PLUGIN_MAX_BYTES: usize = 1 << 20;
 
-/// A short, single-line preview of an argv for the confirmation dialog.
 fn truncate_cmd(argv: &[String]) -> String {
     let joined = argv.join(" ");
     if joined.chars().count() > 120 {
@@ -825,7 +790,6 @@ fn truncate_cmd(argv: &[String]) -> String {
 
 type SpawnOutcome = Result<std::io::Result<std::process::Output>, tokio::time::error::Elapsed>;
 
-/// Split captured bytes into bounded display lines.
 fn bounded_lines(bytes: &[u8]) -> Vec<String> {
     let text = String::from_utf8_lossy(&bytes[..bytes.len().min(PLUGIN_MAX_BYTES)]);
     let mut lines: Vec<String> = text
@@ -839,7 +803,6 @@ fn bounded_lines(bytes: &[u8]) -> Vec<String> {
     lines
 }
 
-/// First non-empty line of stderr, for a compact failure summary.
 fn stderr_summary(stderr: &[u8]) -> String {
     crate::plugins::activity::plain_text(stderr)
         .lines()
@@ -851,7 +814,6 @@ fn stderr_summary(stderr: &[u8]) -> String {
         .collect()
 }
 
-/// Reduce one job's outcome to `(ok, stdout lines, short failure reason)`.
 fn reduce_outcome(timeout: u64, outcome: SpawnOutcome) -> (bool, Vec<String>, String) {
     match outcome {
         Err(_) => {
@@ -918,8 +880,6 @@ fn exit_label(status: &std::process::ExitStatus) -> String {
     }
 }
 
-/// Flash text for a launched popup/background run, noting the count on a bulk
-/// run.
 fn plugin_flash(name: &str, n: usize, suffix: &str) -> String {
     if n > 1 {
         format!("plugin: {name} ×{n}{suffix}…")

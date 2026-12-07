@@ -627,7 +627,6 @@ async fn gitops_follows_flux_operator_labels_to_the_owner() {
         let (mut app, rx) = test_app();
         app.cluster
             .register_kind("fluxcd.controlplane.io", kind, plural, true);
-        // Another group registered later takes the bare plural.
         app.cluster.register_kind("example.com", kind, plural, true);
         let (mut app, mut rx, responses, requests) =
             health_report_app_with(app, rx, "deployments", deployment.clone());
@@ -654,7 +653,6 @@ async fn gitops_follows_flux_operator_labels_to_the_owner() {
                 .any(|p| p.starts_with("/apis/example.com")),
             "{plural} owner read from the wrong group"
         );
-        // Only a ResourceSet reads input providers.
         assert_eq!(
             texts.contains(&"ResourceSetInputProvider/prs"),
             kind == "ResourceSet",

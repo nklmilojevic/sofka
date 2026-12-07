@@ -1,48 +1,20 @@
-//! Structured application logging.
-//!
-//! Off by default. When `[logging] level` (or `SOFKA_LOG`) turns it on, every
-//! event is one logfmt line — `ts=… level=… event=… key=value …` — appended to
-//! a rotating file under the state directory. Machine-parseable by design: the
-//! point of a log from a TUI is that you read it *after* the session, usually
-//! with `grep`.
-//!
-//! Two properties matter more than the format:
-//!
-//! * **It never stalls the UI.** Lines are handed to a writer thread through a
-//!   bounded queue; a full queue drops the line and counts the drop rather than
-//!   blocking the event loop behind a filesystem that has stopped answering.
-//!   Same reasoning as [`crate::state_writer`], same shutdown grace.
-//! * **It never writes a credential.** Every field value goes through
-//!   [`crate::redact::text`] on the way in, so a bearer token, a kubeconfig
-//!   credential, or a URL with userinfo is replaced before it can reach the
-//!   disk — including when it arrives inside an error string from a library
-//!   that echoed the request back.
-
 use std::fmt::{Display, Write as _};
 use std::fs::{File, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use k8s_openapi::jiff::Timestamp;
 
-/// Lines the writer may fall behind by before it starts dropping them. A
-/// session logging at `debug` writes a few hundred lines a minute; 4096 is
-/// several minutes of backlog, far past the point where a stalled disk is the
-/// real problem.
 const QUEUE_DEPTH: usize = 4096;
 
-/// How long [`shutdown`] waits for the writer to drain before giving up. The
-/// terminal is already restored by then; nothing may hold the process open.
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(300);
 
-/// Environment override for the configured level, e.g. `SOFKA_LOG=debug`.
 pub const LEVEL_ENV: &str = "SOFKA_LOG";
 
-/// Verbosity. Ordered: a level is emitted when it is at most the active one.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum Level {
@@ -56,8 +28,6 @@ pub enum Level {
 }
 
 impl Level {
-    /// Parse a configured level name. `None` for anything else, so the caller
-    /// can warn and fall back rather than silently logging the wrong amount.
     pub fn parse(name: &str) -> Option<Self> {
         match name.trim().to_ascii_lowercase().as_str() {
             "off" | "none" | "silent" => Some(Self::Off),
@@ -84,14 +54,11 @@ impl Level {
 
 static LEVEL: AtomicU8 = AtomicU8::new(Level::Off as u8);
 
-/// Whether `level` would be written. One relaxed load — the macros call this
-/// before formatting anything, so a disabled log site costs a compare.
 #[inline]
 pub fn enabled(level: Level) -> bool {
     level != Level::Off && (level as u8) <= LEVEL.load(Ordering::Relaxed)
 }
 
-/// The active level (`Off` when logging is disabled).
 pub fn level() -> Level {
     match LEVEL.load(Ordering::Relaxed) {
         1 => Level::Error,
@@ -103,17 +70,10 @@ pub fn level() -> Level {
     }
 }
 
-/// The effective level: `SOFKA_LOG` overrides the config file for one run.
-///
-/// The returned warning is only ever about the environment variable — an
-/// unparseable *config* level is [`crate::config::logging_warnings`]'s to
-/// report, so a typo is named once and by the file it is in.
 pub fn resolve_level(configured: &str) -> (Level, Option<String>) {
     resolve_level_from(configured, std::env::var(LEVEL_ENV).ok().as_deref())
 }
 
-/// [`resolve_level`] with the environment passed in, so the precedence rule is
-/// testable without mutating process state.
 fn resolve_level_from(configured: &str, env: Option<&str>) -> (Level, Option<String>) {
     let from_config = Level::parse(configured).unwrap_or_default();
     match env {
@@ -132,8 +92,6 @@ fn resolve_level_from(configured: &str, env: Option<&str>) -> (Level, Option<Str
 
 enum Entry {
     Line(String),
-    /// Out-of-band wakeup so [`shutdown`] still flushes when the bounded queue
-    /// is full and cannot accept an inline flush marker.
     Wake,
 }
 
@@ -141,19 +99,14 @@ struct Sink {
     tx: SyncSender<Entry>,
     pending_flushes: Arc<Mutex<Vec<SyncSender<()>>>>,
     path: PathBuf,
-    written: AtomicU64,
+    written: Arc<AtomicU64>,
     dropped: AtomicU64,
+    failed: Arc<AtomicU64>,
 }
 
 static SINK: OnceLock<Sink> = OnceLock::new();
 static INIT_LOCK: Mutex<()> = Mutex::new(());
 
-/// Start logging at `level`, appending to `path` and rotating it at
-/// `max_bytes`. A no-op at `Level::Off` — no file is created and no thread is
-/// spawned, so the default configuration costs nothing.
-///
-/// Called once, from startup. A second call is ignored (the first sink stays),
-/// which keeps the "one log file per process" invariant that rotation assumes.
 pub fn init(level: Level, path: PathBuf, max_bytes: u64) -> Result<(), String> {
     let _guard = INIT_LOCK
         .lock()
@@ -170,23 +123,34 @@ pub fn init(level: Level, path: PathBuf, max_bytes: u64) -> Result<(), String> {
     let (tx, rx) = sync_channel(QUEUE_DEPTH);
     let pending_flushes = Arc::new(Mutex::new(Vec::new()));
     let worker_flushes = Arc::clone(&pending_flushes);
+    let written = Arc::new(AtomicU64::new(0));
+    let failed = Arc::new(AtomicU64::new(0));
+    let worker_written = Arc::clone(&written);
+    let worker_failed = Arc::clone(&failed);
     std::thread::Builder::new()
         .name("sofka-log".into())
-        .spawn(move || run_writer(&mut writer, rx, &worker_flushes))
+        .spawn(move || {
+            run_writer(
+                &mut writer,
+                rx,
+                &worker_flushes,
+                &worker_written,
+                &worker_failed,
+            )
+        })
         .map_err(|e| format!("starting log writer: {e}"))?;
     let _ = SINK.set(Sink {
         tx,
         pending_flushes,
         path,
-        written: AtomicU64::new(0),
+        written,
         dropped: AtomicU64::new(0),
+        failed,
     });
     LEVEL.store(level as u8, Ordering::Relaxed);
     Ok(())
 }
 
-/// Flush the queue and stop logging. Bounded by [`SHUTDOWN_GRACE`]: a log file
-/// on a wedged filesystem must not outlive the TUI it was recording.
 pub fn shutdown() {
     LEVEL.store(Level::Off as u8, Ordering::Relaxed);
     let Some(sink) = SINK.get() else { return };
@@ -202,22 +166,16 @@ fn flush_sink(sink: &Sink, grace: Duration) -> bool {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         pending.push(ack_tx);
     }
-    // Wake the writer thread if it is parked in `rx.recv()`. If the queue is
-    // full, the writer is already awake draining buffered lines and will signal
-    // `pending_flushes` once the queue drains.
     let _ = sink.tx.try_send(Entry::Wake);
     ack_rx.recv_timeout(grace).is_ok()
 }
 
-/// What the diagnostics view reports about logging.
 pub struct Status {
     pub level: Level,
-    /// `None` when logging is off (no file is opened).
     pub path: Option<PathBuf>,
     pub written: u64,
-    /// Lines dropped because the writer fell behind — always zero in practice,
-    /// and the number to look at first if the log has gaps.
     pub dropped: u64,
+    pub failed: u64,
 }
 
 pub fn status() -> Status {
@@ -227,23 +185,18 @@ pub fn status() -> Status {
         path: sink.map(|s| s.path.clone()),
         written: sink.map_or(0, |s| s.written.load(Ordering::Relaxed)),
         dropped: sink.map_or(0, |s| s.dropped.load(Ordering::Relaxed)),
+        failed: sink.map_or(0, |s| s.failed.load(Ordering::Relaxed)),
     }
 }
 
-/// Emit one event. Prefer the [`log_info!`](crate::log_info) family, which
-/// skips formatting entirely when the level is disabled.
 pub fn emit(level: Level, event: &str, fields: &[(&str, &dyn Display)]) {
     let Some(sink) = SINK.get() else { return };
     let line = format_line(level, event, fields);
-    match sink.tx.try_send(Entry::Line(line)) {
-        Ok(()) => sink.written.fetch_add(1, Ordering::Relaxed),
-        Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
-            sink.dropped.fetch_add(1, Ordering::Relaxed)
-        }
-    };
+    if sink.tx.try_send(Entry::Line(line)).is_err() {
+        sink.dropped.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
-/// Render one logfmt line, redacting every value.
 fn format_line(level: Level, event: &str, fields: &[(&str, &dyn Display)]) -> String {
     let mut line = String::with_capacity(96 + fields.len() * 24);
     // jiff honours the precision flag: milliseconds is enough to line a log up
@@ -254,9 +207,6 @@ fn format_line(level: Level, event: &str, fields: &[(&str, &dyn Display)]) -> St
         Timestamp::now(),
         level.as_str()
     );
-    // One scratch buffer for every field: values have to be rendered before
-    // they can be redacted, and redaction borrows when there is nothing to
-    // replace, which is almost always.
     let mut scratch = String::new();
     for (key, value) in fields {
         scratch.clear();
@@ -274,9 +224,6 @@ fn is_bidi_control(c: char) -> bool {
     matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
-/// Append one redacted, logfmt-quoted value. Control characters and
-/// bidirectional formatting controls are always escaped so viewing the log
-/// cannot inject terminal escape sequences or fake log lines.
 fn push_value(out: &mut String, raw: &str) {
     let value = crate::redact::text(raw);
     let plain = !value.is_empty()
@@ -304,13 +251,10 @@ fn push_value(out: &mut String, raw: &str) {
     out.push('"');
 }
 
-/// The log file and its rotation. All sessions use the same lock file.
-/// Only writer threads wait for this lock.
 pub(crate) struct Writer {
     path: PathBuf,
     max_bytes: u64,
     lock: File,
-    size: u64,
 }
 
 fn open_append_private(path: &Path) -> std::io::Result<File> {
@@ -324,9 +268,9 @@ fn open_append_private(path: &Path) -> std::io::Result<File> {
     options.open(path)
 }
 
-/// Open the advisory lock file with read+write access. On Windows,
-/// `File::lock()` (`LockFileEx`) requires write access (`FILE_WRITE_DATA`),
-/// which `append(true)` alone does not grant.
+// Open the advisory lock file with read+write access. On Windows,
+// `File::lock()` (`LockFileEx`) requires write access (`FILE_WRITE_DATA`),
+// which `append(true)` alone does not grant.
 fn open_lock_private(path: &Path) -> std::io::Result<File> {
     let mut options = OpenOptions::new();
     options.create(true).read(true).write(true);
@@ -349,18 +293,15 @@ impl Writer {
         // Verify the target log file can be created/opened up front, then drop
         // the handle so Windows never holds a sharing lock across rotations.
         let file = open_append_private(path)?;
-        let size = file.metadata().map(|m| m.len()).unwrap_or(0);
         drop(file);
         Ok(Self {
             path: path.to_path_buf(),
             max_bytes: max_bytes.max(1),
             lock,
-            size,
         })
     }
 
     pub(crate) fn write(&mut self, line: &str) -> std::io::Result<()> {
-        // The lock file stays in place when any session rotates the log.
         self.lock.lock()?;
         let result = self.write_locked(line);
         let unlocked = self.lock.unlock();
@@ -368,41 +309,35 @@ impl Writer {
     }
 
     fn write_locked(&mut self, line: &str) -> std::io::Result<()> {
-        // Another session can have replaced the file since the previous line.
-        self.size = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
-        if self.size + line.len() as u64 > self.max_bytes && self.size > 0 {
+        let size = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+        if size + line.len() as u64 > self.max_bytes && size > 0 {
             self.rotate()?;
         }
         let mut file = open_append_private(&self.path)?;
         file.write_all(line.as_bytes())?;
         file.flush()?;
-        self.size += line.len() as u64;
         Ok(())
     }
 
-    /// Keep exactly one previous generation (`<file>.1`). A log this small is
-    /// read by a human right after the session that produced it; an archive
-    /// policy would only make the state directory grow without bound.
     fn rotate(&mut self) -> std::io::Result<()> {
         let mut rotated = self.path.clone().into_os_string();
         rotated.push(".1");
         std::fs::rename(&self.path, PathBuf::from(rotated))?;
-        self.size = 0;
         Ok(())
     }
 }
 
-/// Drain the queue on the writer thread. Each line is flushed while the
-/// rotation lock is held, so other sessions see its size before they write.
 fn run_writer(
     writer: &mut Writer,
     rx: Receiver<Entry>,
     pending_flushes: &Mutex<Vec<SyncSender<()>>>,
+    written: &AtomicU64,
+    failed: &AtomicU64,
 ) {
     while let Ok(entry) = rx.recv() {
-        handle(writer, entry);
+        handle(writer, entry, written, failed);
         while let Ok(entry) = rx.try_recv() {
-            handle(writer, entry);
+            handle(writer, entry, written, failed);
         }
         let waiters: Vec<_> = {
             let mut pending = pending_flushes
@@ -422,24 +357,20 @@ fn run_writer(
     }
 }
 
-fn handle(writer: &mut Writer, entry: Entry) {
+fn handle(writer: &mut Writer, entry: Entry, written: &AtomicU64, failed: &AtomicU64) {
     match entry {
-        // A write error is unreportable from here (the UI owns the screen and
-        // the log is what would have carried the news). Dropping is correct:
-        // the next line retries, and `:info` shows the file's line count.
-        Entry::Line(line) => {
-            let _ = writer.write(&line);
-        }
+        Entry::Line(line) => match writer.write(&line) {
+            Ok(()) => {
+                written.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(_) => {
+                failed.fetch_add(1, Ordering::Relaxed);
+            }
+        },
         Entry::Wake => {}
     }
 }
 
-/// Emit a structured event at `level`, formatting the fields only if that
-/// level is enabled.
-///
-/// ```ignore
-/// log_event!(Level::Info, "watch.start", kind = "pods", ns = "default");
-/// ```
 #[macro_export]
 macro_rules! log_event {
     ($level:expr, $event:expr $(, $key:ident = $value:expr)* $(,)?) => {
@@ -453,7 +384,6 @@ macro_rules! log_event {
     };
 }
 
-/// `log_error!("watch.failed", kind = kind, error = err)` and friends.
 #[macro_export]
 macro_rules! log_error {
     ($($arg:tt)*) => { $crate::log_event!($crate::applog::Level::Error, $($arg)*) };
@@ -490,8 +420,6 @@ mod tests {
         assert_eq!(resolve_level_from("info", None), (Level::Info, None));
         assert_eq!(resolve_level_from("info", Some("")), (Level::Info, None));
         assert_eq!(resolve_level_from("off", Some("trace")).0, Level::Trace);
-        // An unparseable config level is the config's warning to report, not
-        // this function's — it just falls back to off.
         assert_eq!(resolve_level_from("chatty", None), (Level::Off, None));
         let (level, warning) = resolve_level_from("warn", Some("chatty"));
         assert_eq!(
@@ -512,7 +440,6 @@ mod tests {
         assert!(out.starts_with("ts="), "{out}");
         assert!(out.contains(" level=info event=watch.start "), "{out}");
         assert!(out.ends_with("kind=pods ns=default\n"), "{out}");
-        // Milliseconds, not nanoseconds: one line, one timestamp width.
         let ts = out["ts=".len()..out.find(' ').unwrap()].to_string();
         assert!(ts.ends_with('Z') && ts.contains('.'), "{ts}");
         assert_eq!(ts.split('.').next_back().map(str::len), Some(4), "{ts}");
@@ -588,13 +515,16 @@ mod tests {
 
     #[test]
     fn disabled_level_emits_nothing() {
-        // The global sink is never initialised in tests, so `emit` is inert;
-        // what matters here is that the gate itself is closed by default.
         assert!(!enabled(Level::Error));
         assert!(!enabled(Level::Off));
         assert_eq!(level(), Level::Off);
         let status = status();
-        assert!(status.path.is_none() && status.written == 0 && status.dropped == 0);
+        assert!(
+            status.path.is_none()
+                && status.written == 0
+                && status.dropped == 0
+                && status.failed == 0
+        );
     }
 
     #[test]
@@ -662,9 +592,18 @@ mod tests {
         assert!(current.contains("line 7"), "{current}");
         assert!(!current.contains("line 0"), "{current}");
         assert!(rotated.contains("line 6"), "{rotated}");
-        // Reopening appends rather than truncating, and picks the size back up.
-        let reopened = Writer::open(&path, 64).expect("reopen");
-        assert_eq!(reopened.size, current.len() as u64);
+        let mut reopened = Writer::open(&path, 64).expect("reopen");
+        reopened
+            .write("line 8 padded out to force a rotation after reopen\n")
+            .expect("write after reopen");
+        let after_reopen = std::fs::read_to_string(&path).expect("after reopen");
+        let rotated_after_reopen = std::fs::read_to_string(dir.join("logs").join("sofka.log.1"))
+            .expect("rotated after reopen");
+        assert!(after_reopen.contains("line 8"), "{after_reopen}");
+        assert!(
+            rotated_after_reopen.contains("line 7"),
+            "{rotated_after_reopen}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -706,30 +645,39 @@ mod tests {
         let (tx, rx) = sync_channel(2);
         let pending_flushes = Arc::new(Mutex::new(Vec::new()));
         let worker_flushes = Arc::clone(&pending_flushes);
+        let written = Arc::new(AtomicU64::new(0));
+        let failed = Arc::new(AtomicU64::new(0));
+        let worker_written = Arc::clone(&written);
+        let worker_failed = Arc::clone(&failed);
         let (gate_tx, gate_rx) = sync_channel::<()>(1);
         let sink = Sink {
             tx,
             pending_flushes,
             path: path.clone(),
-            written: AtomicU64::new(0),
+            written,
             dropped: AtomicU64::new(0),
+            failed,
         };
-        // Fill the bounded queue to capacity BEFORE the writer starts draining.
         sink.tx.try_send(Entry::Line("first\n".into())).unwrap();
         sink.tx.try_send(Entry::Line("second\n".into())).unwrap();
         assert!(sink.tx.try_send(Entry::Wake).is_err(), "queue must be full");
 
         let handle = std::thread::spawn(move || {
             let _ = gate_rx.recv();
-            run_writer(&mut writer, rx, &worker_flushes);
+            run_writer(
+                &mut writer,
+                rx,
+                &worker_flushes,
+                &worker_written,
+                &worker_failed,
+            );
         });
-        // While blocked behind the gate, flush_sink returns false at the grace bound.
         assert!(!flush_sink(&sink, Duration::from_millis(30)));
-        // Release the writer while the queue is still full: flush_sink must wait
-        // for both lines to hit disk instead of giving up on TrySendError::Full.
         let _ = gate_tx.send(());
         assert!(flush_sink(&sink, Duration::from_secs(2)));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "first\nsecond\n");
+        assert_eq!(sink.written.load(Ordering::Relaxed), 2);
+        assert_eq!(sink.failed.load(Ordering::Relaxed), 0);
         drop(sink);
         handle.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
@@ -752,6 +700,9 @@ mod tests {
             );
             emit(Level::Info, "hello", &[("k", &"v")]);
             shutdown();
+            let current = status();
+            assert_eq!(current.written, 1);
+            assert_eq!(current.failed, 0);
             let text = std::fs::read_to_string(&first).unwrap();
             assert!(text.contains("event=hello k=v"), "{text}");
             return;
@@ -780,6 +731,29 @@ mod tests {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn writer_counts_failed_writes_without_incrementing_written() {
+        let dir = std::env::temp_dir().join(format!(
+            "sofka-applog-fail-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = dir.join("sofka.log");
+        let mut writer = Writer::open(&path, 1024 * 1024).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let written = AtomicU64::new(0);
+        let failed = AtomicU64::new(0);
+        handle(&mut writer, Entry::Line("lost\n".into()), &written, &failed);
+        assert_eq!(written.load(Ordering::Relaxed), 0);
+        assert_eq!(failed.load(Ordering::Relaxed), 1);
+        drop(writer);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

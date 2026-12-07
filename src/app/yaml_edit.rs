@@ -1,12 +1,3 @@
-//! Native YAML resource editor (`e` in table, YAML, and describe views).
-//!
-//! Fetches the live object via the Kubernetes API, strips `managedFields` while
-//! keeping `resourceVersion` for optimistic concurrency, writes it to a private
-//! `0o600` temp file in a locked `0o700` directory, suspends for `$KUBE_EDITOR`
-//! or `$EDITOR`, validates and diffs the edited YAML, confirms the changes
-//! (with GitOps/controller warnings and guardrails), and applies them via
-//! Kubernetes API `replace` pinned to `resourceVersion`.
-
 use std::path::PathBuf;
 
 use super::secret_edit::{
@@ -15,19 +6,14 @@ use super::secret_edit::{
 };
 use super::*;
 
-/// Maximum recursion depth when collecting changed JSON paths.
 const MAX_DIFF_DEPTH: usize = 32;
 
-/// Maximum number of changed paths recorded for the confirmation summary.
 const MAX_DIFF_PATHS: usize = 64;
 
-/// Maximum number of changed paths printed inline in the confirmation summary.
 const SHOWN_DIFF_PATHS: usize = 12;
 
-/// Maximum number of unified `-`/`+` diff lines shown in the confirmation popup.
 const MAX_DIFF_PREVIEW_LINES: usize = 16;
 
-/// A Kubernetes resource open in `$EDITOR` as YAML.
 pub(super) struct YamlEdit {
     dir: PathBuf,
     lock: Option<std::fs::File>,
@@ -50,8 +36,6 @@ impl Drop for YamlEdit {
     }
 }
 
-/// Strip noisy `managedFields` and stamp `apiVersion`/`kind` when absent, while
-/// keeping `resourceVersion` intact for optimistic concurrency.
 fn clean_for_edit(kind: &Kind, obj: &DynamicObject) -> DynamicObject {
     let mut clean = obj.clone();
     if clean.types.is_none() {
@@ -64,8 +48,6 @@ fn clean_for_edit(kind: &Kind, obj: &DynamicObject) -> DynamicObject {
     clean
 }
 
-/// Render the YAML document written to the temp file, together with the
-/// canonical JSON of the cleaned original object for semantic diffing.
 pub(super) fn yaml_edit_document(
     kind: &Kind,
     obj: &DynamicObject,
@@ -89,9 +71,6 @@ pub(super) fn yaml_edit_document(
     Ok((doc, original_json))
 }
 
-/// Parse and validate an edited YAML document against `kind` and `original`.
-/// Preserves optimistic concurrency by refusing modified `resourceVersion`
-/// values and restoring the original `resourceVersion` if the field was omitted.
 pub(super) fn parse_yaml_edit(
     text: &str,
     kind: &Kind,
@@ -236,8 +215,6 @@ fn collect_diff_paths(
     }
 }
 
-/// Build a concise, bounded summary of what changed between `original` and
-/// `edited`. For Secrets, values are never included — only changed field paths.
 pub(super) fn yaml_diff_summary(original: &Value, edited: &Value, is_secret: bool) -> String {
     let mut paths = Vec::new();
     collect_diff_paths(original, edited, "", 0, &mut paths);
@@ -279,8 +256,6 @@ pub(super) fn yaml_diff_summary(original: &Value, edited: &Value, is_secret: boo
 }
 
 impl App {
-    /// `e` in a resource table: check read-only and guardrails, then fetch the
-    /// live object from the Kubernetes API before opening `$EDITOR`.
     pub(super) fn request_edit(&mut self) {
         if self.deny_readonly() || self.deny_revision_mutation() {
             return;
@@ -336,7 +311,6 @@ impl App {
         }));
     }
 
-    /// The live read for [`Self::request_edit`] came back.
     pub(super) fn edit_table_object(
         &mut self,
         claim: StatusClaim,
@@ -357,7 +331,6 @@ impl App {
         self.open_yaml_edit(kind, fresh, false);
     }
 
-    /// Open `fresh` in `$KUBE_EDITOR` / `$EDITOR` as a private `0o600` YAML file.
     pub(super) fn open_yaml_edit(&mut self, kind: Kind, fresh: DynamicObject, from_document: bool) {
         if self.deny_readonly() {
             return;
@@ -404,8 +377,6 @@ impl App {
         });
     }
 
-    /// The editor closed: read the edited YAML, delete the temp file, validate
-    /// and diff against the original, and open the confirmation dialog.
     pub(super) fn finish_yaml_edit(&mut self) {
         let Some(edit) = self.yaml_edit.take() else {
             return;
@@ -477,7 +448,11 @@ impl App {
         };
         let kind = edit.kind.clone();
         let from_document = edit.from_document;
-        self.begin_guarded(
+        let prompt_prefix = Some(match managed {
+            Some(w) => format!("{update}\n\n{w}"),
+            None => update,
+        });
+        self.begin_guarded_with(
             ConfirmAction::YamlEdit {
                 kind,
                 name: name.clone(),
@@ -488,15 +463,13 @@ impl App {
             label,
             level,
             name,
+            guardrails::GuardPromptOptions {
+                prompt_prefix,
+                prompt_separator: "\n\n",
+                scroll_bottom: true,
+                return_mode: from_document.then_some(Mode::Detail),
+            },
         );
-        if from_document && matches!(self.mode, Mode::Confirm | Mode::Prompt) {
-            self.confirm_return = Mode::Detail;
-        }
-        if self.mode == Mode::Prompt {
-            let warning = managed.map(|w| format!("{w}\n\n")).unwrap_or_default();
-            self.prompt_label = format!("{update}\n\n{warning}{}", self.prompt_label);
-            self.popup_scroll = usize::MAX;
-        }
     }
 
     fn reopen_yaml_edit(&mut self, mut edit: YamlEdit, text: &str, error: &str) {
@@ -650,11 +623,9 @@ mod tests {
         let kind = pod_kind();
         let pod = sample_pod();
 
-        // Empty or non-mapping fails.
         assert!(parse_yaml_edit("# only comments\n", &kind, &pod).is_err());
         assert!(parse_yaml_edit("- item\n", &kind, &pod).is_err());
 
-        // Renaming fails.
         let err = parse_yaml_edit(
             "apiVersion: v1\nkind: Pod\nmetadata:\n  name: other\n  namespace: default\n  resourceVersion: '42'\n",
             &kind,
@@ -663,7 +634,6 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("metadata.name"), "{err}");
 
-        // Changing namespace fails.
         let err = parse_yaml_edit(
             "apiVersion: v1\nkind: Pod\nmetadata:\n  name: web\n  namespace: prod\n  resourceVersion: '42'\n",
             &kind,
@@ -672,7 +642,6 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("metadata.namespace"), "{err}");
 
-        // Changing kind fails.
         let err = parse_yaml_edit(
             "apiVersion: v1\nkind: Service\nmetadata:\n  name: web\n  namespace: default\n  resourceVersion: '42'\n",
             &kind,
@@ -681,7 +650,6 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("kind cannot be changed"), "{err}");
 
-        // Modifying resourceVersion fails.
         let err = parse_yaml_edit(
             "apiVersion: v1\nkind: Pod\nmetadata:\n  name: web\n  namespace: default\n  resourceVersion: '99'\n",
             &kind,
@@ -690,7 +658,6 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("resourceVersion"), "{err}");
 
-        // Omitting resourceVersion restores the original for conflict safety.
         let (restored, _) = parse_yaml_edit(
             "apiVersion: v1\nkind: Pod\nmetadata:\n  name: web\n  namespace: default\nspec:\n  restartPolicy: Never\n",
             &kind,
@@ -699,7 +666,6 @@ mod tests {
         .unwrap();
         assert_eq!(restored.metadata.resource_version.as_deref(), Some("42"));
 
-        // Cluster-scoped resource rejects namespace.
         let nkind = node_kind();
         let node: DynamicObject = serde_json::from_value(json!({
             "apiVersion": "v1",

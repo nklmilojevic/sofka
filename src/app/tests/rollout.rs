@@ -47,8 +47,6 @@ fn replicaset(owner: &str, uid: &str, revision: i64, image: &str) -> Value {
     })
 }
 
-/// A Deployments view on `web` with three revisions (images `web:1` to
-/// `web:3`, revision 3 in effect) and a ReplicaSet of another Deployment.
 fn deployment_app(labels: Value) -> (App, Receiver<Msg>) {
     let (mut app, rx) = test_app();
     app.cluster
@@ -83,7 +81,6 @@ fn select_revision(app: &mut App, revision: i64) {
     app.table_state.select(Some(idx));
 }
 
-/// Answers GET with `live` and records every request, PATCH bodies included.
 fn mock_workload_api(app: &mut App, live: Value) -> Requests {
     let (requests, received) = mpsc::unbounded_channel();
     app.cluster.client = kube::Client::new(
@@ -130,7 +127,6 @@ async fn next_flash(rx: &mut Receiver<Msg>) -> (String, bool) {
     .unwrap()
 }
 
-/// The diff a rollback preview delivers, applied to the app.
 async fn next_diff(app: &mut App, rx: &mut Receiver<Msg>) {
     let msg = tokio::time::timeout(Duration::from_secs(2), async {
         loop {
@@ -175,8 +171,6 @@ async fn rollout_history_lists_own_revisions_newest_first() {
     assert_eq!(cell(&app, 1, images), "web:2");
     assert_eq!(cell(&app, 1, cause), "image web:2");
 
-    // A newer revision takes over STATUS from the old one, and filtering and
-    // sorting see the same value the table shows.
     apply(&mut app, replicaset("web", "web-uid", 4, "web:4"));
     app.filter = "deployed".into();
     let deployed: Vec<_> = app
@@ -224,8 +218,6 @@ async fn enter_on_a_revision_diffs_the_live_template_against_it() {
     let (mut app, mut rx) = deployment_app(json!({}));
     open_history(&mut app);
     apply_revisions(&mut app);
-    // A paused Deployment edited to web:4 has no revision for it yet; the
-    // preview must still diff against what is live.
     let mut requests = mock_workload_api(&mut app, deployment(json!({}), true, "web:4"));
     select_revision(&mut app, 1);
     app.handle_key(press(KeyCode::Enter)).unwrap();
@@ -355,7 +347,6 @@ async fn rollback_to_the_live_template_is_refused_without_a_patch() {
     let (mut app, mut rx) = deployment_app(json!({}));
     open_history(&mut app);
     apply_revisions(&mut app);
-    // The live template drifted back to revision 2's without a new revision.
     let mut requests = mock_workload_api(&mut app, deployment(json!({}), false, "web:2"));
     select_revision(&mut app, 2);
     app.handle_key(press(KeyCode::Char('r'))).unwrap();
@@ -387,7 +378,6 @@ async fn rollback_to_the_current_revision_is_refused_without_confirmation() {
     assert!(requests.try_recv().is_err());
 }
 
-/// The next `n` rollback previews, in the order their reads finished.
 async fn next_diffs(rx: &mut Receiver<Msg>, n: usize) -> Vec<Msg> {
     tokio::time::timeout(Duration::from_secs(2), async {
         let mut diffs = Vec::new();
@@ -483,7 +473,6 @@ async fn history_ignores_workload_filters_and_orphaned_revisions() {
     open_history(&mut app);
     assert!(app.filter.is_empty(), "{}", app.filter);
     apply_revisions(&mut app);
-    // Left behind by an earlier `web`, deleted with orphan propagation.
     let mut orphan = replicaset("web", "web-uid", 7, "web:old");
     orphan["metadata"]
         .as_object_mut()

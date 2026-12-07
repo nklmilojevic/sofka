@@ -43,7 +43,6 @@ async fn preview_toggle_yaml_follow_scroll_and_cycle_via_handle_key() {
 
     assert!(!app.preview.enabled);
 
-    // `alt-p` toggles preview on and renders YAML immediately without managedFields.
     app.handle_key(alt(KeyCode::Char('p'))).unwrap();
     assert!(app.preview.enabled);
     assert_eq!(app.preview.mode, PreviewMode::Yaml);
@@ -63,13 +62,11 @@ async fn preview_toggle_yaml_follow_scroll_and_cycle_via_handle_key() {
         "managedFields should be stripped from preview YAML:\n{yaml_a}"
     );
 
-    // Scroll the preview pane down without moving the table cursor.
     let selected_before = app.table_state.selected();
     app.handle_key(alt(KeyCode::Down)).unwrap();
     assert_eq!(app.table_state.selected(), selected_before);
     assert_eq!(app.preview.doc.scroll, 3);
 
-    // A watch update for the SAME object updates YAML live and preserves scroll.
     apply(&mut app, pod_json("alpha", "11", "Running", "uid-alpha"));
     let yaml_a2: String = app
         .preview
@@ -85,11 +82,9 @@ async fn preview_toggle_yaml_follow_scroll_and_cycle_via_handle_key() {
         "scroll must stay put when the same object updates"
     );
 
-    // Scroll back up with alt-up.
     app.handle_key(alt(KeyCode::Up)).unwrap();
     assert_eq!(app.preview.doc.scroll, 0);
 
-    // Moving the table cursor updates YAML immediately and resets scroll to 0.
     app.handle_key(alt(KeyCode::Down)).unwrap();
     assert!(app.preview.doc.scroll > 0);
     app.handle_key(press(KeyCode::Char('j'))).unwrap();
@@ -106,7 +101,6 @@ async fn preview_toggle_yaml_follow_scroll_and_cycle_via_handle_key() {
     assert!(yaml_b.contains("name: beta"), "{yaml_b}");
     assert!(yaml_b.contains("Pending"), "{yaml_b}");
 
-    // `alt-m` cycles modes: YAML -> Describe -> Events -> Explain -> YAML.
     app.handle_key(alt(KeyCode::Char('m'))).unwrap();
     assert_eq!(app.preview.mode, PreviewMode::Describe);
     app.handle_key(alt(KeyCode::Char('m'))).unwrap();
@@ -117,7 +111,6 @@ async fn preview_toggle_yaml_follow_scroll_and_cycle_via_handle_key() {
     assert_eq!(app.preview.mode, PreviewMode::Yaml);
     assert!(app.preview.task.is_none());
 
-    // `alt-p` turns preview back off.
     app.handle_key(alt(KeyCode::Char('p'))).unwrap();
     assert!(!app.preview.enabled);
 }
@@ -128,13 +121,11 @@ async fn preview_palette_command_and_argument_completions() {
     app.switch_kind("pods");
     apply(&mut app, pod_json("web", "1", "Running", "uid-web"));
 
-    // Bare `:preview` toggles on.
     palette(&mut app, "preview");
     assert!(app.preview.enabled);
     assert_eq!(app.preview.layout, PreviewLayout::Right);
     assert_eq!(app.preview.mode, PreviewMode::Yaml);
 
-    // Combined mode + layout subarguments.
     palette(&mut app, "preview describe bottom");
     assert!(app.preview.enabled);
     assert_eq!(app.preview.layout, PreviewLayout::Bottom);
@@ -149,7 +140,6 @@ async fn preview_palette_command_and_argument_completions() {
     assert!(app.preview.enabled);
     assert_eq!(app.preview.mode, PreviewMode::Explain);
 
-    // Invalid subargument warns and leaves current settings untouched.
     palette(&mut app, "preview bogus");
     assert!(app.flash_err);
     assert!(app.flash.contains("usage: :preview"), "{}", app.flash);
@@ -159,12 +149,10 @@ async fn preview_palette_command_and_argument_completions() {
     palette(&mut app, "preview off");
     assert!(!app.preview.enabled);
 
-    // Choosing a mode while off turns preview back on.
     palette(&mut app, "preview yaml");
     assert!(app.preview.enabled);
     assert_eq!(app.preview.mode, PreviewMode::Yaml);
 
-    // Palette argument completion suggests preview subarguments after `:preview `.
     app.handle_key(press(KeyCode::Char(':'))).unwrap();
     for ch in "preview bot".chars() {
         app.handle_key(press(KeyCode::Char(ch))).unwrap();
@@ -224,8 +212,6 @@ percent = 35
         applied.warnings
     );
 
-    // User toggles preview off in-session; `:reload` without changing `enabled`
-    // in config preserves the session toggle while updating other fields.
     app.handle_key(alt(KeyCode::Char('p'))).unwrap();
     assert!(!app.preview.enabled);
     write_config(
@@ -248,7 +234,6 @@ percent = 50
     assert_eq!(app.preview.min_width, 110);
     assert_eq!(app.preview.percent, 50);
 
-    // Switching to prod/admin picks up its per-context override.
     palette(&mut app, "ctx admin");
     let mut cluster = Cluster::fake_with_context("admin");
     cluster.cluster_name = "prod".into();
@@ -304,7 +289,6 @@ async fn preview_async_debounce_cancels_stale_and_filters_epoch_and_generation()
         })
     }));
 
-    // Enable Describe mode and rapidly scroll across 4 more rows before debounce fires.
     palette(&mut app, "preview describe");
     for _ in 0..4 {
         app.handle_key(press(KeyCode::Char('j'))).unwrap();
@@ -312,7 +296,6 @@ async fn preview_async_debounce_cancels_stale_and_filters_epoch_and_generation()
     assert_eq!(app.preview.target_name, "pod-4");
     assert!(app.preview.loading);
 
-    // Wait for the single surviving debounced fetch to send Msg::PreviewReady.
     async fn recv_preview_ready(rx: &mut Receiver<Msg>) -> Msg {
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
@@ -333,7 +316,6 @@ async fn preview_async_debounce_cancels_stale_and_filters_epoch_and_generation()
         "rapid j scrolling must debounce into a single fetch"
     );
 
-    // Deliver a stale-epoch and stale-generation result first: both must be ignored.
     let req = app.preview.request;
     let genr = app.generation;
     let epoch = app.context_epoch;
@@ -364,7 +346,6 @@ async fn preview_async_debounce_cancels_stale_and_filters_epoch_and_generation()
     });
     assert!(app.preview.loading, "stale request must be ignored");
 
-    // Now apply the matching message.
     app.handle_msg(msg);
     assert!(!app.preview.loading);
     assert_eq!(
@@ -372,7 +353,6 @@ async fn preview_async_debounce_cancels_stale_and_filters_epoch_and_generation()
         vec!["Name: pod-4".to_string()]
     );
 
-    // Test Events and Explain delivery too.
     app.preview.debounce = Duration::ZERO;
     palette(&mut app, "preview events");
     let ev_msg = recv_preview_ready(&mut rx).await;
@@ -386,7 +366,6 @@ async fn preview_async_debounce_cancels_stale_and_filters_epoch_and_generation()
     assert!(!app.preview.loading);
     assert!(app.preview.doc.lines[0].contains("CrashLoopBackOff on pod-4"));
 
-    // Context switch resets preview content and cancels pending fetches.
     app.preview.debounce = Duration::from_secs(10);
     app.handle_key(press(KeyCode::Char('k'))).unwrap();
     assert!(app.preview.loading);
@@ -409,14 +388,12 @@ async fn preview_follows_live_filter_and_handles_empty_selection_and_catalog_vie
     app.handle_key(alt(KeyCode::Char('p'))).unwrap();
     assert_eq!(app.preview.target_name, "api-0");
 
-    // Typing `/` filter updates preview live to the narrowed row.
     app.handle_key(press(KeyCode::Char('/'))).unwrap();
     for ch in "worker".chars() {
         app.handle_key(press(KeyCode::Char(ch))).unwrap();
     }
     assert_eq!(app.preview.target_name, "worker-0");
 
-    // Matching zero rows clears preview cleanly.
     for ch in "zzzz".chars() {
         app.handle_key(press(KeyCode::Char(ch))).unwrap();
     }
@@ -427,7 +404,6 @@ async fn preview_follows_live_filter_and_handles_empty_selection_and_catalog_vie
     );
     app.handle_key(press(KeyCode::Esc)).unwrap();
 
-    // Catalog view `:api-resources` shows an unavailable placeholder with no fetch.
     palette(&mut app, "api-resources");
     assert!(
         app.preview
@@ -482,7 +458,6 @@ async fn preview_resource_version_bump_updates_yaml_without_refetching_async_mod
         .expect("preview fetch should complete")
     }
 
-    // Open preview in YAML mode: a resourceVersion bump updates YAML immediately.
     app.handle_key(alt(KeyCode::Char('p'))).unwrap();
     assert_eq!(app.preview.mode, PreviewMode::Yaml);
     apply(&mut app, pod_json("api-0", "2", "Running", "uid-1"));
@@ -496,7 +471,6 @@ async fn preview_resource_version_bump_updates_yaml_without_refetching_async_mod
     );
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 
-    // Switch to Events mode (`alt-m` twice: YAML -> Describe -> Events) and wait for completion.
     app.preview.debounce = Duration::from_secs(10);
     app.handle_key(alt(KeyCode::Char('m'))).unwrap();
     assert_eq!(app.preview.mode, PreviewMode::Describe);
@@ -509,14 +483,12 @@ async fn preview_resource_version_bump_updates_yaml_without_refetching_async_mod
     assert!(!app.preview.loading);
     let completed_req = app.preview.request;
 
-    // A resourceVersion-only watch update for the same object must NOT trigger a refetch.
     apply(&mut app, pod_json("api-0", "3", "Running", "uid-1"));
     assert!(!app.preview.loading);
     assert!(app.preview.task.is_none());
     assert_eq!(app.preview.request, completed_req);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-    // Also verify an in-flight async fetch is NOT cancelled by a resourceVersion bump.
     app.preview.debounce = Duration::from_secs(10);
     palette(&mut app, "preview describe");
     assert!(app.preview.loading);

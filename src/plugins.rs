@@ -1,5 +1,3 @@
-//! Versioned external plugin packages and their bounded process/report protocol.
-
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -18,7 +16,6 @@ pub const MAX_LINES: usize = 5_000;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Input {
-    /// Inline configuration ignores unknown fields. Package validation rejects them.
     #[serde(flatten)]
     unknown_fields: BTreeMap<String, toml::Value>,
     #[serde(rename = "type")]
@@ -86,7 +83,6 @@ pub fn inputs(plugin: &Plugin, arguments: &str) -> Result<BTreeMap<String, Strin
     Ok(supplied)
 }
 
-/// Whether a run without arguments asks for input values first.
 pub fn needs_form(plugin: &Plugin) -> bool {
     !plugin.inputs.is_empty()
         && (plugin.prompt.as_deref() == Some("always")
@@ -102,9 +98,6 @@ pub fn input_arg(value: &str, inputs: &BTreeMap<String, String>) -> String {
         .unwrap_or_else(|| value.into())
 }
 
-/// Single pass over `value`, so text inserted for one token is never rescanned.
-/// Earlier entries win when one token is a prefix of another; a token only
-/// matches on an identifier boundary (the next byte is not `[A-Za-z0-9_]`).
 pub fn replace_placeholders(value: &str, tokens: &[(&str, &str)]) -> String {
     let mut out = String::with_capacity(value.len());
     let mut rest = value;
@@ -195,18 +188,12 @@ fn executable_path(path: PathBuf, suffix: &str) -> PathBuf {
 #[serde(deny_unknown_fields)]
 struct Manifest {
     schema_version: u32,
-    /// Publication metadata, in Cargo's spelling. Absent from a manifest that is
-    /// only ever installed by hand; required by the catalog, which generates its
-    /// index entry from it.
     #[serde(default)]
     package: Option<Package>,
     plugin: Option<Plugin>,
     commands: Option<Vec<Plugin>>,
 }
 
-/// The `[package]` table: who publishes this package, under what licence, and
-/// which sofka versions and platforms it supports. Sofka validates it and
-/// otherwise leaves it alone — nothing here changes how a plugin runs.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Package {
@@ -218,15 +205,11 @@ pub struct Package {
     pub authors: Vec<String>,
     pub repository: Option<String>,
     pub readme: Option<String>,
-    /// Semantic version requirement on sofka itself, like Cargo's
-    /// `rust-version`. Its lower bound must include support for this manifest.
     pub sofka: Option<String>,
     #[serde(default)]
     pub platforms: Vec<String>,
     #[serde(default)]
     pub tags: Vec<String>,
-    /// Catalog-only tool metadata for adapters that can use any of several
-    /// executable names. Runtime discovery remains the adapter's job.
     #[serde(default)]
     pub requirements: Vec<PackageRequirement>,
 }
@@ -291,11 +274,6 @@ pub fn validate_package(package: &Package) -> Result<(), String> {
     {
         return Err("package repository must use HTTPS".into());
     }
-    // Not checked against the targets this build knows: `platforms` says what
-    // the package publishes for, and rejecting an unfamiliar triple would make
-    // every older sofka drop a working package the day the catalog adds a
-    // target. What decides installability is the artifact list, which
-    // `validate_artifact` still holds to the supported set.
     if package.platforms.iter().any(|platform| {
         platform.trim().is_empty()
             || package.platforms.iter().filter(|p| *p == platform).count() > 1
@@ -366,10 +344,6 @@ fn requires_version(requirement: &semver::VersionReq, minimum: &semver::Version)
     })
 }
 
-/// The manifest exactly as the package declares it, before `read_package`
-/// resolves a relative command against the package directory. Checking a
-/// package against the catalog entry it was selected from has to compare what
-/// the author wrote, not the absolute path this process resolved it to.
 pub fn read_package_manifest(dir: &Path) -> Result<(Vec<Plugin>, Option<Package>), String> {
     let path = dir.join("plugin.toml");
     let bytes = match crate::plugin_catalog::read_regular_limited(&path, MAX_BYTES) {
@@ -468,13 +442,10 @@ pub fn read_package(dir: &Path) -> Result<Vec<Plugin>, String> {
     Ok(commands)
 }
 
-/// Parse and validate a `plugin.toml`, wherever it came from.
 pub fn parse_manifest(text: &str) -> Result<Vec<Plugin>, String> {
     Ok(read_manifest(text)?.0)
 }
 
-/// The whole manifest: how the plugin runs, and the publication metadata when
-/// the package declares any.
 pub fn read_manifest(text: &str) -> Result<(Vec<Plugin>, Option<Package>), String> {
     let manifest: Manifest = toml::from_str(text).map_err(|e| e.to_string())?;
     let commands = match (manifest.schema_version, manifest.plugin, manifest.commands) {
@@ -501,13 +472,8 @@ pub fn read_manifest(text: &str) -> Result<(Vec<Plugin>, Option<Package>), Strin
     Ok((commands, manifest.package))
 }
 
-/// The manifest of every package sofka ships. Kept as real files under
-/// `plugins/` so `--validate-plugin` covers them like any other package.
 const BUNDLED: &[(&str, &str)] = &[("sanitize", include_str!("../plugins/sanitize/plugin.toml"))];
 
-/// The packages sofka ships, with `command` pointed at the running executable.
-/// The adapters live in this binary, so a normal install has nothing to copy
-/// and needs no extra language runtime on PATH.
 pub fn bundled() -> Vec<Result<Plugin, String>> {
     let exe = std::env::current_exe();
     BUNDLED
@@ -538,7 +504,6 @@ pub(crate) fn command_conflicts(left: &Plugin, right: &Plugin) -> bool {
         || keys_conflict(&left.key, &left.scopes, &right.key, &right.scopes)
 }
 
-/// Whether two key bindings would fire on the same keypress in some view.
 pub(crate) fn keys_conflict(
     left: &str,
     left_scopes: &[String],
@@ -867,7 +832,6 @@ pub struct Forward {
     pub local: Option<u16>,
 }
 
-/// Dropping an owner cancels its task instead of detaching it.
 pub struct Task(pub tokio::task::JoinHandle<()>);
 impl Drop for Task {
     fn drop(&mut self) {
@@ -1143,8 +1107,6 @@ pub async fn execute_with_activity(
         drop(stdin);
         Ok::<_, std::io::Error>(())
     };
-    // Drain pipes before reaping so any error or cancellation signals `-group`
-    // while the leader is still unreaped, then reap and clear `group = 0`.
     let (_, stdout, stderr) = tokio::try_join!(
         write,
         read_limited(stdout, None),
@@ -1426,7 +1388,6 @@ default = "false"
     fn a_package_table_is_read_beside_the_execution_fields() {
         let (commands, package) = read_manifest(PACKAGED).unwrap();
         let plugin = &commands[0];
-        // The execution half is untouched by the new table.
         assert_eq!(plugin.name, "Popeye scan");
         assert_eq!(plugin.palette.as_deref(), Some("popeye"));
         assert_eq!(plugin.command, "./adapter");
@@ -1515,10 +1476,6 @@ default = "false"
             let manifest = PACKAGED.replace(from, to);
             assert!(read_manifest(&manifest).is_err(), "accepted {label}");
         }
-        // A target this build has never heard of is still a valid declaration.
-        // Refusing it would drop a working package from every older sofka the
-        // day the catalog publishes for a new triple; what gates installation
-        // is the artifact list, which the catalog validates separately.
         assert!(
             read_manifest(&PACKAGED.replace(
                 "platforms = [\"x86_64-apple-darwin\"]",
@@ -1526,7 +1483,6 @@ default = "false"
             ))
             .is_ok()
         );
-        // An unknown key in the new table is refused like any other.
         assert!(
             read_manifest(&PACKAGED.replace("[package]", "[package]\npublisher = \"x\"")).is_err()
         );
@@ -1945,7 +1901,6 @@ default = "false"
             .unwrap();
         };
 
-        // Valid paths inside the package directory succeed.
         write_manifest("bin/adapter", &["./helper"]);
         let loaded = read_package(&pkg).unwrap();
         assert_eq!(
@@ -1962,7 +1917,6 @@ default = "false"
             )
         );
 
-        // Path-bearing escapes in `command` are rejected.
         let outside_abs = root.join("outside").to_string_lossy().into_owned();
         for bad_cmd in [
             "../outside",
@@ -1983,7 +1937,6 @@ default = "false"
             );
         }
 
-        // Path-bearing escapes in `requires` are rejected.
         for bad_req in [
             "../outside",
             "./../outside",
@@ -1999,7 +1952,6 @@ default = "false"
             );
         }
 
-        // Raw shells and `env` trampoline are banned in packaged manifests.
         for shell in [
             "sh",
             "/bin/sh",
@@ -2054,8 +2006,6 @@ default = "false"
     #[cfg(unix)]
     #[tokio::test]
     async fn process_clears_group_after_wait_and_broken_pipe_preserves_stderr() {
-        // After `wait()` reaps the child, `group` must be cleared so `Drop`
-        // cannot send SIGKILL to a recycled PGID.
         let mut cmd = tokio::process::Command::new("/bin/sh");
         cmd.args(["-c", "exit 0"]);
         let mut proc = Process::spawn(&mut cmd).unwrap();
@@ -2064,9 +2014,6 @@ default = "false"
         assert!(status.success());
         assert_eq!(proc.group, 0);
 
-        // An early-exiting adapter that ignores a large stdin payload (exceeding
-        // the kernel pipe buffer) must still deliver its real stderr and exit
-        // status instead of failing with `BrokenPipe`.
         let mut cmd = job(
             "/bin/sh",
             &["-c", "printf 'real adapter failure\\n' >&2; exit 42"],

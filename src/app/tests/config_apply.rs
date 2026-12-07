@@ -19,7 +19,6 @@ async fn reload_removes_deleted_aliases_and_restores_shadowed_builtins() {
     palette(&mut app, "hr");
     assert_eq!(app.kind_plural, "services");
 
-    // Delete `zzdep` and `hr` from config, replace with `zzsvc`.
     write_config(&dir, "[aliases]\nzzsvc = \"services\"\n");
     palette(&mut app, "reload");
     assert!(!app.flash_err, "{}", app.flash);
@@ -113,8 +112,6 @@ cursor = "wavy"
     assert_eq!(app.forwards_cfg[0].name, "base-pf");
     assert_eq!(app.notify_cfg.desktop, "osc777");
 
-    // Open pods in the custom layout so switching to prod (which drops it)
-    // triggers a layout pruning warning.
     palette(&mut app, "pods");
     palette(&mut app, "layout custom");
     assert_eq!(app.layouts.get("pods").map(String::as_str), Some("custom"));
@@ -149,7 +146,6 @@ cursor = "wavy"
         );
     }
 
-    // `:config` renders all collected warnings in-app.
     palette(&mut app, "config");
     assert_eq!(app.mode, Mode::Detail);
     let doc = app
@@ -224,7 +220,6 @@ bogus_swatch = "not-hex"
     }
     assert_eq!(app.config_warnings, applied.warnings);
 
-    // Toggle session preferences via handle_key, then reload and switch context.
     app.handle_key(ctrl(KeyCode::Char('e'))).unwrap();
     assert!(!app.compact);
     palette(&mut app, "mouse");
@@ -312,7 +307,6 @@ async fn invalid_context_override_keeps_cluster_readonly_and_guardrails() {
         app.config_warnings
     );
 
-    // Confirm mutating delete is actually blocked via handle_key.
     apply(
         &mut app,
         json!({
@@ -358,8 +352,6 @@ resource = "nodes"
     app.config = crate::config::ConfigLoader::from_dir(Some(dir.clone()));
     palette(&mut app, "reload");
 
-    // `shift-1` surfaces a validation warning on `:reload` and `:config`, while
-    // `ctrl-shift-a` and `shift-space` are valid and not hidden by `ctrl-a` or `space`.
     assert_eq!(app.config_warnings.len(), 1, "{:?}", app.config_warnings);
     assert!(
         app.config_warnings[0].contains("Bad shifted digit")
@@ -379,7 +371,6 @@ resource = "nodes"
     assert!(doc.contains("Bad shifted digit"), "{doc}");
     app.handle_key(press(KeyCode::Esc)).unwrap();
 
-    // Open pods with one row so `space` can mark it.
     palette(&mut app, "pods");
     apply(
         &mut app,
@@ -390,8 +381,6 @@ resource = "nodes"
     );
     app.table_state.select(Some(0));
 
-    // `ctrl-shift-a` (lowercase or uppercase char with CONTROL|SHIFT) fires the
-    // bookmark, whereas plain `ctrl-a` fires built-in `:api-resources`.
     for ch in ['a', 'A'] {
         palette(&mut app, "pods");
         app.handle_key(KeyEvent::new(
@@ -410,8 +399,6 @@ resource = "nodes"
         "plain ctrl-a must trigger api-resources, not ctrl-shift-a bookmark"
     );
 
-    // Plain `space` marks the row and does not trigger `shift-space`;
-    // `shift-space` fires the bookmark without marking.
     palette(&mut app, "pods");
     apply(
         &mut app,
@@ -437,8 +424,6 @@ resource = "nodes"
         "shift-space must trigger the shift-space bookmark"
     );
 
-    // Rejected `shift-1` bookmark must never fire on plain `1` (which selects
-    // favorite namespace #1 instead).
     palette(&mut app, "pods");
     assert_eq!(app.namespace, "default");
     app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE))

@@ -1,5 +1,3 @@
-//! Cluster-independent `sofka plugin` command output and orchestration.
-
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
@@ -126,9 +124,6 @@ struct Description<'a> {
     installed_withdrawal_reason: Option<&'a str>,
 }
 
-/// Whether sofka will ask before running a release, matching the rule in
-/// `App::run_plugin`: confirmation, danger, and traffic generation each
-/// require it.
 fn confirms(release: &CatalogVersion) -> bool {
     release
         .execution
@@ -246,15 +241,10 @@ fn withdrawn_reason(release: &CatalogVersion) -> Option<&str> {
     }
 }
 
-/// The withdrawal of the exact version a user has installed, while the catalog
-/// still lists it.
 fn installed_withdrawal<'a>(plugin: &'a CatalogPlugin, installed: &str) -> Option<&'a str> {
     released(plugin, installed).and_then(withdrawn_reason)
 }
 
-/// The catalog entry for an exact installed version, when the index still
-/// carries one. Absent is not the same as withdrawn: a withdrawal explains
-/// itself, while a dropped entry leaves nothing to say and nothing to install.
 fn released<'a>(plugin: &'a CatalogPlugin, version: &str) -> Option<&'a CatalogVersion> {
     plugin
         .versions
@@ -262,8 +252,6 @@ fn released<'a>(plugin: &'a CatalogPlugin, version: &str) -> Option<&'a CatalogV
         .find(|release| release.version == version)
 }
 
-/// The withdrawal a searcher needs to see: the installed version's, or — when
-/// nothing compatible is left to install — the newest version's.
 fn withdrawal<'a>(
     plugin: &'a CatalogPlugin,
     installed: Option<&str>,
@@ -281,15 +269,11 @@ fn withdrawal<'a>(
         .and_then(|(_, release)| withdrawn_reason(release))
 }
 
-/// Everything `describe` reports for one release, in one place, so the text and
-/// JSON views cannot drift apart.
 fn description<'a>(
     plugin: &'a CatalogPlugin,
     release: &'a CatalogVersion,
     installed: Option<&'a str>,
 ) -> Description<'a> {
-    // Only a *different* installed version needs its own line; the described
-    // release's own withdrawal is already reported as `withdrawal_reason`.
     let installed_withdrawal_reason = installed
         .filter(|version| *version != release.version)
         .and_then(|version| installed_withdrawal(plugin, version));
@@ -456,8 +440,6 @@ async fn install(requests: &[String], offline: bool, catalog: Option<&str>) -> R
 }
 
 async fn update(requested: &[String], offline: bool, catalog: Option<&str>) -> Result<(), String> {
-    // The lock finishes any interrupted operation, so hold it before reading
-    // installations: a half-applied update has no state worth deciding from.
     let config = crate::plugin_catalog::config_dir()?;
     let _lock = InstallLock::acquire(&config)?;
     let installed = crate::plugin_install::installed()?;
@@ -487,8 +469,6 @@ async fn update(requested: &[String], offline: bool, catalog: Option<&str>) -> R
         println!("No managed plugins are installed.");
         return Ok(());
     }
-    // Triaged before the catalog is fetched: when nothing is updatable there is
-    // no reason to reach the network at all.
     let (mut ready, refused) = triage(&managed, ids);
     let mut unresolved = Vec::new();
     for (id, reason) in refused {
@@ -563,9 +543,6 @@ async fn update(requested: &[String], offline: bool, catalog: Option<&str>) -> R
                 );
                 unresolved.push(id);
             }
-            // Nothing newer is not the same as nothing wrong: the version in
-            // use may since have been withdrawn, and that is the one thing an
-            // update run must not stay quiet about.
             UpdatePlan::Withdrawn { reason, newest } => {
                 eprintln!(
                     "warning: {} is installed at {}, which was withdrawn: {}; \
@@ -609,9 +586,6 @@ async fn update(requested: &[String], offline: bool, catalog: Option<&str>) -> R
     }
 }
 
-/// Split the requested IDs into the installations an update run can work on and
-/// the ones it can only report. One unusable installation is that
-/// installation's problem: it used to leave every other plugin un-updated.
 fn triage(
     managed: &HashMap<&str, &InstalledPackage>,
     ids: Vec<String>,
@@ -641,9 +615,6 @@ fn triage(
     (ready, refused)
 }
 
-/// What an update run should do about one installed plugin. A plugin the
-/// catalog can no longer serve is that plugin's problem: reporting it as a
-/// plan rather than an error is what keeps it from cancelling the whole run.
 #[derive(Debug, PartialEq, Eq)]
 enum UpdatePlan {
     Newer,
@@ -683,9 +654,6 @@ fn update_plan(catalog: &Catalog, id: &str, current: &Version) -> UpdatePlan {
         return UpdatePlan::Newer;
     }
     let Some(release) = released(selected.plugin, &installed) else {
-        // Newer than anything installable and absent from the index: the entry
-        // was dropped rather than withdrawn, so there is no reason to report
-        // and nothing to update to. Calling that current said the opposite.
         return UpdatePlan::Unlisted {
             newest: available.to_string(),
         };
@@ -699,10 +667,6 @@ fn update_plan(catalog: &Catalog, id: &str, current: &Version) -> UpdatePlan {
     }
 }
 
-/// What an activation batch left behind: whether anything reached the plugins
-/// directory, and which packages did not. A package that fails after an earlier
-/// one succeeded still leaves a running session holding stale packages, so the
-/// two answers are kept apart.
 struct Activated {
     any: bool,
     failed: Vec<String>,
@@ -710,8 +674,6 @@ struct Activated {
 
 impl Activated {
     fn report(self) -> Result<(), String> {
-        // Ordered before the failure: what already went in has to be reloaded
-        // whether or not a later package in the same batch made it.
         if self.any {
             println!("Run :reload in an existing sofka session to load the changes.");
         }
@@ -767,8 +729,6 @@ fn activate(prepared: Vec<crate::plugin_install::PreparedPackage>) -> Activated 
 
 fn list(json: bool) -> Result<(), String> {
     let packages = crate::plugin_install::installed()?;
-    // Withdrawals come from whatever was last fetched; list never reaches the
-    // network, and having no cache at all is not an error.
     let cached = crate::plugin_catalog::cached();
     let rows = list_rows(&packages, cached.as_ref().map(|snapshot| &snapshot.catalog));
     if rows.iter().any(|row| row.withdrawal_reason.is_some())
@@ -833,8 +793,6 @@ fn list_rows<'a>(
 fn remove(ids: &[String]) -> Result<(), String> {
     let config = crate::plugin_catalog::config_dir()?;
     let _lock = InstallLock::acquire(&config)?;
-    // Whatever came out before a failure is still out, and saying so is the
-    // difference between "re-run it" and "some of that already happened".
     let (removed, failure) = match crate::plugin_install::remove(ids) {
         Ok(removed) => (removed, None),
         Err(refused) => (refused.removed, Some(refused.error)),
@@ -866,9 +824,6 @@ fn report_missing_requirements(
     Ok(())
 }
 
-/// The requirement's command and every alternative that satisfies it. Describe
-/// and the missing-tool warning have to agree: a user who already has the
-/// alternative installed needs both to say so.
 fn requirement_names(requirement: &crate::plugin_catalog::RuntimeRequirement) -> String {
     std::iter::once(requirement.name.as_str())
         .chain(requirement.alternatives.iter().map(String::as_str))
@@ -876,8 +831,6 @@ fn requirement_names(requirement: &crate::plugin_catalog::RuntimeRequirement) ->
         .join(" or ")
 }
 
-/// External tools a request needs but this machine does not have. Reported, not
-/// enforced: a missing tool never stops a valid package from being installed.
 fn missing_requirements(
     snapshot: &CatalogSnapshot,
     requests: &[String],
@@ -1020,8 +973,6 @@ mod tests {
         }
     }
 
-    /// The documented field set of one JSON row, sorted: object key order is
-    /// not part of the contract, the field set is.
     fn keys(value: &serde_json::Value) -> Vec<&str> {
         let mut keys: Vec<_> = value
             .as_object()
@@ -1124,14 +1075,11 @@ mod tests {
             release("0.2.0", "withdrawn", Some("corrupts reports")),
         ]));
         let plugin = catalog.find("resource-summary").unwrap();
-        // Nothing newer is installable, so update has nothing to do — but the
-        // version in use was withdrawn, which is the whole point of saying so.
         assert_eq!(
             installed_withdrawal(plugin, "0.2.0"),
             Some("corrupts reports")
         );
         assert_eq!(installed_withdrawal(plugin, "0.1.0"), None);
-        // The newest installable version really is the older one.
         assert_eq!(plugin.latest_compatible().unwrap().version, "0.1.0");
     }
 
@@ -1141,7 +1089,6 @@ mod tests {
             (false, false, false, false),
             (true, false, false, true),
             (false, true, false, true),
-            // Traffic generation prompts too; describe used to say it did not.
             (false, false, true, true),
         ];
         for (confirm, dangerous, network_load, expected) in variants {
@@ -1225,7 +1172,6 @@ mod tests {
             Some("corrupts reports")
         );
 
-        // Describing the withdrawn release itself must not say it twice.
         let withdrawn = plugin
             .versions
             .iter()
@@ -1302,7 +1248,6 @@ mod tests {
             None
         );
 
-        // A version the catalog never listed carries no withdrawal either.
         let unknown = package("9.9.9");
         assert_eq!(
             list_rows(&unknown, Some(&catalog))[0].withdrawal_reason,
@@ -1339,7 +1284,6 @@ mod tests {
                 "resource-summary requires sofka-absent-tool-40412 or sofka-absent-tool-40413 — brew install absent"
             ]
         );
-        // Reporting a requirement is not a failure, and an unknown ID still is.
         report_missing_requirements(&snapshot, &requests).unwrap();
         assert!(missing_requirements(&snapshot, &["absent".to_string()]).is_err());
     }
@@ -1379,8 +1323,6 @@ mod tests {
             ),
         ]);
 
-        // The success is reported apart from the failure, so the reload notice
-        // still reaches a session holding the package that did land.
         assert!(error.any);
         let error = error.report().unwrap_err();
         assert_eq!(error, "failed to activate: bad");
@@ -1445,7 +1387,6 @@ mod tests {
         assert_eq!(rows[0].withdrawal_reason, None);
     }
 
-    /// What search and describe actually consume: installed versions by ID.
     fn installed_rows(packages: &[InstalledPackage]) -> BTreeMap<(String, String), String> {
         packages
             .iter()
@@ -1490,8 +1431,6 @@ mod tests {
     #[test]
     fn one_plugin_the_catalog_cannot_serve_never_cancels_an_update_run() {
         let version = |v: &str| Version::parse(v).unwrap();
-        // Every release recalled, so there is nothing to update to. This used
-        // to abort the run and skip every other installed plugin with it.
         let catalog = catalog(serde_json::json!([release(
             "1.0.0",
             "withdrawn",
@@ -1501,12 +1440,9 @@ mod tests {
             update_plan(&catalog, "resource-summary", &version("1.0.0")),
             UpdatePlan::Unavailable {
                 error: "plugin resource-summary has no compatible stable version".into(),
-                // The reason the installed version is unusable is the part the
-                // run exists to say, and it survives the failure to select.
                 withdrawn: Some("leaks secrets".into()),
             }
         );
-        // A plugin the catalog dropped is reported the same way, not fatally.
         assert_eq!(
             update_plan(&catalog, "departed", &version("1.0.0")),
             UpdatePlan::Unavailable {
@@ -1540,8 +1476,6 @@ mod tests {
                 )
             })
             .collect();
-        // The text view printed the bare name, so a user who already had the
-        // alternative installed could not tell that it counted.
         assert_eq!(
             lines,
             [
@@ -1558,9 +1492,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&config);
         std::fs::create_dir_all(config.join("plugins")).unwrap();
 
-        // A prepared package with no stage is the "already installed, intact"
-        // outcome. Nothing reached the plugins directory, so nothing needs a
-        // reload — saying otherwise sent the user to a session with no change.
         let outcome = activate(vec![crate::plugin_install::PreparedPackage::unchanged(
             "sample",
             "1.0.0",
@@ -1598,8 +1529,6 @@ mod tests {
         let ids = ["clean", "edited", "absent"].map(str::to_owned).to_vec();
 
         let (ready, refused) = triage(&managed, ids);
-        // The edited package used to abort the run before the catalog was even
-        // fetched, so "clean" never got its update.
         assert_eq!(ready, ["clean"]);
         assert_eq!(
             refused,
@@ -1625,16 +1554,12 @@ mod tests {
             release("2.0.0", "withdrawn", Some("corrupts reports")),
         ]));
 
-        // 3.0.0 was published once and the entry has since been dropped, not
-        // withdrawn. Nothing newer is installable and there is no reason to
-        // report, which used to read as "current at 3.0.0" and exit clean.
         assert_eq!(
             update_plan(&catalog, "resource-summary", &version("3.0.0")),
             UpdatePlan::Unlisted {
                 newest: "1.0.0".into()
             }
         );
-        // A version the catalog still lists keeps its own answer.
         assert_eq!(
             update_plan(&catalog, "resource-summary", &version("2.0.0")),
             UpdatePlan::Withdrawn {

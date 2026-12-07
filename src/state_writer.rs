@@ -1,16 +1,3 @@
-//! Serialized off-thread writes for small pieces of persistent UI state.
-//!
-//! Namespace, sort, and fleet choices are changed from input handlers on the
-//! render/event-loop thread. Filesystems can stall unpredictably, so the live
-//! app hands snapshots to one ordered worker instead of doing TOML encoding,
-//! directory creation, and writes inline. A single queue prevents two rapid
-//! changes to the same file from completing out of order. Queued namespace
-//! and sort changes are merged per key. Fleet saves keep the newest snapshot.
-//!
-//! Teardown drains the queue but never waits forever: a state directory on a
-//! stalled network filesystem must not hold the process open after the TUI has
-//! handed the terminal back.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -23,16 +10,12 @@ use tokio::sync::mpsc::Sender as UiSender;
 
 use crate::store::Msg;
 
-/// How long teardown waits for the worker to finish its queue before giving up
-/// and letting the process exit without it.
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
 
 enum Write {
     Fleet(crate::fleet::FleetMarks, PathBuf),
     Namespace(crate::nsmem::NamespaceMemory, PathBuf),
     Sort(crate::sortmem::SortMemory, PathBuf),
-    /// Test-only: a write of known duration, so teardown's grace period can be
-    /// observed without a genuinely stalled filesystem.
     #[cfg(test)]
     Stall(Duration, PathBuf),
     #[cfg(test)]
@@ -74,35 +57,29 @@ impl Write {
     }
 }
 
-/// Failures the UI has not acknowledged handling, for [`StateWriter::drop`]
-/// to print once the terminal is back. Each occurrence gets its own id so an
-/// acknowledgement for one repeated error cannot hide a later one.
 type PendingFailures = Arc<Mutex<BTreeMap<u64, String>>>;
 
-/// How the worker thread gets a failed write in front of the user.
 struct Reporting {
     ui_tx: UiSender<Msg>,
-    /// Set by [`StateWriter::drop`] before the queue closes: past that point
-    /// nothing drains the UI channel, so `Msg` would go nowhere.
     draining: Arc<AtomicBool>,
     pending_failures: PendingFailures,
     next_failure_id: AtomicU64,
 }
 
 impl Reporting {
-    /// Perform one write, making sure a failure is recorded somewhere.
-    ///
-    /// This thread deliberately never touches stderr while the app is live:
-    /// the TUI owns the alternate screen, and ratatui only repaints cells it
-    /// sees change, so a stray line would stay smeared across the table until
-    /// something else happened to overwrite it. The status line is the one
-    /// channel that reaches the user safely.
-    ///
-    /// Enqueue success is not proof of delivery: the event loop may stop before
-    /// handling a queued message. Record the failure first and let the UI
-    /// acknowledge it only when `App::handle_msg` actually processes it. Any
-    /// failure still pending at teardown is printed after the TUI releases the
-    /// terminal.
+    // Perform one write, making sure a failure is recorded somewhere.
+    //
+    // This thread deliberately never touches stderr while the app is live:
+    // the TUI owns the alternate screen, and ratatui only repaints cells it
+    // sees change, so a stray line would stay smeared across the table until
+    // something else happened to overwrite it. The status line is the one
+    // channel that reaches the user safely.
+    //
+    // Enqueue success is not proof of delivery: the event loop may stop before
+    // handling a queued message. Record the failure first and let the UI
+    // acknowledge it only when `App::handle_msg` actually processes it. Any
+    // failure still pending at teardown is printed after the TUI releases the
+    // terminal.
     fn report(&self, write: Write) {
         let Err(error) = write.run() else { return };
         let id = self.next_failure_id.fetch_add(1, Ordering::Relaxed);
@@ -110,20 +87,17 @@ impl Reporting {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(id, error.clone());
-        // This flag only avoids a useless send. A stale read is harmless:
-        // without an acknowledgement the retained failure still survives.
         if !self.draining.load(Ordering::Relaxed) {
             let _ = self.ui_tx.try_send(Msg::StateWriteFailed { id, error });
         }
     }
 }
 
-/// Handle to the ordered state-write worker.
 pub struct StateWriter {
     tx: Option<Sender<Write>>,
     worker: Option<JoinHandle<()>>,
-    /// Disconnects when the worker returns. Teardown waits on this rather than
-    /// on [`JoinHandle::join`], which has no deadline.
+    // Disconnects when the worker returns. Teardown waits on this rather than
+    // on [`JoinHandle::join`], which has no deadline.
     finished: Receiver<()>,
     draining: Arc<AtomicBool>,
     pending_failures: PendingFailures,
@@ -149,16 +123,12 @@ impl StateWriter {
         let worker = std::thread::Builder::new()
             .name("sofka-state-writer".into())
             .spawn(move || {
-                // Never sent on; dropping it with the thread is the signal.
-                let _finished_tx = finished_tx;
                 while let Ok(first) = rx.recv() {
                     let Ok(second) = rx.try_recv() else {
                         reporting.report(first);
                         continue;
                     };
                     let mut pending = vec![first];
-                    // Merge pending keys before writing each file. Fleet
-                    // snapshots still replace earlier Fleet snapshots.
                     for next in std::iter::once(second).chain(rx.try_iter()) {
                         if let Some(slot) =
                             pending.iter_mut().find(|write| write.path() == next.path())
@@ -180,6 +150,7 @@ impl StateWriter {
                         reporting.report(write);
                     }
                 }
+                drop(finished_tx);
             })
             .map_err(|e| format!("failed to start state writer: {e}"))?;
         Ok(Self {
@@ -212,9 +183,6 @@ impl StateWriter {
         self.send(Write::Sort(state, path))
     }
 
-    /// Mark a failure notice as handled by the live UI. Until this happens the
-    /// worker retains it for the exit summary, even when channel enqueue
-    /// succeeded.
     pub(crate) fn acknowledge_failure(&self, id: u64) {
         self.pending_failures
             .lock()
@@ -222,17 +190,11 @@ impl StateWriter {
             .remove(&id);
     }
 
-    /// Shared view of failures not yet acknowledged by the UI. A handle rather
-    /// than a snapshot lets tests inspect it after teardown, when shutdown-only
-    /// failures are recorded.
     #[cfg(test)]
     fn pending_failures_handle(&self) -> PendingFailures {
         Arc::clone(&self.pending_failures)
     }
 
-    /// The exit summary's lines. Per-occurrence ids keep acknowledgement
-    /// precise, but a user staring at a broken disk wants one line per
-    /// distinct problem, not one per failed keystroke.
     fn failure_summary(&self) -> BTreeSet<String> {
         self.pending_failures
             .lock()
@@ -266,19 +228,8 @@ impl StateWriter {
 
 impl Drop for StateWriter {
     fn drop(&mut self) {
-        // Nothing reads the UI channel from here on, so failures have to be
-        // stashed for the summary below instead of sent as `Msg`.
         self.draining.store(true, Ordering::Relaxed);
-        // Closing the queue lets the worker drain every accepted snapshot.
-        // Waiting for it makes the last UI choice durable before process exit.
         self.tx.take();
-        // But only for so long. `join` would wait forever, and a state
-        // directory on a stalled network filesystem would then hang the
-        // process after the terminal had already been handed back — a quit
-        // that never finishes, with nothing on screen to explain it. Past the
-        // grace period the worker is left detached and the process exits;
-        // whatever it was writing is lost, which is what a kill would have
-        // done anyway.
         match self.finished.recv_timeout(self.grace) {
             Err(RecvTimeoutError::Timeout) => {
                 self.worker.take();
@@ -294,9 +245,6 @@ impl Drop for StateWriter {
                 }
             }
         }
-        // stderr is safe here and only here: `App` is dropped after the TUI
-        // has released the terminal, so this lands on the user's shell rather
-        // than smearing across a live alternate screen.
         for error in self.failure_summary() {
             eprintln!("warning: state not saved: {error}");
         }
@@ -632,7 +580,6 @@ mod tests {
     fn teardown_gives_up_on_a_stalled_worker() {
         let (ui_tx, _ui_rx) = tokio::sync::mpsc::channel(1);
         let writer = StateWriter::with_grace(ui_tx, Duration::from_millis(50)).unwrap();
-        // Stands in for a state directory on an unresponsive network mount.
         writer
             .stall(Duration::from_secs(10), PathBuf::from("/stalled"))
             .unwrap();
@@ -654,8 +601,6 @@ mod tests {
         let parent_file = dir.join("not-a-directory");
         std::fs::write(&parent_file, "x").unwrap();
         let impossible_path = parent_file.join("sort.toml");
-        // One slot, already occupied: the worker's `try_send` cannot land, so
-        // the failure has nowhere to go but the exit summary.
         let (ui_tx, _ui_rx) = tokio::sync::mpsc::channel(1);
         ui_tx
             .try_send(Msg::StateWriteFailed {
@@ -683,10 +628,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// The case the old `reports_background_write_failures_to_the_ui` was
-    /// accidentally covering: a write that only fails once teardown has begun.
-    /// Nothing drains the event channel by then, so the notice has to end up in
-    /// the exit summary instead of being posted into a channel no one reads.
     #[test]
     fn failures_during_the_shutdown_drain_reach_the_exit_summary() {
         let dir = std::env::temp_dir().join(format!("sofka-state-drain-{}", std::process::id()));
@@ -695,14 +636,10 @@ mod tests {
         let parent_file = dir.join("not-a-directory");
         std::fs::write(&parent_file, "x").unwrap();
         let impossible_path = parent_file.join("sort.toml");
-        // Roomy channel and a generous grace: neither a full channel nor an
-        // expired deadline can be what redirects this failure.
         let (ui_tx, mut ui_rx) = tokio::sync::mpsc::channel(8);
         let writer = StateWriter::with_grace(ui_tx, Duration::from_secs(5)).unwrap();
         let pending_failures = writer.pending_failures_handle();
 
-        // Hold the worker so the failing write is still queued when `drop`
-        // runs, and therefore only reaches disk during the drain.
         writer
             .stall(Duration::from_millis(50), PathBuf::from("/stall"))
             .unwrap();
@@ -738,9 +675,6 @@ mod tests {
             .save_sort(crate::sortmem::SortMemory::default(), impossible_path)
             .unwrap();
 
-        // Read while the writer is still live. Dropping it first would test
-        // the opposite path: teardown stops using the UI channel precisely
-        // because nothing drains it once the event loop has stopped.
         let deadline = Instant::now() + Duration::from_secs(5);
         let (id, error) = loop {
             match ui_rx.try_recv() {
@@ -755,8 +689,6 @@ mod tests {
         assert!(error.contains("sort.toml"), "{error}");
         assert_eq!(pending_failures.lock().unwrap().get(&id), Some(&error));
 
-        // `App::handle_msg` performs this acknowledgement after it has
-        // actually processed the notice.
         writer.acknowledge_failure(id);
         assert!(pending_failures.lock().unwrap().is_empty());
 
@@ -768,8 +700,6 @@ mod tests {
     fn the_exit_summary_collapses_repeats_of_the_same_problem() {
         let (ui_tx, _ui_rx) = tokio::sync::mpsc::channel(1);
         let writer = StateWriter::new(ui_tx).unwrap();
-        // One unreachable state file written repeatedly is one problem, however
-        // many keystrokes hit it.
         let pending = writer.pending_failures_handle();
         {
             let mut pending = pending.lock().unwrap();
@@ -778,7 +708,6 @@ mod tests {
             pending.insert(3, "namespaces.toml: Permission denied".into());
         }
 
-        // Acknowledgement still tracks every occurrence separately.
         assert_eq!(writer.pending_failure_count(), 3);
         assert_eq!(
             writer.failure_summary().into_iter().collect::<Vec<_>>(),
@@ -789,9 +718,6 @@ mod tests {
         );
     }
 
-    /// Regression test for the shutdown race: putting a notice in the channel
-    /// does not mean the event loop handled it. If quit wins the event-loop
-    /// select, the queued notice must remain pending for the exit summary.
     #[test]
     fn queued_but_unhandled_failure_is_kept_for_the_exit_summary() {
         let dir = std::env::temp_dir().join(format!("sofka-state-queued-{}", std::process::id()));
@@ -808,8 +734,6 @@ mod tests {
             .save_sort(crate::sortmem::SortMemory::default(), impossible_path)
             .unwrap();
 
-        // Wait until `try_send` has succeeded, but deliberately do not receive
-        // or acknowledge the event, matching an event loop that already quit.
         let deadline = Instant::now() + Duration::from_secs(5);
         while ui_rx.len() != 1 {
             assert!(Instant::now() < deadline, "failure notice was not queued");

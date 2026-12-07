@@ -3,12 +3,11 @@ use std::collections::{HashMap, HashSet};
 use futures_util::stream::{self, StreamExt};
 
 use super::*;
-use crate::explain::{EndpointSummary, ExtraEvidence, Listed, Lookup};
+use crate::explain::{EndpointSummary, ExtraEvidence, Listed, Lookup, ResolvedLookup, StoreKey};
 
 const MAX_EXPLAIN_REFS: usize = 16;
 const MAX_EXPLAIN_CONCURRENCY: usize = 8;
 
-/// Resolved API kinds that [`gather_evidence`] may query off-thread.
 #[derive(Clone, Default)]
 pub(super) struct ExplainKinds {
     pub pods: Option<Kind>,
@@ -104,16 +103,11 @@ impl App {
         }
     }
 
-    /// Open the deterministic "why is this unhealthy?" view for the selection.
-    /// Evidence (owned pods, recent events) is gathered off-thread and arrives
-    /// as [`Msg::Explain`]; [`crate::explain`] turns it into ranked findings.
     pub(super) fn open_explain(&mut self) {
         if self.kind.is_none() {
             self.flash_warn("select a resource first");
             return;
         }
-        // Helm rows are synthetic (backed by storage Secrets) — nothing to
-        // diagnose against the Kubernetes health model.
         if matches!(self.kind_plural.as_str(), "helm" | "helmhistory") {
             self.flash_warn("explain is not available for Helm releases");
             return;
@@ -144,7 +138,6 @@ impl App {
         self.spawn_explain();
     }
 
-    /// `r` in the explain view — re-gather the evidence for the same object.
     pub(super) fn refresh_explain(&mut self) {
         if self.refresh_task.is_some() {
             self.stop_resource_refresh();
@@ -154,8 +147,6 @@ impl App {
         }
     }
 
-    /// Gather owned pods and recent events for [`Self::explain_source`], run the
-    /// deterministic analysis, and hand the findings back via [`Msg::Explain`].
     fn spawn_explain(&mut self) {
         let Some(source) = self.explain_refresh_source.clone() else {
             return;
@@ -259,10 +250,6 @@ impl App {
             (Some(Action::Refresh), _) => self.refresh_explain(),
             (Some(Action::AutoRefresh), _) => self.toggle_resource_refresh(),
             (Some(Action::Wrap), _) => self.toggle_findings_wrap(),
-            // Direct evidence navigation: jump to the resource behind the
-            // selected finding (⏎), or open its events (E) / logs (l). With no
-            // target on the current line, E/l fall back to the object being
-            // explained — so the whole evidence trail is one keystroke away.
             (Some(Action::Accept), _) => self.explain_goto(),
             (Some(Action::Events), _) => self.explain_events(),
             (Some(Action::Logs), _) => self.explain_logs(),
@@ -273,15 +260,12 @@ impl App {
         }
     }
 
-    /// `w` in a findings view: fold long findings onto more rows, or clip them
-    /// at the right edge for a denser overview.
     pub(super) fn toggle_findings_wrap(&mut self) {
         self.findings_wrap = !self.findings_wrap;
         self.flash = format!("wrap: {}", if self.findings_wrap { "on" } else { "off" });
         self.flash_err = false;
     }
 
-    /// The navigation target of the highlighted finding, if any.
     fn selected_target(&self) -> Option<crate::explain::Target> {
         self.explain_state
             .selected()
@@ -289,9 +273,6 @@ impl App {
             .and_then(|f| f.target.clone())
     }
 
-    /// ⏎ — land on the resource behind the selected finding (a blocking pod,
-    /// Service, Secret, Gateway, workload, Issuer, SecretStore, etc.), as a
-    /// name-filtered table view.
     fn explain_goto(&mut self) {
         let Some(t) = self.selected_target() else {
             self.flash_warn("no resource to jump to on this line");
@@ -312,8 +293,6 @@ impl App {
         self.mode = Mode::Table;
     }
 
-    /// `E` — open the event stream for the selected finding's target, or (no
-    /// target) the object being explained.
     fn explain_events(&mut self) {
         match self.selected_target() {
             Some(t) => self.open_events_for(t.name, t.namespace.unwrap_or_default(), None),
@@ -321,8 +300,6 @@ impl App {
         }
     }
 
-    /// `l` — stream logs for the selected finding's target pod, or (no target)
-    /// the object being explained.
     fn explain_logs(&mut self) {
         match self.selected_target() {
             Some(t) if t.plural == "pods" => {
@@ -584,12 +561,9 @@ async fn fetch_secrets(
     }
 }
 
-/// What [`crate::explain`] reads besides the object itself.
 pub(super) struct Gathered {
-    pub(super) pods: Vec<DynamicObject>,
-    pub(super) pods_listed: bool,
-    pub(super) related: Vec<DynamicObject>,
-    pub(super) related_listed: bool,
+    pub(super) pods: Option<Vec<DynamicObject>>,
+    pub(super) related: Option<Vec<DynamicObject>>,
     pub(super) storage_classes: Option<Vec<DynamicObject>>,
     pub(super) events: Vec<DynamicObject>,
     pub(super) events_v1: bool,
@@ -607,10 +581,8 @@ impl Gathered {
             kind,
             plural,
             obj,
-            pods: &self.pods,
-            pods_listed: self.pods_listed,
-            related: &self.related,
-            related_listed: self.related_listed,
+            pods: self.pods.as_deref(),
+            related: self.related.as_deref(),
             storage_classes: self.storage_classes.as_deref(),
             events: &self.events,
             events_v1: self.events_v1,
@@ -619,11 +591,19 @@ impl Gathered {
     }
 }
 
-/// Collect the evidence for one object: the pods it owns, runs, or serves,
-/// related objects (Jobs, EndpointSlices/Endpoints, IngressClasses, backend
-/// Services, TLS/target Secrets, Gateways, HPA targets, cert-manager issuance
-/// chains, External Secrets stores), and recent events regarding all of them.
-/// Failures degrade honestly and are never mistaken for missing objects.
+fn record_listed(
+    listed: Result<Vec<DynamicObject>, String>,
+    warn: &mut Option<String>,
+) -> Option<Vec<DynamicObject>> {
+    match listed {
+        Ok(items) => Some(items),
+        Err(e) => {
+            warn.get_or_insert(e);
+            None
+        }
+    }
+}
+
 pub(super) async fn gather_evidence(
     client: &Client,
     plural: &str,
@@ -636,12 +616,10 @@ pub(super) async fn gather_evidence(
     let pods_kind = kinds.pods.as_ref().map(|k| (&k.ar, k.namespaced));
     let events_kind = kinds.events.as_ref().map(|k| (&k.ar, k.namespaced));
 
-    let mut related = Ok(Vec::new());
+    let mut related: Option<Vec<DynamicObject>> = None;
     let mut extra = ExtraEvidence::default();
     let mut extra_event_objs: Vec<DynamicObject> = Vec::new();
 
-    // Many users may not list cluster-scoped StorageClasses. The analysis
-    // then says the class is unknown rather than missing.
     let storage_classes = if plural == "persistentvolumeclaims" {
         let classes = ApiResource::erase::<k8s_openapi::api::storage::v1::StorageClass>(&());
         list_with(client, &classes, false, "", &ListParams::default())
@@ -652,65 +630,81 @@ pub(super) async fn gather_evidence(
     };
 
     let labels = |selector: &str| ListParams::default().labels(selector);
-    let pods: Result<Vec<DynamicObject>, String> = match (plural, pods_kind) {
-        ("pods", _) => Ok(vec![obj.clone()]),
+    let pods: Option<Vec<DynamicObject>> = match (plural, pods_kind) {
+        ("pods", _) => Some(vec![obj.clone()]),
         (
             "deployments" | "statefulsets" | "daemonsets" | "replicasets" | "poddisruptionbudgets",
             Some((ar, nsd)),
         ) => match label_selector(obj, "matchLabels") {
-            Some(selector) => list_with(client, ar, nsd, ns, &labels(&selector)).await,
-            None => Ok(Vec::new()),
+            Some(selector) => record_listed(
+                list_with(client, ar, nsd, ns, &labels(&selector)).await,
+                warn,
+            ),
+            None => Some(Vec::new()),
         },
         ("services", Some((ar, nsd))) => {
             if obj.data.pointer("/spec/type").and_then(Value::as_str) == Some("ExternalName") {
-                Ok(Vec::new())
+                Some(Vec::new())
             } else {
                 match label_selector(obj, "selector") {
-                    Some(selector) => list_with(client, ar, nsd, ns, &labels(&selector)).await,
-                    None => Ok(Vec::new()),
+                    Some(selector) => record_listed(
+                        list_with(client, ar, nsd, ns, &labels(&selector)).await,
+                        warn,
+                    ),
+                    None => Some(Vec::new()),
                 }
             }
         }
         // A Job's selector can be set by hand and match other pods, so keep
         // only the pods the Job created.
         ("jobs", Some((ar, nsd))) => match label_selector(obj, "matchLabels") {
-            Some(selector) => list_with(client, ar, nsd, ns, &labels(&selector))
-                .await
-                .map(|pods| owned_by(pods, obj)),
-            None => Ok(Vec::new()),
+            Some(selector) => record_listed(
+                list_with(client, ar, nsd, ns, &labels(&selector))
+                    .await
+                    .map(|pods| owned_by(pods, obj)),
+                warn,
+            ),
+            None => Some(Vec::new()),
         },
         ("nodes", Some((ar, nsd))) => {
             let params = ListParams::default().fields(&format!("spec.nodeName={name}"));
-            list_with(client, ar, nsd, "", &params).await
+            record_listed(list_with(client, ar, nsd, "", &params).await, warn)
         }
-        ("persistentvolumeclaims", Some((ar, nsd))) => {
+        ("persistentvolumeclaims", Some((ar, nsd))) => record_listed(
             list_with(client, ar, nsd, ns, &ListParams::default())
                 .await
-                .map(|pods| pods.into_iter().filter(|p| mounts_claim(p, name)).collect())
-        }
+                .map(|pods| pods.into_iter().filter(|p| mounts_claim(p, name)).collect()),
+            warn,
+        ),
         ("cronjobs", pods_kind) => {
             let jobs = ApiResource::erase::<k8s_openapi::api::batch::v1::Job>(&());
-            related = list_with(client, &jobs, true, ns, &ListParams::default())
-                .await
-                .map(|jobs| owned_by(jobs, obj));
-            let latest = related.as_ref().ok().and_then(|jobs| {
+            related = record_listed(
+                list_with(client, &jobs, true, ns, &ListParams::default())
+                    .await
+                    .map(|jobs| owned_by(jobs, obj)),
+                warn,
+            );
+            let latest = related.as_deref().and_then(|jobs| {
                 jobs.iter()
                     .max_by_key(|j| j.metadata.creation_timestamp.as_ref().map(|t| t.0))
             });
             match (pods_kind, latest) {
                 (Some((ar, nsd)), Some(job)) => match label_selector(job, "matchLabels") {
-                    Some(selector) => list_with(client, ar, nsd, ns, &labels(&selector))
-                        .await
-                        .map(|pods| owned_by(pods, job)),
-                    None => Ok(Vec::new()),
+                    Some(selector) => record_listed(
+                        list_with(client, ar, nsd, ns, &labels(&selector))
+                            .await
+                            .map(|pods| owned_by(pods, job)),
+                        warn,
+                    ),
+                    None => Some(Vec::new()),
                 },
-                _ => Ok(Vec::new()),
+                (Some(_), None) => Some(Vec::new()),
+                (None, _) => None,
             }
         }
-        _ => Ok(Vec::new()),
+        _ => None,
     };
 
-    // Kind-specific networking, scaling, and CRD evidence.
     match plural {
         "services" => {
             if obj.data.pointer("/spec/type").and_then(Value::as_str) != Some("ExternalName") {
@@ -799,19 +793,24 @@ pub(super) async fn gather_evidence(
                 match resolved {
                     Some(k) => {
                         let lookup = get_lookup(client, &k.ar, k.namespaced, ns, &tref.name).await;
-                        extra.scale_target = Some((Some(qualified_plural(k)), lookup));
+                        extra.scale_target = Some(ResolvedLookup {
+                            plural: Some(qualified_plural(k)),
+                            lookup,
+                        });
                     }
                     None => {
-                        extra.scale_target = Some((
-                            None,
-                            Lookup::Unknown(format!("{} kind not in API discovery", tref.kind)),
-                        ));
+                        extra.scale_target = Some(ResolvedLookup {
+                            plural: None,
+                            lookup: Lookup::Unknown(format!(
+                                "{} kind not in API discovery",
+                                tref.kind
+                            )),
+                        });
                     }
                 }
             }
         }
         "certificates" => {
-            // Target Secret.
             if let Some(sec_name) = obj
                 .data
                 .pointer("/spec/secretName")
@@ -826,7 +825,6 @@ pub(super) async fn gather_evidence(
                 )
                 .await;
             }
-            // Referenced Issuer / ClusterIssuer.
             if let Some(iref) = crate::explain::cert_issuer_ref(obj) {
                 let key = (iref.group.to_lowercase(), iref.kind.to_lowercase());
                 match kinds.issuers.get(&key) {
@@ -834,17 +832,22 @@ pub(super) async fn gather_evidence(
                         let scope_ns = if k.namespaced { ns } else { "" };
                         let lookup =
                             get_lookup(client, &k.ar, k.namespaced, scope_ns, &iref.name).await;
-                        extra.issuer = Some((Some(qualified_plural(k)), lookup));
+                        extra.issuer = Some(ResolvedLookup {
+                            plural: Some(qualified_plural(k)),
+                            lookup,
+                        });
                     }
                     None => {
-                        extra.issuer = Some((
-                            None,
-                            Lookup::Unknown(format!("{} kind not in API discovery", iref.kind)),
-                        ));
+                        extra.issuer = Some(ResolvedLookup {
+                            plural: None,
+                            lookup: Lookup::Unknown(format!(
+                                "{} kind not in API discovery",
+                                iref.kind
+                            )),
+                        });
                     }
                 }
             }
-            // CertificateRequests -> Orders -> Challenges chain.
             if let Some(cr_kind) = kinds.certificaterequests.as_ref() {
                 let listed = list_lookup(
                     client,
@@ -960,7 +963,11 @@ pub(super) async fn gather_evidence(
             for sref in store_refs.into_iter().take(MAX_EXPLAIN_REFS) {
                 let is_cluster = sref.kind.eq_ignore_ascii_case("ClusterSecretStore");
                 let store_ns = if is_cluster { "" } else { ns };
-                let key = (sref.kind.clone(), store_ns.to_string(), sref.name.clone());
+                let key = StoreKey {
+                    kind: sref.kind.clone(),
+                    namespace: store_ns.to_string(),
+                    name: sref.name.clone(),
+                };
                 let kind_opt = if is_cluster {
                     kinds.clustersecretstores.as_ref()
                 } else {
@@ -970,17 +977,24 @@ pub(super) async fn gather_evidence(
                     Some(k) => {
                         let lookup =
                             get_lookup(client, &k.ar, k.namespaced, store_ns, &sref.name).await;
-                        extra
-                            .secret_stores
-                            .insert(key, (Some(qualified_plural(k)), lookup));
+                        extra.secret_stores.insert(
+                            key,
+                            ResolvedLookup {
+                                plural: Some(qualified_plural(k)),
+                                lookup,
+                            },
+                        );
                     }
                     None => {
                         extra.secret_stores.insert(
                             key,
-                            (
-                                None,
-                                Lookup::Unknown(format!("{} kind not in API discovery", sref.kind)),
-                            ),
+                            ResolvedLookup {
+                                plural: None,
+                                lookup: Lookup::Unknown(format!(
+                                    "{} kind not in API discovery",
+                                    sref.kind
+                                )),
+                            },
                         );
                     }
                 }
@@ -989,27 +1003,14 @@ pub(super) async fn gather_evidence(
         _ => {}
     }
 
-    let mut unwrap = |listed: Result<Vec<DynamicObject>, String>| match listed {
-        Ok(items) => (items, true),
-        Err(e) => {
-            warn.get_or_insert(e);
-            (Vec::new(), false)
-        }
-    };
-    let (pods, mut pods_listed) = unwrap(pods);
-    // Without a pods kind in discovery nothing was listed, so the empty set
-    // says nothing about which pods exist.
-    if pods_kind.is_none() && plural != "pods" {
-        pods_listed = false;
-    }
-    let (related, related_listed) = unwrap(related);
     let (events, events_v1) = match events_kind {
         Some((ar, nsd)) => {
             let v1 = ar.group == "events.k8s.io";
             let all = list_or_warn(client, ar, nsd, ns, warn).await;
             let regarding: Vec<DynamicObject> = pods
                 .iter()
-                .chain(&related)
+                .flatten()
+                .chain(related.iter().flatten())
                 .chain(&extra_event_objs)
                 .cloned()
                 .collect();
@@ -1019,9 +1020,7 @@ pub(super) async fn gather_evidence(
     };
     Gathered {
         pods,
-        pods_listed,
         related,
-        related_listed,
         storage_classes,
         events,
         events_v1,
@@ -1029,7 +1028,6 @@ pub(super) async fn gather_evidence(
     }
 }
 
-/// The objects `owner` owns.
 fn owned_by(objects: Vec<DynamicObject>, owner: &DynamicObject) -> Vec<DynamicObject> {
     let Some(uid) = owner.metadata.uid.as_deref() else {
         return objects;
@@ -1046,7 +1044,6 @@ fn owned_by(objects: Vec<DynamicObject>, owner: &DynamicObject) -> Vec<DynamicOb
         .collect()
 }
 
-/// Whether `pod` mounts the PersistentVolumeClaim `claim`.
 fn mounts_claim(pod: &DynamicObject, claim: &str) -> bool {
     pod.data
         .pointer("/spec/volumes")
@@ -1060,8 +1057,6 @@ fn mounts_claim(pod: &DynamicObject, claim: &str) -> bool {
         })
 }
 
-/// Keep only events that regard the object or one of its pods, matching by UID
-/// (falling back to name when an event carries no UID).
 pub(super) fn filter_events(
     all: &[DynamicObject],
     obj: &DynamicObject,
@@ -1074,8 +1069,6 @@ pub(super) fn filter_events(
         "involvedObject"
     };
     let mut uids: HashSet<&str> = HashSet::new();
-    // Without a UID an event is matched by namespace and name, so a pod of the
-    // same name in another namespace does not count.
     let mut names: HashSet<(&str, &str)> = HashSet::new();
     for o in std::iter::once(obj).chain(pods.iter()) {
         if let Some(u) = o.metadata.uid.as_deref() {
@@ -1103,8 +1096,6 @@ pub(super) fn filter_events(
         .collect()
 }
 
-/// The result of one explain gather: the re-read object, its findings, the
-/// pods the findings can point at, and a warning when evidence is partial.
 pub(super) struct Explained {
     pub(super) source: DynamicObject,
     pub(super) findings: Vec<crate::explain::Finding>,
@@ -1124,7 +1115,7 @@ pub(super) async fn gather_explain(
     Ok(Explained {
         source: obj,
         findings,
-        pods: gathered.pods,
+        pods: gathered.pods.unwrap_or_default(),
         warning,
     })
 }

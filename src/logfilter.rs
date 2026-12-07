@@ -1,17 +1,3 @@
-//! Log-view filter matching: substring, regex, and inverse.
-//!
-//! The `/` filter in the logs view accepts three forms, so a busy stream can be
-//! narrowed the way you'd expect from `grep`:
-//!
-//! - `text`        — case-insensitive substring (the default)
-//! - `/re/`        — a regular expression (case-insensitive)
-//! - `!text`,`!/re/` — inverse: keep the lines that *don't* match
-//!
-//! An empty filter matches everything. A malformed regex matches nothing and is
-//! flagged via [`LogMatcher::is_error`] so the view can say so instead of
-//! silently hiding the whole buffer.
-
-/// Severity detected with the same format rules as log colors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Severity {
     Error,
@@ -27,30 +13,21 @@ pub fn is_warning_or_error(line: &str) -> bool {
 pub fn severity(line: &str) -> Severity {
     let line = crate::ui::strip_ansi_if_present(line);
     let body = log_body(&line);
-    // Structured logs: read the level field directly (authoritative; a later
-    // "…error…" in the message can't override it).
     let structured = json_level(body);
     if let JsonLevel::Object(Some(severity)) = structured {
         return severity;
     }
-    // A JSON object without a usable top-level level keeps the text scan
-    // (`"msg":"request error: …"`), but a nested level is not its level;
-    // a complete object followed by trailing plain text (`{"level":30} WARN …`)
-    // also stays plain text.
     if matches!(structured, JsonLevel::NotJson)
         && let Some(severity) = json_field_severity(&line)
     {
         return severity;
     }
-    // Source labels and timestamps are skipped before the klog level.
     if klog_level(body, 'e') || klog_level(body, 'f') {
         return Severity::Error;
     }
     if klog_level(body, 'w') {
         return Severity::Warning;
     }
-    // Otherwise the leftmost level marker wins, since the level precedes the
-    // message; so a later "…the last error:" can't override a `warn` level.
     text_severity(&line)
 }
 
@@ -60,7 +37,6 @@ fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
         .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
 }
 
-/// Severity for a level token (ASCII case-insensitive).
 pub(crate) fn parse_level(level: &str) -> Severity {
     if starts_with_ignore_ascii_case(level, "err")
         || starts_with_ignore_ascii_case(level, "fatal")
@@ -111,8 +87,6 @@ fn text_severity(line: &str) -> Severity {
         .map_or(Severity::Other, |m| PATTERNS[m.pattern().as_usize()].1)
 }
 
-/// Read a JSON `"level"`, `"lvl"`, or `"severity"` field (string or pino
-/// numeric level) from a non-JSON or truncated line without heap allocation.
 fn json_field_severity(line: &str) -> Option<Severity> {
     json_field_key(line, b"\"level\"")
         .or_else(|| json_field_key(line, b"\"lvl\""))
@@ -163,10 +137,6 @@ enum JsonLevel {
     NotJson,
 }
 
-/// The top-level `level`, `lvl`, or `severity` of a JSON log line: a string
-/// such as `"warn"`, or a whole number as pino writes it. Nested fields are
-/// ignored and a repeated key keeps its last value, as in record view. The
-/// line is scanned without building a value, so a long record costs one pass.
 fn json_level(body: &str) -> JsonLevel {
     use serde::Deserializer as _;
     struct Levels;
@@ -215,8 +185,6 @@ fn json_level(body: &str) -> JsonLevel {
     )
 }
 
-/// A `level`, `lvl`, or `severity` value. Only a string or a whole number is a
-/// level; any other value is skipped without being built.
 struct Level(Option<Severity>);
 
 impl<'de> serde::Deserialize<'de> for Level {
@@ -276,8 +244,8 @@ impl<'de> serde::Deserialize<'de> for Level {
     }
 }
 
-/// pino and bunyan write levels as numbers: 10 trace, 20 debug, 30 info,
-/// 40 warn, 50 error, 60 fatal.
+// pino and bunyan write levels as numbers: 10 trace, 20 debug, 30 info,
+// 40 warn, 50 error, 60 fatal.
 fn numeric_level(level: u64) -> Severity {
     match level {
         10 | 20 => Severity::Debug,
@@ -301,7 +269,6 @@ fn log_body(mut line: &str) -> &str {
     line
 }
 
-/// Check for a klog level marker at the start of the message.
 fn klog_level(line: &str, level: char) -> bool {
     // `E0627 12:00:00`: level, MMDD, space, HH:MM:SS.
     let b = line.as_bytes();
@@ -322,35 +289,18 @@ fn klog_level(line: &str, level: char) -> bool {
         && field(12, 0..=59)
 }
 
-/// A compiled log filter. Cheap to query per line; build once when the filter
-/// text changes.
 pub struct LogMatcher {
     negate: bool,
     kind: Kind,
 }
 
-/// A compiled case-insensitive substring test.
-///
-/// Built once per filter change and queried per line. Also used on its own by
-/// the document search (`/` in a YAML/describe/events view), which wants plain
-/// substring semantics without the `!`/`/re/` grammar [`LogMatcher`] adds, and
-/// by the row filter's `"quoted"` terms.
 #[derive(Clone)]
 pub enum Substring {
-    /// ASCII pattern, matched by an Aho-Corasick automaton. For a single
-    /// pattern the crate picks its `memmem`/Teddy prefilter, which is
-    /// SSE2/AVX2 on x86-64 and NEON on aarch64 with a scalar fallback — chosen
-    /// at runtime, so one binary stays correct on every release target.
-    /// Replaces a hand-rolled sliding-window compare that re-scanned every
-    /// byte offset of every line, every frame.
     Ascii(Box<aho_corasick::AhoCorasick>),
-    /// Pattern whose *lowercased* form is not ASCII, so matching needs full
-    /// Unicode case folding. Stored lowercased.
     Unicode(String),
 }
 
 impl Substring {
-    /// Compile `pat` (which must not be empty).
     pub fn new(pat: &str) -> Self {
         // Lowercase first, then decide: Unicode lowercasing can land on ASCII
         // (the Kelvin sign U+212A lowercases to plain `k`), so the test has to
@@ -362,9 +312,6 @@ impl Substring {
                 .build([folded.as_bytes()])
             {
                 Ok(ac) => return Substring::Ascii(Box::new(ac)),
-                // Construction only fails on pathological pattern sets; a
-                // single literal can't hit that, but fall back rather than
-                // panic on a user-supplied filter.
                 Err(_) => return Substring::Unicode(folded),
             }
         }
@@ -373,28 +320,16 @@ impl Substring {
 
     pub fn matches(&self, line: &str) -> bool {
         match self {
-            // ASCII bytes can't occur inside a multi-byte UTF-8 sequence, so
-            // searching raw bytes is exact on any line — no allocation, and no
-            // UTF-8 boundary check needed.
             Substring::Ascii(ac) => ac.is_match(line.as_bytes()),
-            Substring::Unicode(s) => {
-                // A folded pattern containing a non-ASCII character cannot
-                // occur in a pure-ASCII line (lowercasing ASCII yields ASCII).
-                // Rejecting those without folding keeps the common case
-                // allocation-free — this arm used to lowercase every line in
-                // the buffer on every frame.
-                !line.is_ascii() && line.to_lowercase().contains(s)
-            }
+            Substring::Unicode(s) => !line.is_ascii() && line.to_lowercase().contains(s),
         }
     }
 }
 
 enum Kind {
-    /// Empty filter — everything matches.
     All,
     Substr(Substring),
     Regex(regex::Regex),
-    /// A `/…/` that failed to compile.
     BadRegex,
 }
 
@@ -408,22 +343,17 @@ impl Default for LogMatcher {
 }
 
 impl LogMatcher {
-    /// Compile `input` into a matcher. Never fails — a bad regex becomes a
-    /// [`Kind::BadRegex`] that matches nothing.
     pub fn new(input: &str) -> Self {
         let (negate, rest) = match input.strip_prefix('!') {
             Some(r) => (true, r),
             None => (false, input),
         };
         if rest.is_empty() {
-            // `` → All; `!` alone → negate All (matches nothing), which reads
-            // as "hide everything", a reasonable literal interpretation.
             return LogMatcher {
                 negate,
                 kind: Kind::All,
             };
         }
-        // `/pattern/` (at least the two slashes) is a regex.
         let kind = if rest.len() >= 2 && rest.starts_with('/') && rest.ends_with('/') {
             let pattern = &rest[1..rest.len() - 1];
             match regex::RegexBuilder::new(pattern)
@@ -439,17 +369,11 @@ impl LogMatcher {
         LogMatcher { negate, kind }
     }
 
-    /// Whether `line` passes the filter.
     pub fn matches(&self, line: &str) -> bool {
         self.matches_shown(line, None)
     }
 
-    /// Whether a line passes the filter, by its original text or by the text
-    /// the view shows in its place (a record row). A negated filter hides the
-    /// line if either form matches.
     pub fn matches_shown(&self, line: &str, shown: Option<&str>) -> bool {
-        // A broken regex hides everything (and `is_error` lets the UI explain),
-        // regardless of negation — negating a typo shouldn't reveal the buffer.
         if matches!(self.kind, Kind::BadRegex) {
             return false;
         }
@@ -461,7 +385,6 @@ impl LogMatcher {
         if matches!(self.kind, Kind::All) {
             return true;
         }
-        // Match the text the view shows, not its color codes.
         let line = crate::ui::strip_ansi_if_present(line);
         let line = line.as_ref();
         match &self.kind {
@@ -472,7 +395,6 @@ impl LogMatcher {
         }
     }
 
-    /// True when the filter is a `/…/` regex that didn't compile.
     pub fn is_error(&self) -> bool {
         matches!(self.kind, Kind::BadRegex)
     }
@@ -491,7 +413,6 @@ mod tests {
         assert_eq!(sev(r#"{"level":40,"msg":"x"}"#), Severity::Warning);
         assert_eq!(sev(r#"{"level":50,"msg":"x"}"#), Severity::Error);
         assert_eq!(sev(r#"{"level":60,"msg":"x"}"#), Severity::Error);
-        // A nested level is not the record's level.
         assert_eq!(
             sev(r#"{"context":{"level":50},"level":30,"msg":"ok"}"#),
             Severity::Other
@@ -500,13 +421,9 @@ mod tests {
             sev(r#"{"context":{"level":20},"level":"warn","msg":"x"}"#),
             Severity::Warning
         );
-        // A repeated key keeps its last value, as record view does.
         assert_eq!(sev(r#"{"level":30,"level":50,"msg":"x"}"#), Severity::Error);
-        // Only whole numbers are levels.
         assert_eq!(sev(r#"{"level":50.5,"msg":"ok"}"#), Severity::Other);
         assert_eq!(sev(r#"{"level":50e0,"msg":"ok"}"#), Severity::Other);
-        // A nested level is not used when the top-level one is missing or
-        // unusable, but the text still is.
         assert_eq!(
             sev(r#"{"context":{"level":"error"},"level":null,"msg":"ok"}"#),
             Severity::Other
@@ -516,7 +433,6 @@ mod tests {
             Severity::Other
         );
         assert_eq!(sev(r#"{"msg":"request error: timeout"}"#), Severity::Error);
-        // Any other value is not a level, and the text scan still runs.
         assert_eq!(sev(r#"{"level":-50,"msg":"ok"}"#), Severity::Other);
         assert_eq!(sev(r#"{"level":true,"msg":"ok"}"#), Severity::Other);
         assert_eq!(
@@ -529,14 +445,10 @@ mod tests {
         );
         let deep = format!(r#"{{"level":[{}],"msg":"ok"}}"#, "0,".repeat(200_000) + "0");
         assert_eq!(sev(&deep), Severity::Other);
-        // Text after the object makes the line plain text.
         assert_eq!(sev(r#"{"level":30} WARN failed"#), Severity::Warning);
-        // Source labels in front of the JSON are skipped.
         assert_eq!(sev(r#"[api] {"level":50,"msg":"x"}"#), Severity::Error);
-        // Leading whitespace does not hide the level.
         assert_eq!(sev(r#"  {"level":50,"msg":"x"}"#), Severity::Error);
         assert_eq!(sev("\t{\"level\":40,\"msg\":\"x\"}"), Severity::Warning);
-        // Neither does a long record.
         let long = format!(r#"{{"level":50,"msg":"{}"}}"#, "x".repeat(200_000));
         assert_eq!(sev(&long), Severity::Error);
         let long = format!(r#"{{"msg":"{}","level":"warn"}}"#, "x".repeat(200_000));
@@ -583,14 +495,12 @@ mod tests {
         let m = LogMatcher::new("/[unclosed/");
         assert!(m.is_error());
         assert!(!m.matches("anything"));
-        // Even negated, a broken regex hides everything.
         let n = LogMatcher::new("!/[unclosed/");
         assert!(!n.matches("anything"));
     }
 
     #[test]
     fn slashes_need_both_ends_to_be_a_regex() {
-        // A single leading slash is a literal substring, not a regex.
         let m = LogMatcher::new("/api");
         assert!(m.matches("GET /api/v1"));
         assert!(!m.is_error());
@@ -614,8 +524,6 @@ mod tests {
 
     #[test]
     fn ascii_pattern_is_exact_against_multibyte_lines() {
-        // An ASCII byte can never occur inside a multi-byte UTF-8 sequence,
-        // so a byte search must not produce a false positive mid-character.
         let m = LogMatcher::new("temp");
         assert!(m.matches("日本語 temp 測定"));
         assert!(!m.matches("日本語のログ行"));
@@ -626,8 +534,6 @@ mod tests {
         let m = LogMatcher::new("ÜBER");
         assert!(m.matches("etwas über den wolken"));
         assert!(!m.matches("nothing relevant"));
-        // A non-ASCII pattern can never occur in a pure-ASCII line; the fast
-        // reject for that case must not change the answer.
         assert!(!m.matches("plain ascii line"));
     }
 
@@ -638,9 +544,6 @@ mod tests {
         assert!(m.matches("plain ascii line"));
     }
 
-    /// Unicode lowercasing can map a non-ASCII character onto ASCII — the
-    /// Kelvin sign (U+212A) folds to a plain `k`. The ASCII/Unicode split is
-    /// therefore decided on the *folded* pattern, not the raw input.
     #[test]
     fn pattern_that_folds_from_non_ascii_to_ascii_still_matches_ascii_lines() {
         let m = LogMatcher::new("\u{212A}elvin");
@@ -665,8 +568,6 @@ mod tests {
             severity(r#"app: {"level":40,"msg":"truncated"#),
             Severity::Warning
         );
-        // Truncated or prefixed pino INFO (30) must not fall through to text
-        // scanning and misclassify "error" in the message body.
         assert_eq!(
             severity(r#"{"level":30,"msg":"request error: truncated"#),
             Severity::Other
@@ -675,7 +576,6 @@ mod tests {
             severity(r#"app: {"level":30,"msg":"request error: ok"}"#),
             Severity::Other
         );
-        // Unusable `level` (null) must not shadow a valid `severity` / `lvl`.
         assert_eq!(
             severity(r#"{"level":null,"severity":"ERROR","msg":"ok"}"#),
             Severity::Error

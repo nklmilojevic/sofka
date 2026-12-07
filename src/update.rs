@@ -1,13 +1,3 @@
-//! Release update checks: is a newer sofka published, and how would this
-//! install upgrade to it.
-//!
-//! sofka never downloads or replaces itself. Homebrew, Nix, Cargo, winget, Scoop,
-//! and the distro packages each track the installed binary, so the check only
-//! reports the latest release and the upgrade command for the install method
-//! the running executable came from. The background check runs at most once
-//! per [`CHECK_INTERVAL`]; the result is cached under the state directory so
-//! every session in between reads it without touching the network.
-
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -20,23 +10,17 @@ const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 const RESPONSE_LIMIT: usize = 1024 * 1024;
 const MAX_RELEASE_URL_LEN: usize = 512;
 
-/// The latest published release, as GitHub reports it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Release {
-    /// Version without the leading `v`, e.g. `0.32.0`.
     pub version: String,
-    /// The release notes page.
     pub url: String,
 }
 
 impl Release {
-    /// Whether this release is newer than the running build.
     pub fn is_newer(&self) -> bool {
         is_newer(crate::diagnostics::VERSION, &self.version)
     }
 
-    /// Whether `version` is valid semver and `url` is pinned to [`RELEASES_URL`]
-    /// with no control characters, whitespace, or path traversal.
     pub(crate) fn is_valid(&self) -> bool {
         semver::Version::parse(&self.version).is_ok()
             && !self.version.chars().any(char::is_control)
@@ -63,16 +47,12 @@ fn is_valid_release_url(url: &str) -> bool {
         })
 }
 
-/// The last network attempt and the last release any attempt found. A failed
-/// attempt still updates `checked_at`, so an offline machine or a rate limit
-/// does not turn every startup into another request.
 #[derive(Serialize, Deserialize)]
 struct Cache {
     checked_at: u64,
     release: Option<Release>,
 }
 
-/// Where the last check result lives: `<state-dir>/update-check.toml`.
 pub fn cache_path() -> PathBuf {
     crate::diagnostics::state_dir().join("update-check.toml")
 }
@@ -93,14 +73,10 @@ fn read_cache(path: &Path) -> Option<Cache> {
     Some(cache)
 }
 
-/// The last release any check found, however old. `None` when no check has
-/// succeeded yet, the file is unreadable, or the cached entry is invalid.
 pub fn cached(path: &Path) -> Option<Release> {
     read_cache(path).and_then(|cache| cache.release)
 }
 
-/// Whether the last attempt was within [`CHECK_INTERVAL`] of `now`. A
-/// timestamp in the future (a clock that moved back) counts as stale.
 fn is_fresh(cache: &Cache, now: u64) -> bool {
     now.checked_sub(cache.checked_at)
         .is_some_and(|age| age < CHECK_INTERVAL.as_secs())
@@ -115,8 +91,6 @@ fn store(path: &Path, now: u64, release: Option<&Release>) -> Result<(), String>
     crate::atomicfile::write(path, &text)
 }
 
-/// `latest` > `current` as semantic versions. Anything that does not parse is never newer,
-/// so a malformed tag cannot produce a notification.
 pub fn is_newer(current: &str, latest: &str) -> bool {
     match (
         semver::Version::parse(current),
@@ -127,7 +101,6 @@ pub fn is_newer(current: &str, latest: &str) -> bool {
     }
 }
 
-/// Read `tag_name` and `html_url` from a GitHub release response.
 pub fn parse_release(bytes: &[u8]) -> Result<Release, String> {
     #[derive(Deserialize)]
     struct Response {
@@ -151,8 +124,6 @@ pub fn parse_release(bytes: &[u8]) -> Result<Release, String> {
     Ok(Release { version, url })
 }
 
-/// The latest release: from the cache when it is fresh and `force` is false,
-/// otherwise from GitHub, refreshing the cache.
 pub async fn check(force: bool) -> Result<Release, String> {
     check_with_clock(&cache_path(), now, force, || {
         crate::plugin_catalog::get(LATEST_URL, RESPONSE_LIMIT)
@@ -160,9 +131,6 @@ pub async fn check(force: bool) -> Result<Release, String> {
     .await
 }
 
-/// [`check`] against an explicit cache file, clock, and fetch. Within a day
-/// of the last attempt an unforced check answers from the cache, and fails
-/// without a request when that attempt found nothing.
 #[cfg(test)]
 async fn check_at<F, Fut>(path: &Path, now: u64, force: bool, fetch: F) -> Result<Release, String>
 where
@@ -201,8 +169,6 @@ where
     let write_path = path.to_path_buf();
     let store_result = result.clone();
     let write_outcome = tokio::task::spawn_blocking(move || {
-        // Read again before writing: a `:check-update` or another session may
-        // have saved a newer check while this request was in flight.
         let latest_disk = read_cache(&write_path);
         let concurrent_write = latest_disk.as_ref().map(|c| c.checked_at) != prev_checked_at;
         let checked_at = match (&latest_disk, concurrent_write) {
@@ -225,7 +191,6 @@ where
     result
 }
 
-/// How the running executable was installed, judged from its resolved path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InstallMethod {
     Homebrew,
@@ -262,7 +227,6 @@ fn is_homebrew_path(path: &str) -> bool {
 }
 
 impl InstallMethod {
-    /// The running executable's install method (cached after first detection).
     pub fn current() -> Self {
         static CURRENT: OnceLock<InstallMethod> = OnceLock::new();
         *CURRENT.get_or_init(|| {
@@ -316,7 +280,6 @@ impl InstallMethod {
         }
     }
 
-    /// What to run (or do) to upgrade to `release`.
     pub fn upgrade_hint(self, release: &Release) -> String {
         match self {
             Self::Homebrew => "brew upgrade sofka".into(),
@@ -330,7 +293,6 @@ impl InstallMethod {
     }
 }
 
-/// One-line notice for the status bar.
 pub fn notice(release: &Release, method: InstallMethod) -> String {
     format!(
         "sofka v{} is available (running v{}): {}",
@@ -340,7 +302,6 @@ pub fn notice(release: &Release, method: InstallMethod) -> String {
     )
 }
 
-/// The `Updates` section of `sofka info` and `:info`.
 pub fn report_lines(latest: Option<&Release>, enabled: bool, method: InstallMethod) -> Vec<String> {
     let mut lines = vec!["Updates".to_string()];
     match latest {
@@ -672,7 +633,6 @@ mod tests {
             assert_eq!(cached(&path), None, "{bad}");
             assert!(read_cache(&path).is_none(), "{bad}");
         }
-        // A tampered cache is ignored as stale, so check_at fetches fresh data.
         let ok = || async { Ok(body("2.0.0")) };
         assert_eq!(
             check_at(&path, 1_100, false, ok).await,
@@ -689,7 +649,6 @@ mod tests {
         let dir = scratch("clock-concurrent");
         let path = dir.join("update-check.toml");
 
-        // Clock advances during fetch: stored timestamp must reflect write time.
         let tick = AtomicU64::new(1_000);
         let res = check_with_clock(
             &path,
@@ -701,8 +660,6 @@ mod tests {
         assert_eq!(res, Ok(release("1.2.3")));
         assert_eq!(read_cache(&path).unwrap().checked_at, 1_500);
 
-        // Concurrent check saves a newer timestamp (2_500) while an older check
-        // (1_800) is in flight and fails; the newer timestamp must survive.
         let path2 = dir.join("concurrent.toml");
         let concurrent = path2.clone();
         let res = check_with_clock(

@@ -2,7 +2,6 @@ use super::*;
 use crate::app::resume::Clock;
 use std::time::Duration;
 
-/// Two ticks one awake second apart, with `slept` passing in between.
 pub(super) fn tick_after_sleep(app: &mut App, slept: Duration) {
     let start = Duration::from_secs(1_000);
     app.detect_resume_at(Clock {
@@ -16,7 +15,6 @@ pub(super) fn tick_after_sleep(app: &mut App, slept: Duration) {
     });
 }
 
-/// One awake second after the previous tick.
 fn tick(app: &mut App) {
     let last = app.resume_clock.expect("no previous tick");
     let second = Duration::from_secs(1);

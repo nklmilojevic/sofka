@@ -1,28 +1,14 @@
-//! Rollout history and undo for Deployments, StatefulSets, and DaemonSets.
-//!
-//! A Deployment keeps one ReplicaSet per pod template it has rolled out, each
-//! numbered by its `deployment.kubernetes.io/revision` annotation. StatefulSets
-//! and DaemonSets keep ControllerRevisions instead, numbered by their
-//! `revision` field, whose `data` is the strategic merge patch that restores
-//! that template. Either way the highest revision is the one in effect: rolling
-//! back renumbers the restored revision as the newest.
-//!
-//! Rolling back works the way `kubectl rollout undo` does: it copies the
-//! revision's pod template onto the workload, and the controller rolls it out.
-
 use kube::core::DynamicObject;
 use serde_json::{Map, Value, json};
 
-/// The synthetic plural of the history view. The view is backed by
-/// `replicasets` or `controllerrevisions`, depending on the workload.
 pub const VIEW: &str = "rollouthistory";
 
 pub const REVISION_ANNOTATION: &str = "deployment.kubernetes.io/revision";
 pub const CHANGE_CAUSE_ANNOTATION: &str = "kubernetes.io/change-cause";
 const POD_TEMPLATE_HASH: &str = "pod-template-hash";
 
-/// ReplicaSet annotations the Deployment controller owns, which a rollback
-/// must not copy back onto the Deployment (kubectl skips the same set).
+// ReplicaSet annotations the Deployment controller owns, which a rollback
+// must not copy back onto the Deployment (kubectl skips the same set).
 const SKIPPED_ANNOTATIONS: &[&str] = &[
     "kubectl.kubernetes.io/last-applied-configuration",
     REVISION_ANNOTATION,
@@ -32,7 +18,6 @@ const SKIPPED_ANNOTATIONS: &[&str] = &[
     "deprecated.deployment.rollback.to",
 ];
 
-/// A workload kind with rollout history.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Workload {
     Deployment,
@@ -75,7 +60,6 @@ impl Workload {
         }
     }
 
-    /// The short name used in breadcrumbs (`deploy/web`).
     pub fn short(self) -> &'static str {
         match self {
             Self::Deployment => "deploy",
@@ -84,7 +68,6 @@ impl Workload {
         }
     }
 
-    /// The kind that stores this workload's revisions.
     pub fn backing_plural(self) -> &'static str {
         match self {
             Self::Deployment => "replicasets",
@@ -93,8 +76,6 @@ impl Workload {
     }
 }
 
-/// A revision object's number: the ReplicaSet annotation, or the
-/// ControllerRevision `revision` field.
 pub fn revision(obj: &DynamicObject) -> Option<i64> {
     if let Some(n) = obj.data.get("revision").and_then(Value::as_i64) {
         return Some(n);
@@ -107,9 +88,6 @@ pub fn revision(obj: &DynamicObject) -> Option<i64> {
         .ok()
 }
 
-/// The pod template a revision restores, without the parts that only exist
-/// on the revision object: a ReplicaSet's `pod-template-hash` label, and a
-/// ControllerRevision's `$patch` directive.
 pub fn template(obj: &DynamicObject) -> Option<Value> {
     let mut template = obj
         .data
@@ -135,7 +113,6 @@ pub fn template(obj: &DynamicObject) -> Option<Value> {
     Some(template)
 }
 
-/// The images of a revision's containers, comma-separated.
 pub fn images(obj: &DynamicObject) -> String {
     let Some(template) = template(obj) else {
         return String::new();
@@ -150,7 +127,6 @@ pub fn images(obj: &DynamicObject) -> String {
         .join(",")
 }
 
-/// The `kubernetes.io/change-cause` annotation, if the revision has one.
 pub fn change_cause(obj: &DynamicObject) -> &str {
     obj.metadata
         .annotations
@@ -159,13 +135,10 @@ pub fn change_cause(obj: &DynamicObject) -> &str {
         .map_or("", String::as_str)
 }
 
-/// The revision in effect: the highest number among `revisions`.
 pub fn current<'a>(revisions: impl IntoIterator<Item = &'a DynamicObject>) -> Option<i64> {
     revisions.into_iter().filter_map(revision).max()
 }
 
-/// `deployed` for the revision in effect, `superseded` for the rest, as
-/// `helm history` labels them.
 pub fn status(obj: &DynamicObject, current: Option<i64>) -> &'static str {
     if revision(obj).is_some() && revision(obj) == current {
         "deployed"
@@ -174,12 +147,6 @@ pub fn status(obj: &DynamicObject, current: Option<i64>) -> &'static str {
     }
 }
 
-/// The patch that rolls `workload` back to the template in `rev`.
-///
-/// For a Deployment this replaces the pod template and copies the
-/// ReplicaSet's own annotations (its change cause, for one) back onto the
-/// Deployment. For a StatefulSet or DaemonSet the ControllerRevision's `data`
-/// already is that patch.
 pub fn undo_patch(workload: Workload, rev: &DynamicObject) -> Option<Value> {
     match workload {
         Workload::Deployment => {
@@ -205,7 +172,6 @@ pub fn undo_patch(workload: Workload, rev: &DynamicObject) -> Option<Value> {
     }
 }
 
-/// Why `workload` cannot be rolled back to `rev` right now, if it cannot.
 pub fn undo_blocker(workload: &DynamicObject, rev: &DynamicObject) -> Option<String> {
     if workload
         .data

@@ -1,26 +1,23 @@
 use super::*;
 
-/// How much confirmation an action needs, ordered weakest → strongest so the
-/// strongest matching guardrail wins.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum ConfirmLevel {
-    /// Run immediately, no confirmation (an action's default when nothing
-    /// forces a prompt).
     #[default]
     None,
-    /// The ordinary y/n confirm dialog.
     Plain,
-    /// Type the resource name (or the target count for a bulk action).
     TypeName,
-    /// Type the current context name.
     TypeContext,
 }
 
+#[derive(Default)]
+pub(super) struct GuardPromptOptions {
+    pub prompt_prefix: Option<String>,
+    pub prompt_separator: &'static str,
+    pub scroll_bottom: bool,
+    pub return_mode: Option<Mode>,
+}
+
 impl App {
-    /// Evaluate the guardrails matching `action` on `targets` (a `(name, ns)`
-    /// list). Returns the confirmation level to require — escalated from
-    /// `base` — or `None` when a guardrail blocks the action outright (a
-    /// `deny`, or a `max_bulk` the selection exceeds), having flashed why.
     pub(super) fn guard(
         &mut self,
         action: &str,
@@ -69,10 +66,6 @@ impl App {
         Some(base.max(found.confirmation))
     }
 
-    /// The `max_bulk` limits matching `action`, checked against the whole
-    /// set of `(plural, name, namespace)` targets at once: a limit counts
-    /// every target its `resources` and `namespaces` match, whatever kind
-    /// each is. Flashes and returns `false` when a limit is exceeded.
     pub(super) fn within_bulk_limits(
         &mut self,
         action: &str,
@@ -89,11 +82,6 @@ impl App {
         true
     }
 
-    /// Whether a guardrail denies `action` outright, without flashing or
-    /// otherwise touching the app. For looking ahead: a caller that is about
-    /// to do expensive setup for an action can find out it will be refused
-    /// before paying for it. [`Self::guard`] is still the gate — this only
-    /// avoids the wasted work.
     pub(super) fn guard_denies(
         &self,
         action: &str,
@@ -112,9 +100,6 @@ impl App {
         .is_some()
     }
 
-    /// Route an about-to-run action through its required confirmation. `Plain`
-    /// uses the y/n dialog; the typed levels use a prompt that must match a
-    /// resource name (`name_hint`) or the context; `None` runs immediately.
     pub(super) fn begin_guarded(
         &mut self,
         action: ConfirmAction,
@@ -122,29 +107,57 @@ impl App {
         level: ConfirmLevel,
         name_hint: String,
     ) {
-        // Full-screen views that launch guarded actions keep their own return
-        // target even when a transient overlay (e.g. `?` help) sits above them;
-        // every other guarded action starts (and belongs) at the table.
+        self.begin_guarded_with(
+            action,
+            label,
+            level,
+            name_hint,
+            GuardPromptOptions::default(),
+        );
+    }
+
+    pub(super) fn begin_guarded_with(
+        &mut self,
+        action: ConfirmAction,
+        label: String,
+        level: ConfirmLevel,
+        name_hint: String,
+        options: GuardPromptOptions,
+    ) {
         let host = self.overlay_host_mode();
-        self.confirm_return = if matches!(host, Mode::PvcExplore | Mode::Dir | Mode::Argocd) {
+        let default_return = if matches!(host, Mode::PvcExplore | Mode::Dir | Mode::Argocd) {
             host
         } else {
             Mode::Table
         };
+        self.confirm_return = default_return;
         match level {
             ConfirmLevel::None => self.run_confirm_action(action, self.context_epoch),
             ConfirmLevel::Plain => {
+                if let Some(mode) = options.return_mode {
+                    self.confirm_return = mode;
+                }
                 self.confirm_label = label;
                 self.arm_confirm(action);
                 self.mode = Mode::Confirm;
             }
             ConfirmLevel::TypeName | ConfirmLevel::TypeContext => {
+                if let Some(mode) = options.return_mode {
+                    self.confirm_return = mode;
+                }
                 let expected = if level == ConfirmLevel::TypeContext {
                     self.cluster.context.clone()
                 } else {
                     name_hint
                 };
                 self.prompt_label = format!("⚠ guardrail — type '{expected}' to confirm:");
+                if let Some(prefix) = options.prompt_prefix {
+                    self.prompt_label =
+                        format!("{prefix}{}{}", options.prompt_separator, self.prompt_label);
+                }
+                if options.scroll_bottom {
+                    self.popup_scroll = usize::MAX;
+                }
                 self.prompt_input.clear();
                 self.arm_prompt(PromptKind::GuardConfirm {
                     expected,
@@ -156,8 +169,6 @@ impl App {
     }
 }
 
-/// What the matching guardrails restrict, combined: any `deny` blocks, the
-/// smallest `max_bulk` applies, and the strongest `confirmation` wins.
 #[derive(Debug, Default)]
 pub(crate) struct Restrictions {
     pub deny: Option<String>,
@@ -165,11 +176,6 @@ pub(crate) struct Restrictions {
     pub confirmation: ConfirmLevel,
 }
 
-/// Evaluate `[[guardrails]]` for one action without an [`App`], so a bundled
-/// adapter can apply the same rules to the set it is really about to act on.
-/// A `target = "context"` plugin is guarded before anything knows what it will
-/// match, so the runner can only weigh one placeholder target against
-/// `max_bulk`; the adapter knows the real count.
 pub(crate) fn restrictions(
     guardrails: &[crate::config::Guardrail],
     context: &str,
@@ -186,7 +192,6 @@ pub(crate) fn restrictions(
         {
             continue;
         }
-        // A namespace filter matches if any target is in a listed namespace.
         if !all_namespaces
             && !g.namespaces.is_empty()
             && !targets
@@ -208,11 +213,6 @@ pub(crate) fn restrictions(
     found
 }
 
-/// Check every `max_bulk` guardrail matching `context` and `action` against
-/// `(plural, name, namespace)` targets, counting only the targets each rule's
-/// `resources` and `namespaces` match. Returns `Some((count, max))` for the
-/// violated rule with the smallest `max_bulk`, or `None` when every rule allows
-/// the selection.
 pub(crate) fn exceeded_bulk_limit(
     guardrails: &[crate::config::Guardrail],
     context: &str,
@@ -246,14 +246,10 @@ fn parse_level(s: &str) -> ConfirmLevel {
     }
 }
 
-/// Whether `value` matches any pattern (glob), or the list is empty ("any").
 fn list_matches(patterns: &[String], value: &str) -> bool {
     patterns.is_empty() || patterns.iter().any(|p| glob(p, value))
 }
 
-/// Minimal glob: `*` matches any run of characters; every other char is
-/// literal. Supports the `prod-*`, `*-system`, `*payments*` shapes guardrails
-/// use.
 fn glob(pattern: &str, value: &str) -> bool {
     if !pattern.contains('*') {
         return pattern == value;
@@ -265,13 +261,11 @@ fn glob(pattern: &str, value: &str) -> bool {
             continue;
         }
         if i == 0 {
-            // Leading segment must anchor at the start.
             if !value[pos..].starts_with(part) {
                 return false;
             }
             pos += part.len();
         } else if i == parts.len() - 1 {
-            // Trailing segment must anchor at the end.
             return value[pos..].ends_with(part);
         } else {
             match value[pos..].find(part) {
@@ -311,7 +305,6 @@ mod tests {
         assert_eq!(parse_level("type-resource-name"), ConfirmLevel::TypeName);
         assert_eq!(parse_level("type-context-name"), ConfirmLevel::TypeContext);
         assert_eq!(parse_level("bogus"), ConfirmLevel::Plain);
-        // Ordering: context is the strongest.
         assert!(ConfirmLevel::TypeContext > ConfirmLevel::TypeName);
         assert!(ConfirmLevel::TypeName > ConfirmLevel::Plain);
     }

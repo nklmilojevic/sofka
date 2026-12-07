@@ -655,7 +655,6 @@ async fn explain_certificate_traces_chain_and_drills_to_cluster_issuer_and_chall
         "{texts:?}"
     );
 
-    // Cluster-scoped drill clears namespace.
     select_finding_and_enter(&mut app, "ClusterIssuer/letsencrypt");
     assert_eq!(app.mode, Mode::Table);
     assert_eq!(app.kind_plural, "clusterissuers");
@@ -771,7 +770,6 @@ async fn explain_drops_stale_context_epoch_and_cancels_on_close() {
     let request = app.explain_request;
     let claim = current_claim(&app);
 
-    // Simulate a context switch advancing context_epoch even if generation/request matched.
     app.context_epoch += 1;
     app.handle_msg(Msg::Explain {
         epoch: stale_epoch,
@@ -793,7 +791,6 @@ async fn explain_drops_stale_context_epoch_and_cancels_on_close() {
         "stale context_epoch must be dropped"
     );
 
-    // Closing Explain via Esc cancels any pending request.
     let before_close = app.explain_request;
     app.handle_key(press(KeyCode::Esc)).unwrap();
     assert_eq!(app.mode, Mode::Table);

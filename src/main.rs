@@ -1,7 +1,3 @@
-//! sofka — a Kubernetes TUI, reimagined in Rust.
-//!
-//! A from-scratch reimagining of k9s built on kube-rs + ratatui, async-first.
-
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -22,8 +18,6 @@ mod completion;
 mod terminal_title;
 
 const EVENT_CHANNEL_CAP: usize = 4096;
-/// Maximum queued cluster/background messages drained in a single event-loop
-/// turn so bursty watches or log floods never starve keyboard input or redraws.
 const MAX_MSG_BATCH: usize = 256;
 
 /// sofka: navigate, observe, and inspect your Kubernetes clusters.
@@ -146,11 +140,6 @@ struct InfoArgs {
     offline: bool,
 }
 
-/// Heap profiling build (`--features dhat-heap`). dhat replaces the global
-/// allocator and writes `dhat-heap.json` when `_profiler` drops, so the guard
-/// has to outlive the whole run — hence the binding in `main` rather than a
-/// helper. Attributes RSS to a call site, which is the only way to check the
-/// memory claims against reality rather than arithmetic.
 #[cfg(feature = "dhat-heap")]
 #[global_allocator]
 static ALLOC: dhat::Alloc = dhat::Alloc;
@@ -168,19 +157,9 @@ fn main() -> Result<()> {
             std::process::exit(127);
         }
     }
-    // Inspect NO_PROXY without mutating the environment so child processes keep
-    // their original settings; warnings are reported by `run_main` so
-    // completion output stays clean.
     let proxy_warnings = sofka::k8s::check_no_proxy_env();
-    // Run completion before detaching exec plugins: the completion worker
-    // starts its own session/process group killed as `-pgid`, so its exec
-    // credential helpers must remain in that group instead of calling `setsid`.
     if completion::try_complete() {
         return Ok(());
-    }
-    #[cfg(unix)]
-    if let Ok(exe) = std::env::current_exe() {
-        sofka::k8s::detach_exec_plugins(exe);
     }
     #[cfg(feature = "dhat-heap")]
     let _profiler = dhat::Profiler::new_heap();
@@ -220,8 +199,6 @@ impl Args {
             .or(self.resource.as_deref())
     }
 
-    /// The resource a session opens on: the CLI wins over the configured
-    /// default, and `--resource` is as much the CLI as the positional is.
     fn launch_resource(&self, default: Option<&str>) -> String {
         self.resource().or(default).unwrap_or("pods").to_string()
     }
@@ -244,9 +221,6 @@ impl Args {
         Ok(())
     }
 
-    /// A `--kubeconfig` file that no longer exists (for example, one removed
-    /// with a torn-down temporary cluster) can never connect, so fail before
-    /// the terminal UI starts instead of opening a disconnected session.
     fn validate_kubeconfig(&self) -> Result<()> {
         let Some(path) = &self.kubeconfig else {
             return Ok(());
@@ -279,8 +253,6 @@ impl Args {
 }
 
 async fn run_main(args: Args, proxy_warnings: Vec<String>) -> Result<()> {
-    // Before anything else: an adapter run owns stdout for its report and must
-    // never load config, connect, or touch the terminal.
     if let Some(name) = &args.plugin_adapter {
         return match name.as_str() {
             "sanitize" => {
@@ -328,9 +300,6 @@ async fn run_main(args: Args, proxy_warnings: Vec<String>) -> Result<()> {
 
     let (loader, mut config_warnings) = config::ConfigLoader::load();
 
-    // Logging starts before the first cluster request, so the base config
-    // decides it — a per-cluster override would arrive too late to record the
-    // connection it belongs to.
     let base = loader.resolve_read_only("", "").config;
     start_logging(&base.logging, &mut config_warnings);
     for w in proxy_warnings {
@@ -339,7 +308,6 @@ async fn run_main(args: Args, proxy_warnings: Vec<String>) -> Result<()> {
         config_warnings.push(w);
     }
 
-    // `sofka info` (and the deprecated `--info`): report and exit.
     if let Some(info) = info_request(&args) {
         let result = run_info(&info, &args, &loader, &mut config_warnings).await;
         applog::shutdown();
@@ -352,10 +320,6 @@ async fn run_main(args: Args, proxy_warnings: Vec<String>) -> Result<()> {
     }
     let mut context_picker = args.context_picker()?;
 
-    // Connect before taking over the terminal so errors are readable. An
-    // unreachable current context isn't fatal for the interactive TUI: start
-    // in the context picker instead (k9s behavior). Headless modes still exit
-    // with the error, since there is no picker to fall back to.
     let (mut cluster, connect_error) = if context_picker {
         if args.context.is_some() {
             args.validate_picker_context(&Cluster::list_contexts().map_err(anyhow::Error::msg)?)?;
@@ -377,8 +341,6 @@ async fn run_main(args: Args, proxy_warnings: Vec<String>) -> Result<()> {
             }
         };
         let mut connected = connect().await;
-        // The terminal is still ours, so an exec plugin that wants an MFA
-        // code can ask for it here instead of failing.
         if let Err(e) = &connected
             && k8s::exec_needs_input(e.as_ref()).is_some()
             && std::io::IsTerminal::is_terminal(&std::io::stdin())
@@ -427,7 +389,6 @@ async fn run_main(args: Args, proxy_warnings: Vec<String>) -> Result<()> {
     {
         eprintln!("\x1b[33mwarning:\x1b[0m {}", diagnostics::printable(w));
     }
-    // Per-cluster/per-context override files merge over the base config.
     let resolved = loader.resolve(&cluster.context, &cluster.cluster_name);
 
     if args.check {
@@ -454,12 +415,6 @@ async fn run_main(args: Args, proxy_warnings: Vec<String>) -> Result<()> {
         return Ok(());
     }
 
-    // Install the initial color skin before anything renders. Auto-detecting
-    // dark/light mode queries the terminal directly, so it must run before
-    // ratatui switches to the alternate screen. A skin named by an override
-    // file for the starting context wins over the base/auto-detected skin,
-    // but only the base skin becomes the session skin, so switching away
-    // from an overridden context falls back correctly.
     let session_skin = loader
         .resolve_read_only("", "")
         .config
@@ -475,7 +430,6 @@ async fn run_main(args: Args, proxy_warnings: Vec<String>) -> Result<()> {
         &resolved.config.skin.colors,
     ));
 
-    // Decoded Secret values a crashed session left in the temp directory.
     std::thread::spawn(app::sweep_abandoned_secret_edits);
     let (tx, mut rx) = mpsc::channel(EVENT_CHANNEL_CAP);
     let panic_tx = tx.clone();
@@ -492,24 +446,16 @@ async fn run_main(args: Args, proxy_warnings: Vec<String>) -> Result<()> {
             config_warnings.push(e);
         }
     }
-    // Fleet marks (`space` in `:ctx`) persist under the state dir, overlaying
-    // the `[fleet] contexts` config list across restarts.
     let fleet_marks_path = fleet::FleetMarks::default_path();
     app.fleet_marks = fleet::FleetMarks::load(&fleet_marks_path);
     app.fleet_marks_path = Some(fleet_marks_path);
-    // Remembered sort columns (`S`/`I`/header clicks) persist the same way,
-    // restored per kind on every view start.
     let sort_memory_path = sortmem::SortMemory::default_path();
     app.sort_memory = sortmem::SortMemory::load(&sort_memory_path);
     app.sort_memory_path = Some(sort_memory_path);
     app.load_cached_release(&sofka::update::cache_path());
-    // The last namespace picked per context persists too, so a relaunch (or
-    // a `:ctx` switch back) lands where you left off.
     let namespace_memory_path = nsmem::NamespaceMemory::default_path();
     app.namespace_memory = nsmem::NamespaceMemory::load(&namespace_memory_path);
     app.namespace_memory_path = Some(namespace_memory_path);
-    // Kubeconfig contexts are stable for the session; cache them once so the
-    // palette can complete `:ctx <name>` without re-reading the file per keystroke.
     match Cluster::list_contexts() {
         Ok(contexts) => app.all_contexts = contexts,
         Err(e) => {
@@ -517,8 +463,6 @@ async fn run_main(args: Args, proxy_warnings: Vec<String>) -> Result<()> {
             config_warnings.push(e);
         }
     }
-    // CLI flags pin the mode for the whole session; otherwise config decides,
-    // re-resolved per context on every `:ctx` switch.
     app.readonly_override = match (args.readonly, args.write) {
         (true, _) => Some(true),
         (_, true) => Some(false),
@@ -532,8 +476,6 @@ async fn run_main(args: Args, proxy_warnings: Vec<String>) -> Result<()> {
     let default_resource = resolved.config.default_resource.clone();
 
     let applied = app.apply_config(resolved, app::ConfigApplyMode::Startup);
-    // Keep initial-load validation problems visible in-app (`:config`), not
-    // just on the stderr that the alternate screen is about to cover.
     for w in &applied.warnings {
         eprintln!("warning: {}", diagnostics::printable(w));
     }
@@ -551,8 +493,6 @@ async fn run_main(args: Args, proxy_warnings: Vec<String>) -> Result<()> {
     );
     let resource = args.launch_resource(default_resource.as_deref());
     match &connect_error {
-        // No cluster to watch — open the context picker over the empty table;
-        // a successful pick connects and lands on the default resource.
         Some(err) => app.start_disconnected(err, launch_namespace),
         None if context_picker => app.start_context_picker(launch_namespace),
         None => {
@@ -560,8 +500,6 @@ async fn run_main(args: Args, proxy_warnings: Vec<String>) -> Result<()> {
             app.start_autostart_forwards();
         }
     }
-    // View config problems must be visible inside the TUI, not only on the
-    // (about-to-be-hidden) stderr.
     if let Some(w) = applied.view_warnings.first() {
         app.flash = w.clone();
         app.flash_err = true;
@@ -596,12 +534,8 @@ async fn run_main(args: Args, proxy_warnings: Vec<String>) -> Result<()> {
         Err(error) => (Err(error), TerminalTeardown::Restore),
     };
     restore_terminal(terminal, teardown);
-    // Uninstall our TUI panic hook (and drop its `panic_tx` clone) now that
-    // the terminal is back to normal.
     drop(panic_guard);
     app.stop_all_port_forwards();
-    // Still inside the runtime, so this actually completes — a spawned delete
-    // would not, and the helper pod would sit out its TTL holding the volume.
     let _ = tokio::time::timeout(Duration::from_secs(5), app.shutdown_pvc_helper()).await;
     if let Some(error) = app.journal.shutdown() {
         eprintln!("warning: {}", diagnostics::printable(&error));
@@ -613,12 +547,7 @@ async fn run_main(args: Args, proxy_warnings: Vec<String>) -> Result<()> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TerminalTeardown {
-    /// Terminal modes are still active (or owned in the foreground) and must
-    /// be restored before async cleanup runs.
     Restore,
-    /// Terminal was already released before job-control stop and termination
-    /// arrived while out of the foreground; do not write restore escapes or
-    /// mutate termios while backgrounded.
     #[cfg_attr(not(unix), allow(dead_code))]
     AlreadyReleased,
 }
@@ -631,8 +560,6 @@ fn restore_terminal(terminal: ratatui::DefaultTerminal, teardown: TerminalTeardo
         std::mem::forget(terminal);
         return;
     }
-    // Restore the terminal BEFORE awaiting async cleanup so a slow or hung
-    // helper-pod delete never leaves the shell trapped in raw mode or alt screen.
     // Disable mouse capture before leaving the alternate screen so the shell
     // never sees mouse-report sequences (harmless if capture was never enabled).
     let _ = crossterm::execute!(std::io::stdout(), crossterm::event::DisableMouseCapture);
@@ -646,9 +573,6 @@ fn restore_terminal(terminal: ratatui::DefaultTerminal, teardown: TerminalTeardo
 
 type PanicHook = std::sync::Arc<dyn Fn(&std::panic::PanicHookInfo<'_>) + Sync + Send>;
 
-/// Restores the panic hook installed before TUI initialization on drop so
-/// normal teardown (or a failed `ratatui::try_init`) never leaves our TUI
-/// panic hook or its `mpsc::Sender` installed.
 struct PanicHookGuard {
     restore: Option<PanicHook>,
 }
@@ -672,15 +596,15 @@ impl Drop for PanicHookGuard {
     }
 }
 
-/// Route background-task panics into the TUI instead of through ratatui's
-/// restore. Tokio catches a panic in a spawned task and the process survives —
-/// but ratatui's hook has already torn the terminal down by then, leaving a
-/// live TUI drawing into the primary screen with raw mode off and no usable
-/// input. Report those as an in-app error flash and keep the terminal alone.
-/// A main-thread panic is fatal, so there the ratatui hook (restore + default
-/// report) is right; we only add the cursor it forgets.
-///
-/// Must be installed after `ratatui::try_init()` so the previous hook is ratatui's.
+// Route background-task panics into the TUI instead of through ratatui's
+// restore. Tokio catches a panic in a spawned task and the process survives —
+// but ratatui's hook has already torn the terminal down by then, leaving a
+// live TUI drawing into the primary screen with raw mode off and no usable
+// input. Report those as an in-app error flash and keep the terminal alone.
+// A main-thread panic is fatal, so there the ratatui hook (restore + default
+// report) is right; we only add the cursor it forgets.
+//
+// Must be installed after `ratatui::try_init()` so the previous hook is ratatui's.
 fn install_panic_hook(tx: mpsc::Sender<store::Msg>) {
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -698,8 +622,6 @@ fn install_panic_hook(tx: mpsc::Sender<store::Msg>) {
     }));
 }
 
-/// Populate the store from the watch for a short window, then render one frame
-/// to an in-memory backend and print it. Headless UI smoke test.
 async fn snapshot(app: &mut App, rx: &mut mpsc::Receiver<store::Msg>) -> Result<()> {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -709,7 +631,7 @@ async fn snapshot(app: &mut App, rx: &mut mpsc::Receiver<store::Msg>) -> Result<
         match tokio::time::timeout(Duration::from_millis(250), rx.recv()).await {
             Ok(Some(msg)) => app.handle_msg(msg),
             Ok(None) => break,
-            Err(_) => {} // keep polling until the deadline (let metrics arrive)
+            Err(_) => {}
         }
     }
 
@@ -726,14 +648,10 @@ async fn snapshot(app: &mut App, rx: &mut mpsc::Receiver<store::Msg>) -> Result<
     Ok(())
 }
 
-/// Emit a queued OSC 52 clipboard escape sequence on the main terminal loop
-/// so it never races ratatui's synchronized frame writes.
 fn emit_osc52(seq: &str) {
     let _ = crossterm::execute!(std::io::stdout(), crossterm::style::Print(seq));
 }
 
-/// Emit the configured bell + desktop-notification sequences for a `:notify`
-/// event (see [`config::NotifyConfig`] and `app::notify::notification_sequence`).
 fn ring_notification(text: &str, cfg: &config::NotifyConfig) {
     let seq = app::notification_sequence(text, cfg);
     if !seq.is_empty() {
@@ -741,8 +659,6 @@ fn ring_notification(text: &str, cfg: &config::NotifyConfig) {
     }
 }
 
-/// Which diagnostics report the CLI asked for, if any. The `--info` flag is
-/// the deprecated spelling and keeps its documented contract: no connection.
 fn info_request(args: &Args) -> Option<InfoArgs> {
     match &args.command {
         Some(Command::Info(info)) => Some(info.clone()),
@@ -757,8 +673,6 @@ fn info_request(args: &Args) -> Option<InfoArgs> {
     }
 }
 
-/// Start the structured log, turning a failure into a warning rather than a
-/// failed launch: a log sofka cannot write is not a reason to refuse to run.
 fn start_logging(cfg: &config::LoggingConfig, warnings: &mut Vec<String>) {
     for w in config::logging_warnings(cfg) {
         eprintln!("warning: {}", diagnostics::printable(&w));
@@ -782,8 +696,6 @@ fn start_logging(cfg: &config::LoggingConfig, warnings: &mut Vec<String>) {
     );
 }
 
-/// Format the `--check` summary lines, redacting credentials and neutralizing
-/// control/escape/bidirectional characters from cluster or kubeconfig values.
 fn check_summary_lines(
     cluster: &Cluster,
     namespaces: &std::result::Result<usize, impl std::fmt::Display>,
@@ -850,15 +762,6 @@ fn check_summary_lines(
         .collect()
 }
 
-/// `sofka info`: runtime diagnostics to stdout.
-///
-/// Connects briefly unless `--offline`, because discovery and Metrics API
-/// status are the half of this report you cannot get from disk. A failed
-/// connection is reported and the rest of the report still prints — the
-/// command's job is to explain a broken setup, not to fail with it.
-///
-/// Emits identifiers, paths, and counts only; every value that could carry a
-/// credential is redacted first.
 fn check_update_lines(
     release: &sofka::update::Release,
     method: sofka::update::InstallMethod,
@@ -912,9 +815,6 @@ async fn run_info(
         .ok()
     };
 
-    // Identity comes from the live connection when there is one, and from the
-    // kubeconfig otherwise, so the config-source section resolves the same
-    // per-cluster overrides the TUI would.
     let (context, cluster_name, server) = match &cluster {
         Some(c) => (
             c.context.clone(),
@@ -929,8 +829,6 @@ async fn run_info(
     warnings.extend(resolved.warnings.clone());
     let cfg = resolved.config;
 
-    // Exactly what a launch with these flags would open, so the probe below
-    // exercises the view the user would actually land on.
     let resource = args.launch_resource(cfg.default_resource.as_deref());
     let namespace = starting_namespace(
         args,
@@ -1007,10 +905,6 @@ async fn run_info(
         }
     ));
 
-    // Section order matches `:info` so the two reports can be read against
-    // each other. A headless report has no session to count watches over, so
-    // it runs one instead: the same watch a launch would open, which is the
-    // failure this command exists to explain.
     lines.push(String::new());
     lines.push("Watch health".into());
     match &cluster {
@@ -1122,9 +1016,6 @@ async fn run_info(
     Ok(())
 }
 
-/// The namespace a launch with these flags would start in, resolved the same
-/// way the TUI resolves it, with the configured namespace policy.
-/// Empty means all namespaces.
 fn starting_namespace(
     args: &Args,
     cfg: &config::Config,
@@ -1144,15 +1035,10 @@ fn starting_namespace(
     )
 }
 
-/// Accept both initial key presses and terminal key-repeat events (Windows
-/// Console API and Kitty keyboard protocol terminals send `Repeat` when a key
-/// is held down), while ignoring `Release`.
 fn accept_key_event(kind: KeyEventKind) -> bool {
     matches!(kind, KeyEventKind::Press | KeyEventKind::Repeat)
 }
 
-/// Drain `first` plus up to `max.saturating_sub(1)` additional queued messages
-/// from `rx` so a flood of background events cannot starve input or redraws.
 fn drain_msg_batch<T>(first: T, rx: &mut mpsc::Receiver<T>, max: usize) -> Vec<T> {
     let extra = max.saturating_sub(1);
     let mut batch = Vec::with_capacity(1);
@@ -1166,11 +1052,6 @@ fn drain_msg_batch<T>(first: T, rx: &mut mpsc::Receiver<T>, max: usize) -> Vec<T
     batch
 }
 
-/// Feed keys to the app and redraw, unless more input is already waiting.
-/// Drawing after every key let a fast wheel burst queue up faster than it was
-/// drawn, and the backlog delayed the next change of direction. `dirty` is
-/// left set when the redraw is owed to the frame tick, and cleared when the
-/// frame was drawn here. No keys leaves it untouched.
 #[allow(clippy::too_many_arguments)]
 async fn dispatch(
     terminal: &mut ratatui::DefaultTerminal,
@@ -1193,8 +1074,6 @@ async fn dispatch(
         if app.should_quit || termination.requested() {
             return Ok(());
         }
-        // A new popup or view learns its scroll limits when drawn. Draw it
-        // now so the next key does not clamp against the old view's limits.
         drawn = app.mode != mode;
         if drawn {
             ui::present(terminal, app)?;
@@ -1213,12 +1092,6 @@ async fn dispatch(
     Ok(())
 }
 
-/// Run whatever interactive command the app just queued, if any. Called after
-/// every path that can queue one — a keystroke, a mouse click, and a background
-/// message (the PVC browser resolves which pod to exec into asynchronously, so
-/// its shell is requested from a message, not from the keystroke that asked
-/// for it). A command can queue another as it finishes: the decoded Secret
-/// editor reopens on a document that does not parse.
 async fn take_suspend(
     terminal: &mut ratatui::DefaultTerminal,
     app: &mut App,
@@ -1250,7 +1123,6 @@ async fn take_suspend(
                 continue;
             }
             app::Suspend::Stop => {
-                // The shell owns the terminal until `fg`, so drop sofka's title.
                 terminal_title::clear();
                 #[cfg(unix)]
                 {
@@ -1304,19 +1176,10 @@ async fn run(
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let mut activity_frame = tokio::time::interval(Duration::from_millis(100));
     activity_frame.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    // Watch messages mark the frame dirty and the redraw waits for this
-    // interval, so a rollout storm costs at most ~60 renders a second instead
-    // of one per message. Keys still redraw immediately for input latency,
-    // except while more input is waiting (see `dispatch`).
     let mut frame = tokio::time::interval(Duration::from_millis(16));
     frame.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut dirty = false;
-    // Tracks whether mouse capture is currently on, so it can follow the mode:
-    // document views release it for native text selection (see
-    // `wants_mouse_capture`) and the session setting.
     let mut captured = app.wants_mouse_capture();
-    // Reassembles cursor-key escape sequences split mid-read; only ever fed
-    // while capture is released, which is the only time they can arrive.
     let mut repair = altscroll::Repair::default();
     let mut repair_deadline: Option<tokio::time::Instant> = None;
 
@@ -1338,8 +1201,6 @@ async fn run(
                 let _ =
                     crossterm::execute!(std::io::stdout(), crossterm::event::DisableMouseCapture);
             }
-            // No more alternate-scroll sequences either way: release any Esc
-            // still waiting for a tail that can no longer come.
             repair_deadline = None;
             dispatch(
                 terminal,
@@ -1420,8 +1281,6 @@ async fn run(
                 }
             }
             Some(msg) = rx.recv() => {
-                // Batch queued updates up to `MAX_MSG_BATCH` so a watch storm
-                // cannot starve keyboard input or frame ticks.
                 app.handle_msgs(drain_msg_batch(msg, rx, MAX_MSG_BATCH));
                 if let Some(seq) = app.take_osc52() {
                     emit_osc52(&seq);
@@ -1452,7 +1311,7 @@ async fn run(
                 }
             }
             _ = tick.tick() => {
-                app.reap_port_forwards(); // age columns + drop dead forwards
+                app.reap_port_forwards();
                 app.expire_flash();
                 app.check_journal_error();
                 app.detect_resume();
@@ -1460,9 +1319,6 @@ async fn run(
                 app.follow_argocd_operation();
                 dirty = true;
             }
-            // A held Esc was a real keypress after all, not the head of a
-            // split escape sequence: act on it once its fixed deadline expires,
-            // even under continuous watch traffic.
             _ = async {
                 if let Some(deadline) = repair_deadline {
                     tokio::time::sleep_until(deadline).await;
@@ -1829,7 +1685,6 @@ mod tests {
         const TEST_NAME: &str = "tests::run_ctrl_z_bg_sigterm_skips_terminal_restore_writes";
 
         fn cooked() -> bool {
-            // SAFETY: tcgetattr writes the settings of stdin.
             let mut settings: libc::termios = unsafe { std::mem::zeroed() };
             assert_eq!(unsafe { libc::tcgetattr(0, &mut settings) }, 0);
             settings.c_lflag & (libc::ICANON | libc::ECHO) == (libc::ICANON | libc::ECHO)
@@ -1866,6 +1721,9 @@ mod tests {
                 return;
             }
             Ok("shell") => {
+                unsafe {
+                    assert_ne!(libc::ioctl(0, libc::TIOCSCTTY as _, 0), -1);
+                }
                 // SAFETY: Ignoring SIGTTOU lets this test shell manage foreground pgrp.
                 unsafe { libc::signal(libc::SIGTTOU, libc::SIG_IGN) };
                 let mut cmd = Command::new(std::env::current_exe().unwrap());
@@ -1882,19 +1740,16 @@ mod tests {
                     });
                 }
                 let job = cmd.spawn().unwrap().id() as libc::pid_t;
-                // SAFETY: Plain integers for this isolated session.
                 unsafe {
                     libc::setpgid(job, job);
                     assert_eq!(libc::tcsetpgrp(0, job), 0);
                 }
                 let mut status = 0;
-                // SAFETY: Reap stop status of our child.
                 assert_eq!(
                     unsafe { libc::waitpid(job, &mut status, libc::WUNTRACED) },
                     job
                 );
                 assert!(libc::WIFSTOPPED(status) && libc::WSTOPSIG(status) == libc::SIGTSTP);
-                // SAFETY: Take back terminal and resume child in background.
                 unsafe {
                     assert_eq!(libc::tcsetpgrp(0, libc::getpgrp()), 0);
                     assert_eq!(libc::kill(-job, libc::SIGCONT), 0);
@@ -1903,7 +1758,6 @@ mod tests {
                 println!("JOB_STOPPED");
                 io::stdout().flush().unwrap();
                 std::thread::sleep(Duration::from_millis(100));
-                // SAFETY: Terminate the backgrounded TUI.
                 unsafe {
                     assert_eq!(libc::kill(job, libc::SIGTERM), 0);
                 }
@@ -1938,7 +1792,6 @@ mod tests {
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
-        // SAFETY: Output pointers and winsize are valid.
         assert_eq!(
             unsafe {
                 libc::openpty(
@@ -1951,9 +1804,7 @@ mod tests {
             },
             0
         );
-        // SAFETY: Each descriptor receives one owner.
         let (mut master, slave) = unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
-        // SAFETY: F_SETFD accepts FD_CLOEXEC for these valid descriptors.
         for fd in [master.as_raw_fd(), slave.as_raw_fd()] {
             assert_ne!(
                 unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) },
@@ -1964,7 +1815,6 @@ mod tests {
         impl Drop for ChildGuard {
             fn drop(&mut self) {
                 if self.0.try_wait().ok().flatten().is_none() {
-                    // SAFETY: Terminates only this test's isolated session leader.
                     unsafe {
                         libc::kill(-(self.0.id() as libc::pid_t), libc::SIGKILL);
                     }
@@ -1979,10 +1829,9 @@ mod tests {
                 .stdin(Stdio::from(slave.try_clone().unwrap()))
                 .stdout(Stdio::from(slave.try_clone().unwrap()))
                 .stderr(Stdio::from(slave));
-            // SAFETY: Only async-signal-safe calls before exec.
             unsafe {
                 cmd.pre_exec(|| {
-                    if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
+                    if libc::setsid() == -1 {
                         return Err(io::Error::last_os_error());
                     }
                     Ok(())
@@ -2011,7 +1860,6 @@ mod tests {
                     events: libc::POLLIN,
                     revents: 0,
                 };
-                // SAFETY: Valid pollfd.
                 if unsafe { libc::poll(&mut pfd, 1, 50) } > 0 {
                     let mut buf = [0u8; 4096];
                     match master.read(&mut buf) {
@@ -2057,7 +1905,6 @@ mod tests {
                 events: libc::POLLIN,
                 revents: 0,
             };
-            // SAFETY: Valid pollfd.
             if unsafe { libc::poll(&mut pfd, 1, 10) } > 0 && pfd.revents & libc::POLLIN != 0 {
                 let _ = master.read(&mut [0u8; 4096]);
             }

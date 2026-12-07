@@ -1,9 +1,6 @@
 use super::*;
 
 impl App {
-    /// Look up the latest release off the UI thread. `:check-update` passes
-    /// `manual`, which skips the daily cache and reports every outcome on the
-    /// status bar; the startup check stays silent unless a newer release exists.
     pub fn start_update_check(&mut self, manual: bool) {
         let claim = manual.then(|| self.claim_status("checking for a newer sofka release…"));
         let fetch = self.update_fetcher;
@@ -52,8 +49,6 @@ impl App {
                 ),
                 false,
             ),
-            // The startup check does not replace a warning or a pending
-            // operation's status; the header keeps showing the new version.
             (None, Some(notice)) if !self.flash_err && self.status_claim.is_none() => {
                 self.set_flash(notice)
             }
@@ -61,13 +56,10 @@ impl App {
         }
     }
 
-    /// Start from the release the last check on disk found, so `:info` and
-    /// the header know it without a request, even with `update_check = false`.
     pub fn load_cached_release(&mut self, path: &std::path::Path) {
         self.latest_release = crate::update::cached(path);
     }
 
-    /// The newer release to advertise in the header, if any.
     pub fn available_update(&self) -> Option<&crate::update::Release> {
         self.latest_release
             .as_ref()
@@ -117,7 +109,6 @@ mod tests {
         );
         assert_eq!(app.available_update(), None);
 
-        // Proxy error containing credentials must be redacted in status bar.
         app.update_fetcher = |_force| {
             Box::pin(async { Err("proxy https://user:secretpw@proxy.local:8080 failed".into()) })
         };

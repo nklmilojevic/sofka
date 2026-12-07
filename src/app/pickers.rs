@@ -1,14 +1,10 @@
 use super::*;
 
-/// How many recent namespaces to keep per context in the switcher.
 const MAX_RECENT_NAMESPACES: usize = 8;
 
-/// The sort picker's pinned first entry: clears the sort back to the default
-/// (namespace, name) ordering.
 pub const DEFAULT_SORT_LABEL: &str = "default (ns/name)";
 
 impl App {
-    /// Open the switcher on the active namespace, then fetch the namespace list.
     pub(super) fn open_namespaces(&mut self) {
         self.mode = Mode::Namespaces;
         self.ns_filter.clear();
@@ -22,11 +18,6 @@ impl App {
         self.spawn_namespace_fetch();
     }
 
-    /// Fetch the namespace list off-thread; it arrives as `Msg::Namespaces` and
-    /// refreshes `ns_list`, which backs both the switcher popup and `:<kind>
-    /// <ns>` palette completion. An answer older than the last applied one is
-    /// dropped, so a slow earlier fetch can't overwrite a fresher list, but it
-    /// still lands when a later fetch fails.
     pub(super) fn spawn_namespace_fetch(&mut self) {
         self.ns_list_request += 1;
         let request = self.ns_list_request;
@@ -56,11 +47,6 @@ impl App {
         });
     }
 
-    /// Namespaces for the switcher: `<all>` is always pinned first. When
-    /// browsing (no filter), configured favourites lead, then session recents,
-    /// then the remaining namespaces alphabetically. With a filter active,
-    /// everything is fuzzy-matched (favourites/recents lose their pinning so
-    /// the best textual match wins).
     pub fn filtered_namespaces(&self) -> Rc<Vec<String>> {
         let known_namespaces = if self.mode == Mode::Namespaces {
             [
@@ -104,20 +90,16 @@ impl App {
 
         let available: std::collections::HashSet<&str> = rest.map(String::as_str).collect();
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        // Favourites first, in configured order (pinned even if not currently
-        // listable — the switcher still accepts a verbatim pick).
         for f in &self.namespace_favorites {
             if !f.is_empty() && seen.insert(f.clone()) {
                 out.push(f.clone());
             }
         }
-        // Then session recents that still exist and aren't already favourites.
         for r in self.recent_namespaces_for_context() {
             if available.contains(r) && seen.insert(r.to_string()) {
                 out.push(r.to_string());
             }
         }
-        // Then the remaining names in alphabetical order.
         for n in candidates.iter().filter(|n| n.as_str() != "<all>") {
             if seen.insert(n.clone()) {
                 out.push(n.clone());
@@ -147,8 +129,6 @@ impl App {
         value
     }
 
-    /// The recent namespaces for the current context, newest first. Borrowed:
-    /// every caller only reads them.
     fn recent_namespaces_for_context(&self) -> impl Iterator<Item = &str> + Clone {
         self.recent_namespaces
             .get(&self.cluster.context)
@@ -156,20 +136,16 @@ impl App {
             .flat_map(|dq| dq.iter().map(String::as_str))
     }
 
-    /// Whether `n` is a configured favourite namespace.
     pub fn is_favorite_namespace(&self, n: &str) -> bool {
         self.namespace_favorites.iter().any(|f| f == n)
     }
 
-    /// Whether `n` is a session-recent namespace for the current context.
     pub fn is_recent_namespace(&self, n: &str) -> bool {
         self.recent_namespaces
             .get(&self.cluster.context)
             .is_some_and(|dq| dq.iter().any(|r| r == n))
     }
 
-    /// Record a real namespace selection into the current context's recents
-    /// (newest first, deduped, bounded). `<all>`/empty are not recorded.
     pub(super) fn note_recent_namespace(&mut self, ns: &str) {
         let ns = normalize_ns(ns);
         if ns.is_empty() {
@@ -186,10 +162,6 @@ impl App {
         }
     }
 
-    /// Persist the active namespace as the current context's last pick, so
-    /// the next launch (and the next `:ctx` back here) restores it. Called
-    /// after every explicit namespace choice — not after drill-downs,
-    /// history, or bookmarks, which scope a view rather than pick a home.
     pub(super) fn remember_namespace(&mut self) {
         if !self
             .namespace_memory
@@ -208,26 +180,17 @@ impl App {
         }
     }
 
-    /// Open the sort-column picker (k9s cycles with `S`; sofka jumps straight
-    /// to a column instead, which scales to wide mode and custom views). The
-    /// cursor starts on the active sort so enter-without-typing re-selects it,
-    /// which toggles direction.
     pub(super) fn open_sort_picker(&mut self) {
         if self.display_headers().is_empty() {
             self.flash_warn("no columns to sort by");
             return;
         }
         self.sort_picker_filter.clear();
-        // Entry 0 is the pinned default ordering; columns follow in display
-        // order, so the active sort column sits at index + 1.
         self.sort_picker_state
             .select(Some(self.sort_column.map_or(0, |i| i + 1)));
         self.mode = Mode::SortPicker;
     }
 
-    /// Entries for the sort picker: the default ordering is always pinned
-    /// first; column headers are fuzzy-matched against the type-to-filter
-    /// buffer (see `filtered_namespaces` for the same pattern).
     pub fn filtered_sort_entries(&self) -> Rc<Vec<String>> {
         let headers = self.display_headers();
         if let Some(m) = self.picker_memos.borrow().sort_entries.as_ref()
@@ -273,7 +236,6 @@ impl App {
         let len = self.filtered_sort_entries().len();
         match (key.action, key.code) {
             (Some(Action::Back), _) => {
-                // First esc clears the filter, second closes the picker.
                 if self.sort_picker_filter.is_empty() {
                     self.mode = Mode::Table;
                 } else {
@@ -316,14 +278,11 @@ impl App {
         }
     }
 
-    /// Jump the sort-picker cursor to the best fuzzy match after the filter
-    /// buffer changes (the pinned default at index 0 should only hold the
-    /// cursor while browsing — see `select_best_namespace_match`).
     fn select_best_sort_match(&mut self) {
         let idx = if self.sort_picker_filter.is_empty() {
             self.sort_column.map_or(0, |i| i + 1)
         } else if self.filtered_sort_entries().len() > 1 {
-            1 // right after the pinned default — the top-scored column
+            1
         } else {
             0
         };
@@ -338,9 +297,6 @@ impl App {
         self.apply_sort_choice("AGE");
     }
 
-    /// Sort by a picked entry: the default entry clears the sort, a new column
-    /// sorts ascending, and re-picking the active column toggles direction
-    /// (the spreadsheet idiom).
     fn apply_sort_choice(&mut self, entry: &str) {
         self.mode = Mode::Table;
         self.sort_picker_filter.clear();
@@ -370,10 +326,6 @@ impl App {
         self.flash_err = false;
     }
 
-    /// Open the copy-field picker (`Y`): every displayed column of the
-    /// selected row with its full (untruncated) value, ⏎ copies the value to
-    /// the clipboard. The fields are captured here so a watch update can't
-    /// shift entries while the picker is open.
     pub(super) fn open_copy_picker(&mut self) {
         let fields = self.selected_row_fields();
         if fields.is_empty() {
@@ -386,9 +338,6 @@ impl App {
         self.mode = Mode::CopyPicker;
     }
 
-    /// Entries for the copy picker: the captured `(header, value)` pairs,
-    /// fuzzy-matched against both the header and the value (so typing part
-    /// of an IP finds it as readily as typing the column name).
     pub fn filtered_copy_entries(&self) -> Rc<Vec<(String, String)>> {
         if let Some(m) = self.picker_memos.borrow().copy_entries.as_ref()
             && m.filter == self.copy_picker_filter
@@ -430,7 +379,6 @@ impl App {
         let len = self.filtered_copy_entries().len();
         match (key.action, key.code) {
             (Some(Action::Back), _) => {
-                // First esc clears the filter, second closes the picker.
                 if self.copy_picker_filter.is_empty() {
                     self.mode = Mode::Table;
                 } else {
@@ -473,15 +421,10 @@ impl App {
         }
     }
 
-    /// Keep the cursor on the best fuzzy match while typing (see
-    /// `select_best_sort_match` — same idiom, no pinned entry here).
     fn select_best_copy_match(&mut self) {
         self.copy_picker_state.select(Some(0));
     }
 
-    /// Copy a picked field's value to the clipboard and close the picker.
-    /// The flash echoes what was copied, truncated so a long value (a list
-    /// of ports, a node selector) can't flood the one-line status bar.
     fn copy_field(&mut self, header: &str, value: String) {
         self.mode = Mode::Table;
         self.copy_picker_filter.clear();
@@ -528,8 +471,6 @@ impl App {
         let len = self.filtered_namespaces().len();
         match (key.action, key.code) {
             (Some(Action::Back), _) => {
-                // First esc clears the filter and jumps back to the top
-                // (`<all>`); a second esc closes the switcher.
                 if self.ns_filter.is_empty() {
                     self.mode = Mode::Table;
                 } else {
@@ -555,8 +496,6 @@ impl App {
                 let filtered = self.filtered_namespaces();
                 let has_real_match = filtered.iter().any(|n| n != "<all>");
                 let chosen = if !self.ns_filter.trim().is_empty() && !has_real_match {
-                    // Typed text matches no listed namespace → take it verbatim
-                    // so you can still switch when listing is restricted.
                     Some(self.ns_filter.trim().to_string())
                 } else {
                     self.ns_state
@@ -579,14 +518,9 @@ impl App {
         }
     }
 
-    /// Jump the namespace-switcher cursor to the best fuzzy match after the
-    /// filter buffer changes. `<all>` stays pinned at index 0 of the list (so
-    /// it's always reachable), but it should only be *selected* by default
-    /// when browsing with no filter — once you've typed something with a
-    /// real match, that match belongs under the cursor, not `<all>`.
     pub(super) fn select_best_namespace_match(&mut self) {
         let idx = if !self.ns_filter.is_empty() && self.filtered_namespaces().len() > 1 {
-            1 // right after the pinned <all> — the top-scored real match
+            1
         } else {
             0
         };
@@ -632,9 +566,6 @@ impl App {
         self.start_watch();
     }
 
-    /// Start the session in the context picker because the current context's
-    /// API server was unreachable at launch (k9s behavior). The connect error
-    /// stays visible in the status line while picking.
     pub fn start_disconnected(&mut self, error: &str, namespace: Option<String>) {
         let label = if self.cluster.context.is_empty() {
             "cannot connect".to_string()
@@ -645,7 +576,6 @@ impl App {
         self.flash_warn(&format!("{label}: {error} — pick another context"));
     }
 
-    /// Keep an explicit launch namespace until the first successful connection.
     pub fn start_context_picker(&mut self, namespace: Option<String>) {
         self.launch_namespace = namespace;
         self.open_contexts();
@@ -675,12 +605,8 @@ impl App {
                             list,
                         })
                         .await;
-                    // The list shows first; badges need every context's
-                    // override files read, which waits for nothing on screen.
                     send_context_badges(tx, genr, request, config, contexts).await;
                 }
-                // An unreadable kubeconfig must say so — an empty picker
-                // over a parse error looks like "you have no contexts".
                 Err(e) => {
                     let _ = tx
                         .send(Msg::Error {
@@ -693,8 +619,6 @@ impl App {
         });
     }
 
-    /// Re-resolve picker badges after the kubeconfig changed under the open
-    /// picker. The new request drops any result still in flight.
     pub(super) fn refresh_context_badges(&mut self) {
         self.ctx_badge_request += 1;
         let request = self.ctx_badge_request;
@@ -710,8 +634,6 @@ impl App {
         });
     }
 
-    /// Contexts for the switcher, fuzzy-matched against the type-to-filter
-    /// buffer (see `filtered_namespaces` for the same pattern).
     pub fn filtered_contexts(&self) -> Rc<Vec<String>> {
         if let Some(m) = self.picker_memos.borrow().contexts.as_ref()
             && m.filter == self.ctx_filter
@@ -741,9 +663,6 @@ impl App {
         value
     }
 
-    /// Contexts type-to-filter like the namespace picker. Existing action keys
-    /// remain available while browsing; `/` explicitly starts filter input
-    /// when a context name begins with one of those keys.
     pub(super) fn key_contexts(&mut self, key: KeyInput) {
         let len = self.filtered_contexts().len();
         if self.ctx_filtering {
@@ -795,8 +714,6 @@ impl App {
             }
             (Some(Action::Filter), _) => self.ctx_filtering = true,
             (Some(Action::Rename), _) => self.open_rename_context(),
-            // Space toggles the highlighted context in/out of the `:fleet`
-            // dashboard for this session (the bulk-mark idiom).
             (Some(Action::FleetMark), _) => {
                 if let Some(name) = self
                     .ctx_state
@@ -848,7 +765,6 @@ impl App {
         }
     }
 
-    /// Put the switcher cursor on the active context (fallback: the top).
     fn select_current_context(&mut self) {
         let idx = self
             .filtered_contexts()
@@ -858,8 +774,6 @@ impl App {
         self.ctx_state.select(Some(idx));
     }
 
-    /// Prompt for a new name for the selected context (`r` in the switcher),
-    /// prefilled with the current name.
     fn open_rename_context(&mut self) {
         if self.deny_readonly() {
             return;
@@ -877,9 +791,6 @@ impl App {
         self.mode = Mode::Prompt;
     }
 
-    /// Rename a kubeconfig context off-thread via `kubectl config
-    /// rename-context` (which also updates `current-context` when it pointed
-    /// at the old name); the outcome arrives as `Msg::ContextRenamed`.
     pub(super) fn rename_context(&mut self, old: String, new: String) {
         if new == old {
             return;
@@ -913,22 +824,14 @@ impl App {
         });
     }
 
-    /// Rebuild the cluster connection against a different kubeconfig context.
-    /// Reconnecting re-runs API discovery, which can take seconds, so it runs
-    /// off-thread; the new cluster (or error) arrives as `Msg::ContextSwitched`.
     pub(super) fn switch_context(&mut self, name: String) {
         self.switch_context_inner(name, false);
     }
 
     pub(super) fn switch_context_inner(&mut self, name: String, reload: bool) {
-        // Selecting the current context again does nothing unless a plugin
-        // requested a reload or the initial connection failed.
         if !reload && name == self.cluster.context && self.cluster.connected {
             return;
         }
-        // Re-selecting the target of the live connection is also a no-op. A
-        // bookmark, workspace, or query may be waiting for it to land, and a
-        // replacement connection would otherwise invalidate that destination.
         if self
             .context_switch_target
             .as_ref()
@@ -936,25 +839,7 @@ impl App {
         {
             return;
         }
-        // One deferred navigation at a time. Whatever asked for this switch
-        // owns what lands when it completes, so anything armed by an earlier
-        // switch is dropped here rather than left to fire on a later one.
-        // Below both no-op returns, deliberately: a re-select that starts no
-        // switch must not disarm one already in flight. Callers that arm a new
-        // deferred action clear its competing slots after this returns.
-        self.pending_resource_query = None;
-        self.pending_bookmark = None;
-        self.pending_workspace = None;
-        self.pending_argocd_target = None;
-        self.pending_argocd_return = None;
-        // Stop the current context's watches and clear stale rows while we
-        // reconnect; the new watch starts when the connection lands. The rows
-        // are stashed first — if the switch fails we stay on this context,
-        // where they're still valid (a successful switch drops the cache).
-        // Bump first: this switch's own progress flash belongs to the new
-        // generation, and the bump clears any left over from the old one.
-        // The browser (and any helper pod it created) belongs to the context
-        // being left: nothing in the new one can serve it.
+        self.pending_switch = None;
         self.leave_pvc_explore();
         self.cancel_pending_modals();
         self.reset_preview();
@@ -983,12 +868,8 @@ impl App {
         });
     }
 
-    /// Install a freshly-connected cluster from a context switch. Config is
-    /// re-resolved so per-cluster/per-context overrides (aliases, plugins,
-    /// skin, defaults) follow the new context.
     pub(super) fn apply_context_switch(&mut self, name: String, cluster: Box<Cluster>) {
         self.ctx_reload = false;
-        // The new client's watches start on fresh connections.
         self.resume_pending = None;
         self.reset_credential_renewal();
         let previous_kind = self.kind.clone().filter(|_| self.cluster.connected);
@@ -1000,13 +881,9 @@ impl App {
         self.reset_preview();
         self.pending_rediscovery = None;
         self.last_rediscovery = None;
-        // Tracked debuggers belong to the previous cluster/context.
         self.launched_node_debuggers.clear();
-        // Printer-column fallbacks came from the old cluster's CRDs.
         self.crd_views.clear();
-        // Cached view snapshots hold the old cluster's resources.
         self.clear_view_cache();
-        // The timeline recorded the old cluster's objects.
         self.timeline.clear();
         self.bump_generation();
 
@@ -1029,7 +906,6 @@ impl App {
         let applied = self.apply_config(resolved, ConfigApplyMode::ContextSwitch);
 
         self.stack.clear();
-        // View history references the old cluster's kinds and namespaces.
         self.history.clear();
         self.history_pos = 0;
         self.kind = None;
@@ -1040,54 +916,57 @@ impl App {
         self.owner = None;
         self.scope_label = None;
         self.filter.clear();
-        // The old cluster's namespaces don't apply here — drop them so palette
-        // completion re-fetches against the new cluster on the next `:`.
         self.ns_list.clear();
-        // Permissions differ per cluster — drop the old allow-list.
         self.rbac_allowed = None;
         self.last_rbac_ns = None;
         self.flash = format!("context: {name}");
         self.flash_err = false;
         let first_warning = applied.warnings.first().cloned();
-        // Explicit destinations take priority over the previous resource type.
-        if let Some(jump) = self.pending_argocd_target.take() {
-            self.open_remote_managed_resource(jump, &name);
-        } else if let Some(back) = self.pending_argocd_return.take() {
-            self.reopen_argocd(back);
-        } else if let Some(mut query) = self.pending_resource_query.take() {
-            query.context = None;
-            self.apply_resource_query(query);
-        } else if self.pending_workspace.is_some() {
-            self.apply_pending_workspace();
-        } else if self.pending_bookmark.is_some() {
-            self.apply_pending_bookmark();
-        } else {
-            let retained = previous_kind.as_ref().and_then(|previous| {
-                self.cluster.resolve(&previous.title()).filter(|kind| {
-                    kind.ar.group == previous.ar.group && kind.ar.plural == previous.ar.plural
-                })
-            });
-            let fallback = retained.is_none();
-            let default = default_resource.as_deref().unwrap_or("pods");
-            let kind = retained
-                .or_else(|| self.cluster.resolve(default))
-                .or_else(|| self.cluster.resolve("pods"));
-            if let Some(kind) = kind {
-                let title = kind.title();
-                self.set_root_view(kind);
-                self.record_history();
-                self.start_watch();
-                self.set_flash(format!("Viewing {title}"));
-                if fallback && let Some(previous) = previous_kind {
+        match self.pending_switch.take() {
+            Some(PendingSwitchDestination::ArgocdTarget(jump)) => {
+                self.open_remote_managed_resource(*jump, &name);
+            }
+            Some(PendingSwitchDestination::ArgocdReturn(back)) => {
+                self.reopen_argocd(*back);
+            }
+            Some(PendingSwitchDestination::ResourceQuery(mut query)) => {
+                query.context = None;
+                self.apply_resource_query(query);
+            }
+            Some(PendingSwitchDestination::Workspace(ws)) => {
+                self.start_workspace(ws);
+            }
+            Some(PendingSwitchDestination::Bookmark(bm)) => {
+                self.apply_bookmark_local(*bm);
+            }
+            None => {
+                let retained = previous_kind.as_ref().and_then(|previous| {
+                    self.cluster.resolve(&previous.title()).filter(|kind| {
+                        kind.ar.group == previous.ar.group && kind.ar.plural == previous.ar.plural
+                    })
+                });
+                let fallback = retained.is_none();
+                let default = default_resource.as_deref().unwrap_or("pods");
+                let kind = retained
+                    .or_else(|| self.cluster.resolve(default))
+                    .or_else(|| self.cluster.resolve("pods"));
+                if let Some(kind) = kind {
+                    let title = kind.title();
+                    self.set_root_view(kind);
+                    self.record_history();
+                    self.start_watch();
+                    self.set_flash(format!("Viewing {title}"));
+                    if fallback && let Some(previous) = previous_kind {
+                        self.flash_warn(&format!(
+                            "{} is unavailable in {name}; viewing {title}",
+                            previous.title()
+                        ));
+                    }
+                } else {
                     self.flash_warn(&format!(
-                        "{} is unavailable in {name}; viewing {title}",
-                        previous.title()
+                        "No resource matches '{default}' or 'pods' in {name}"
                     ));
                 }
-            } else {
-                self.flash_warn(&format!(
-                    "No resource matches '{default}' or 'pods' in {name}"
-                ));
             }
         }
         if let Some(w) = &first_warning {
@@ -1098,14 +977,10 @@ impl App {
             }
         }
         self.flash_discovery_warnings();
-        // Previous context forwards were cleanly cancelled above; start any
-        // `autostart = true` saved forwards matching the new context.
         self.start_autostart_forwards();
     }
 }
 
-/// Resolve picker badges off the UI thread and send them tagged with the
-/// picker request they answer.
 async fn send_context_badges(
     tx: tokio::sync::mpsc::Sender<Msg>,
     generation: u64,

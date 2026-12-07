@@ -18,11 +18,9 @@ impl Job {
         if handle.is_null() {
             return Err(io::Error::last_os_error());
         }
-        // SAFETY: CreateJobObjectW returned a new handle owned by this function.
         let job = Self(unsafe { OwnedHandle::from_raw_handle(handle) });
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        // SAFETY: the handle is live and the buffer and size match the information class.
         let result = unsafe {
             SetInformationJobObject(
                 job.0.as_raw_handle(),
@@ -41,7 +39,6 @@ impl Job {
         let handle = child
             .raw_handle()
             .ok_or_else(|| io::Error::other("completion worker exited"))?;
-        // SAFETY: both handles are live. The worker waits for the parent before it starts helpers.
         if unsafe { AssignProcessToJobObject(self.0.as_raw_handle(), handle) } == 0 {
             return Err(io::Error::last_os_error());
         }
@@ -125,10 +122,8 @@ mod tests {
         })
         .await
         .unwrap();
-        // SAFETY: OpenProcess opens a synchronization handle for the test descendant.
         let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, descendant) };
         assert!(!handle.is_null());
-        // SAFETY: OpenProcess returned a new handle owned by this test.
         let descendant = unsafe { OwnedHandle::from_raw_handle(handle) };
         assert!(
             tokio::time::timeout(Duration::from_millis(50), child.wait_with_output())
@@ -136,7 +131,6 @@ mod tests {
                 .is_err()
         );
         drop(job);
-        // SAFETY: the owned handle stays live while Windows waits for process termination.
         assert_eq!(
             unsafe { WaitForSingleObject(descendant.as_raw_handle(), 5000) },
             WAIT_OBJECT_0

@@ -161,9 +161,6 @@ async fn watch_status_recovers_after_start_and_body_failures() {
     }
 }
 
-/// RBAC that grants `list` but not `watch` on pods: the view fills from a
-/// list, follows the next poll's adds, changes, and deletes, and says in the
-/// header that it is polling instead of flashing the refused watch.
 #[tokio::test]
 async fn a_forbidden_watch_polls_the_view_and_says_so() {
     let (url, seen) = mock_pods_api().await;

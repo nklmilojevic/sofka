@@ -1,14 +1,3 @@
-//! `e` in the decoded Secret view: edit the values as plain text.
-//!
-//! The text keys of `data` go to `$EDITOR` as a `stringData` document in a
-//! private temp file. When the editor closes, the result is compared with what
-//! was written, and only the keys that changed are patched back, base64
-//! encoded. The patch carries the `resourceVersion` that was read, so a Secret
-//! that changed in the meantime is refused instead of overwritten.
-//!
-//! The file holds plaintext values, so it is deleted as soon as the editor
-//! closes, and [`sweep_abandoned`] removes what a crashed sofka left behind.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -17,18 +6,12 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 
 use super::*;
 
-/// Every edit directory starts with one of these.
 const DIR_PREFIX: &str = "sofka-secret-";
 pub(super) const EDIT_DIR_PREFIX: &str = "sofka-edit-";
 const SWEEP_PREFIXES: &[&str] = &[DIR_PREFIX, EDIT_DIR_PREFIX];
 
-/// The file in an edit directory that its owner holds an exclusive lock on
-/// for as long as the edit is open. The lock goes away with the process, so
-/// a lock anyone can take means the edit is abandoned.
 const LOCK_FILE: &str = "owner.lock";
 
-/// An edit directory with no lock file yet is still being created, unless it
-/// is older than this.
 const UNLOCKED_GRACE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
 const HEADER: &str = "\
@@ -36,7 +19,6 @@ const HEADER: &str = "\
 # are patched. Delete a key to remove it. Save the file unchanged to cancel.
 ";
 
-/// A decoded Secret open in the editor.
 pub(super) struct SecretEdit {
     dir: PathBuf,
     lock: Option<std::fs::File>,
@@ -59,7 +41,6 @@ impl Drop for SecretEdit {
     }
 }
 
-/// What an edit changes, by key name. Never holds values.
 #[derive(Debug, Default, PartialEq)]
 pub(super) struct SecretChanges {
     pub changed: Vec<String>,
@@ -72,8 +53,6 @@ impl SecretChanges {
         self.changed.is_empty() && self.added.is_empty() && self.removed.is_empty()
     }
 
-    /// Every key by name: the confirmation is where the operator checks
-    /// what the patch touches, so nothing is abbreviated.
     fn summary(&self) -> String {
         [
             ("change", &self.changed),
@@ -88,8 +67,6 @@ impl SecretChanges {
     }
 }
 
-/// Split a Secret's `data` into values that decode to text, which can be
-/// edited, and the names of those that do not, which are left alone.
 pub(super) fn split_secret_data(
     obj: &DynamicObject,
 ) -> (BTreeMap<String, String>, BTreeSet<String>) {
@@ -113,7 +90,6 @@ pub(super) fn split_secret_data(
     (text, binary)
 }
 
-/// The document written to the editor.
 pub(super) fn secret_edit_document(
     title: &str,
     original: &BTreeMap<String, String>,
@@ -131,7 +107,6 @@ pub(super) fn secret_edit_document(
     Ok(doc)
 }
 
-/// Whether `key` is a valid Secret data key.
 fn valid_key(key: &str) -> bool {
     !key.is_empty()
         && key.len() <= 253
@@ -140,8 +115,6 @@ fn valid_key(key: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
-/// Read the edited document back. Every value has to be a YAML string, so a
-/// bare `8080` or `true` is refused rather than silently stringified.
 pub(super) fn parse_secret_edit(text: &str) -> Result<BTreeMap<String, String>, String> {
     let doc: serde_yaml::Value = serde_yaml::from_str(text).map_err(|e| e.to_string())?;
     let root = match doc {
@@ -192,8 +165,6 @@ pub(super) fn parse_secret_edit(text: &str) -> Result<BTreeMap<String, String>, 
     Ok(values)
 }
 
-/// Keys of `edited` that name a value left out of the document because it
-/// is not text. Writing one would replace those bytes with text.
 fn binary_overwrites(binary: &BTreeSet<String>, edited: &BTreeMap<String, String>) -> Vec<String> {
     edited
         .keys()
@@ -222,8 +193,6 @@ pub(super) fn secret_changes(
     changes
 }
 
-/// A merge patch for exactly the changed keys, pinned to `resource_version`
-/// when there is one.
 pub(super) fn secret_patch(
     changes: &SecretChanges,
     edited: &BTreeMap<String, String>,
@@ -243,10 +212,10 @@ pub(super) fn secret_patch(
     patch
 }
 
-/// Split a Windows editor command line (`KUBE_EDITOR` / `EDITOR`) following
-/// Windows `CommandLineToArgvW` double-quoting rules so quoted paths with
-/// spaces like `"C:\Program Files\Microsoft VS Code\Code.exe" --wait` are
-/// kept intact while preserving backslashes inside Windows paths.
+// Split a Windows editor command line (`KUBE_EDITOR` / `EDITOR`) following
+// Windows `CommandLineToArgvW` double-quoting rules so quoted paths with
+// spaces like `"C:\Program Files\Microsoft VS Code\Code.exe" --wait` are
+// kept intact while preserving backslashes inside Windows paths.
 #[cfg(any(not(unix), test))]
 pub(super) fn split_windows_editor(editor: &str) -> Vec<String> {
     let trimmed = editor.trim();
@@ -318,8 +287,6 @@ pub(super) fn split_windows_editor(editor: &str) -> Vec<String> {
     }
 }
 
-/// The command that opens `path` in the user's editor: `KUBE_EDITOR`, then
-/// `EDITOR`, like `kubectl edit`.
 pub(super) fn editor_argv(editor: Option<String>, path: &Path) -> Vec<String> {
     let path = path.to_string_lossy().into_owned();
     #[cfg(unix)]
@@ -350,8 +317,6 @@ pub(super) fn configured_editor() -> Option<String> {
         .find(|value| !value.trim().is_empty())
 }
 
-/// Create `path` readable only by this user and write `contents` to it. It
-/// must not exist yet.
 pub(super) fn create_private(path: &Path, contents: &str) -> std::io::Result<()> {
     use std::io::Write as _;
     let mut options = std::fs::OpenOptions::new();
@@ -363,9 +328,9 @@ pub(super) fn create_private(path: &Path, contents: &str) -> std::io::Result<()>
     file.sync_all()
 }
 
-/// Read `path` only if it is a regular file, refusing symlinks and special
-/// files so an edited Secret can never read back an arbitrary host file or
-/// block on a FIFO. Closes the file handle before returning.
+// Read `path` only if it is a regular file, refusing symlinks and special
+// files so an edited Secret can never read back an arbitrary host file or
+// block on a FIFO. Closes the file handle before returning.
 pub(super) fn read_regular_nofollow(path: &Path) -> std::io::Result<Vec<u8>> {
     use std::io::Read as _;
 
@@ -396,9 +361,9 @@ pub(super) fn read_regular_nofollow(path: &Path) -> std::io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Create a directory only this user can read, holding one file with
-/// `contents`. The file name is fixed: a resource name can be longer than a
-/// file name may be, or reserved on Windows (`con`).
+// Create a directory only this user can read, holding one file with
+// `contents`. The file name is fixed: a resource name can be longer than a
+// file name may be, or reserved on Windows (`con`).
 pub(super) fn private_file_named(
     prefix: &str,
     filename: &str,
@@ -419,9 +384,6 @@ pub(super) fn private_file_named(
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
     builder.create(&dir)?;
     let created = (|| {
-        // Lock under another name and only then rename it into place: a
-        // sweep must never find `owner.lock` before it is held, or it could
-        // take the lock first and delete this edit.
         let staging = dir.join(format!("{LOCK_FILE}.new"));
         let mut lock_options = std::fs::OpenOptions::new();
         lock_options.write(true).create_new(true);
@@ -447,9 +409,9 @@ fn private_file(contents: &str) -> std::io::Result<(PathBuf, std::fs::File, Path
     private_file_named(DIR_PREFIX, "secret.yaml", contents)
 }
 
-/// Whether nobody holds the edit directory `dir` open. Taking its lock
-/// proves the owner is gone; the lock is released and dropped before returning
-/// so Windows can remove the directory immediately afterward.
+// Whether nobody holds the edit directory `dir` open. Taking its lock
+// proves the owner is gone; the lock is released and dropped before returning
+// so Windows can remove the directory immediately afterward.
 fn abandoned(dir: &Path) -> bool {
     let mut options = std::fs::OpenOptions::new();
     options.write(true);
@@ -476,10 +438,6 @@ fn abandoned(dir: &Path) -> bool {
     }
 }
 
-/// Remove edit directories in `root` left by a sofka that crashed or was
-/// killed with the editor open. An edit whose owner still runs keeps its
-/// lock and is left alone however old it is. Another user's directories
-/// cannot be opened and are skipped.
 pub(super) fn sweep_abandoned_in(root: &Path) {
     let Ok(entries) = std::fs::read_dir(root) else {
         return;
@@ -499,13 +457,11 @@ pub(super) fn sweep_abandoned_in(root: &Path) {
     }
 }
 
-/// [`sweep_abandoned_in`] over the system temp directory.
 pub fn sweep_abandoned() {
     sweep_abandoned_in(&std::env::temp_dir());
 }
 
 impl App {
-    /// Open the fresh copy of the displayed Secret in the editor.
     pub(super) fn edit_decoded_secret(&mut self, fresh: DynamicObject) {
         let Some(kind) = self.document_source.as_ref().map(|s| s.kind.clone()) else {
             return;
@@ -559,9 +515,6 @@ impl App {
         });
     }
 
-    /// The editor closed: read the result, delete the file, and confirm the
-    /// patch. A document that does not parse goes back to the editor with
-    /// the error on top, like `kubectl edit`.
     pub(super) fn finish_secret_edit(&mut self) {
         let Some(edit) = self.secret_edit.take() else {
             return;
@@ -638,13 +591,15 @@ impl App {
             .map(|owner| format!("⚠ Managed by {owner} — it may overwrite this change."));
         let kind = edit.kind.clone();
         let update = format!("Update secret {name}{where_ns}: {summary}?");
-        // A long key list scrolls, so the warning goes where the dialog
-        // opens: first in the y/n confirmation, which opens at the top.
         let label = match &managed {
             Some(warning) => format!("{warning}\n\n{update}"),
             None => update.clone(),
         };
-        self.begin_guarded(
+        let prompt_prefix = Some(match managed {
+            Some(w) => format!("{update}\n\n{w}"),
+            None => update,
+        });
+        self.begin_guarded_with(
             ConfirmAction::SecretEdit {
                 kind,
                 name: name.clone(),
@@ -654,20 +609,13 @@ impl App {
             label,
             level,
             name,
+            guardrails::GuardPromptOptions {
+                prompt_prefix,
+                prompt_separator: "\n\n",
+                scroll_bottom: true,
+                return_mode: Some(Mode::Detail),
+            },
         );
-        if matches!(self.mode, Mode::Confirm | Mode::Prompt) {
-            self.confirm_return = Mode::Detail;
-        }
-        // A typed guardrail prompt only says what to type. Every key goes
-        // above that, and the warning right above what to type. The prompt
-        // opens scrolled to the bottom, as it does while typing, so the
-        // warning, what to type, and the input are in view however many keys
-        // there are.
-        if self.mode == Mode::Prompt {
-            let warning = managed.map(|w| format!("{w}\n\n")).unwrap_or_default();
-            self.prompt_label = format!("{update}\n\n{warning}{}", self.prompt_label);
-            self.popup_scroll = usize::MAX;
-        }
     }
 
     fn reopen_secret_edit(&mut self, mut edit: SecretEdit, text: &str, error: &str) {
@@ -905,7 +853,6 @@ mod tests {
             .open(live.join(LOCK_FILE))
             .unwrap();
         lock.try_lock().unwrap();
-        // Being created right now: no lock file yet.
         let starting = root.join(format!("{DIR_PREFIX}starting"));
         std::fs::create_dir(&starting).unwrap();
         let other = root.join("unrelated");

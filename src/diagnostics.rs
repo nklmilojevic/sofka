@@ -1,16 +1,3 @@
-//! Runtime diagnostics: the facts `sofka info` and `:info` both report.
-//!
-//! Three things live here. The **build stamp and directories** — what sofka
-//! is and where it keeps things. The **request-latency registry** — a
-//! process-wide histogram every Kubernetes API request feeds through the tower
-//! middleware in [`crate::k8s`], so "the cluster feels slow" becomes a number.
-//! And the **shared report sections**, so the headless report and the in-app
-//! view cannot drift apart.
-//!
-//! Nothing here touches the cluster, and nothing here emits a credential:
-//! every value that could carry one (an API server URL with userinfo, an error
-//! string echoing a request) goes through [`crate::redact::text`] first.
-
 use std::borrow::Cow;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -18,7 +5,6 @@ use std::time::Duration;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// The build target as `os/arch` plus the compile profile.
 pub fn build_line() -> String {
     let profile = if cfg!(debug_assertions) {
         "debug"
@@ -77,7 +63,6 @@ fn state_dir_from(env: StateDirEnv) -> PathBuf {
     if let Some(dir) = configured_state_dir(&env) {
         return dir;
     }
-    // Never fall back to a predictable shared `<temp>/sofka` directory.
     let suffix = env
         .user_tag
         .filter(|tag| !tag.is_empty())
@@ -130,8 +115,6 @@ fn ensure_private_unix_temp_dir(base: &std::path::Path, expected_uid: u32) -> Pa
         Err(_) => {}
     }
 
-    // Primary path was pre-created by another user, symlinked, or is not a
-    // private directory: fall back to a process-scoped 0o700 directory.
     let pid = std::process::id();
     for attempt in 0u32..32 {
         let candidate = if attempt == 0 {
@@ -152,10 +135,6 @@ fn ensure_private_unix_temp_dir(base: &std::path::Path, expected_uid: u32) -> Pa
     base.join(format!("sofka-uid-{expected_uid}-pid-{pid}"))
 }
 
-/// Base state directory: `$XDG_STATE_HOME/sofka`, else `%LOCALAPPDATA%\sofka`
-/// / `%APPDATA%\sofka` on Windows or `~/.local/state/sofka` (then
-/// `$XDG_RUNTIME_DIR/sofka`) on Unix, else a user-scoped fallback under the
-/// temp directory. Snapshots, logs, and the small UI-state files live under it.
 pub fn state_dir() -> PathBuf {
     #[cfg(unix)]
     {
@@ -208,45 +187,26 @@ pub fn state_dir() -> PathBuf {
     }
 }
 
-/// Where the structured application log is written.
 pub fn log_dir() -> PathBuf {
     state_dir().join("logs")
 }
 
-/// Default log file (`<state-dir>/logs/sofka.log`).
 pub fn default_log_path() -> PathBuf {
     log_dir().join("sofka.log")
 }
 
-/// Where diagnostic bundles are written.
 pub fn bundle_dir() -> PathBuf {
     std::env::temp_dir()
 }
 
-// ---------------------------------------------------------------------------
-// Request latency
-// ---------------------------------------------------------------------------
-
-/// The classes of Kubernetes API request worth timing separately. A watch that
-/// takes 400ms to establish and a list that takes 400ms mean different things,
-/// so they never share a bucket.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op {
-    /// API group/version discovery and `/version`.
     Discovery,
-    /// A `GET` that is not a watch: list, get, CRD fetch.
     Read,
-    /// Watch establishment (time to response headers — the stream that follows
-    /// is open for as long as the view is).
     Watch,
-    /// Anything mutating: create, patch, delete, eviction, subject access
-    /// reviews.
     Write,
-    /// `metrics.k8s.io` polls.
     Metrics,
-    /// Pod log streams.
     Logs,
-    /// Upgraded connections: exec, attach, port-forward.
     Exec,
 }
 
@@ -285,13 +245,6 @@ impl Op {
         }
     }
 
-    /// Classify a request from its method and URI alone — one pass over the
-    /// path, no allocation, no header inspection. On the path of every API
-    /// call, so it stays branches over borrowed segments.
-    ///
-    /// A discovery request *for* the metrics group counts as `metrics`: when
-    /// metrics-server is wedged, the useful attribution is the API it belongs
-    /// to, not the phase it happened in.
     pub fn classify(method: &http::Method, path: &str, query: Option<&str>) -> Op {
         let (mut first, mut second, mut last) = ("", "", "");
         let mut segments = 0usize;
@@ -333,9 +286,6 @@ impl Op {
     }
 }
 
-/// Log2 latency buckets: bucket `k` holds requests below `2^k` microseconds,
-/// so the last one covers everything past ~34 seconds. 26 `u32`s per class is
-/// small enough to keep percentiles without a sampling reservoir or a lock.
 const BUCKETS: usize = 26;
 
 struct Stats {
@@ -363,9 +313,6 @@ static STATS: [Stats; Op::ALL.len()] = [const { Stats::new() }; Op::ALL.len()];
 #[cfg(test)]
 pub(crate) static LATENCY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Record one completed request. Four relaxed atomic adds and a max — cheap
-/// enough to run unconditionally, so the numbers are there when someone asks
-/// for them rather than only after turning something on.
 pub fn record(op: Op, elapsed: Duration, ok: bool) {
     let stats = &STATS[op.index()];
     let micros = elapsed.as_micros().min(u64::MAX as u128) as u64;
@@ -382,24 +329,16 @@ fn bucket(micros: u64) -> usize {
     ((u64::BITS - micros.leading_zeros()) as usize).min(BUCKETS - 1)
 }
 
-/// One request class's latency, in milliseconds.
 pub struct OpSummary {
     pub op: Op,
     pub count: u64,
-    /// Requests canceled before response headers, transport failures, and 5xx
-    /// responses. A 4xx is the API server answering correctly — a missing CRD,
-    /// an RBAC denial — and the UI surfaces those where they happen, so counting
-    /// them here would make a healthy session read as a broken one.
     pub errors: u64,
     pub avg_ms: f64,
-    /// Bucket upper bounds, so these read as "at most": exact percentiles
-    /// would need every sample kept.
     pub p50_ms: f64,
     pub p90_ms: f64,
     pub max_ms: f64,
 }
 
-/// Latency per request class, skipping classes with no requests yet.
 pub fn latency_summary() -> Vec<OpSummary> {
     Op::ALL
         .into_iter()
@@ -421,10 +360,6 @@ pub fn latency_summary() -> Vec<OpSummary> {
                 count,
                 errors: stats.errors.load(Ordering::Relaxed),
                 avg_ms: total_us as f64 / count as f64 / 1000.0,
-                // Clamped to the observed maximum: a bucket's upper bound can
-                // exceed every sample in it, and a table where P90 reads
-                // higher than MAX looks like a bug rather than a rounding
-                // rule.
                 p50_ms: percentile_ms(&counts, count, 50).min(max_ms),
                 p90_ms: percentile_ms(&counts, count, 90).min(max_ms),
                 max_ms,
@@ -433,7 +368,6 @@ pub fn latency_summary() -> Vec<OpSummary> {
         .collect()
 }
 
-/// The upper bound of the bucket the `p`th percentile falls in, in ms.
 fn percentile_ms(counts: &[u64], total: u64, p: u64) -> f64 {
     let target = total.saturating_mul(p).div_ceil(100).max(1);
     let mut seen = 0u64;
@@ -447,7 +381,6 @@ fn percentile_ms(counts: &[u64], total: u64, p: u64) -> f64 {
 }
 
 #[cfg(any(test, feature = "bench"))]
-/// Clear every counter. Tests only — the registry is process-wide.
 pub fn reset_latency() {
     for stats in &STATS {
         stats.count.store(0, Ordering::Relaxed);
@@ -460,18 +393,10 @@ pub fn reset_latency() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Shared report sections
-// ---------------------------------------------------------------------------
-
-/// Render a value that may carry a credential (an API server URL with
-/// userinfo, an error string that echoed a request).
 pub fn safe(value: &str) -> Cow<'_, str> {
     crate::redact::text(value)
 }
 
-/// Prepare text for terminal output. Redact credentials and replace control
-/// characters and bidirectional formatting characters with spaces. Keep newlines.
 pub fn printable(value: &str) -> String {
     safe(value)
         .chars()
@@ -487,7 +412,6 @@ pub fn printable(value: &str) -> String {
         .collect()
 }
 
-/// `value`, or `fallback` when it is empty — after redaction.
 pub fn safe_or<'a>(value: &'a str, fallback: &'a str) -> Cow<'a, str> {
     if value.is_empty() {
         Cow::Borrowed(fallback)
@@ -503,8 +427,6 @@ pub fn version_lines() -> Vec<String> {
     ]
 }
 
-/// Config files consulted for `context`/`cluster`, in merge order, each with
-/// whether it loaded.
 pub fn config_source_lines(
     loader: &crate::config::ConfigLoader,
     context: &str,
@@ -548,7 +470,6 @@ pub fn config_source_lines(
     lines
 }
 
-/// State, log, snapshot, and bundle directories.
 pub fn directory_lines() -> Vec<String> {
     vec![
         "Directories".to_string(),
@@ -562,7 +483,6 @@ pub fn directory_lines() -> Vec<String> {
     ]
 }
 
-/// Logging level, destination, and whether anything was dropped.
 pub fn logging_lines() -> Vec<String> {
     let status = crate::applog::status();
     let mut lines = vec![
@@ -588,8 +508,6 @@ pub fn logging_lines() -> Vec<String> {
     lines
 }
 
-/// Request latency per class, as an aligned table. Empty when no request has
-/// been made yet (a headless report that never connected).
 pub fn latency_lines() -> Vec<String> {
     let summary = latency_summary();
     if summary.is_empty() {
@@ -617,7 +535,6 @@ pub fn latency_lines() -> Vec<String> {
     lines
 }
 
-/// Milliseconds at a fixed, readable precision (`4.2ms`, `1204ms`).
 fn ms(value: f64) -> String {
     if value >= 100.0 {
         format!("{value:.0}ms")
@@ -626,12 +543,8 @@ fn ms(value: f64) -> String {
     }
 }
 
-/// How long a headless watch probe waits for an initial sync. Long enough for
-/// a slow list on a large cluster, short enough that `sofka info` stays a
-/// command you run while someone is waiting.
 pub const WATCH_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Render a [`crate::k8s::WatchProbe`] as report lines.
 pub fn watch_probe_lines(
     probe: &crate::k8s::WatchProbe,
     resource: &str,
@@ -680,13 +593,8 @@ fn human_duration(d: Duration) -> String {
     }
 }
 
-/// How many named items (plugins, views, …) a report lists before it stops and
-/// reports the remainder as a count.
 const MAX_NAMED: usize = 12;
 
-/// `  label:      <count>  (a, b, c)` — so a report answers "which plugins
-/// loaded?" and not only "how many". Long lists are truncated; the count stays
-/// exact either way.
 pub fn named_line<'a>(label: &str, names: impl Iterator<Item = &'a str>, count: usize) -> String {
     let mut names: Vec<&str> = names.take(MAX_NAMED + 1).collect();
     names.sort_unstable();
@@ -702,7 +610,6 @@ pub fn named_line<'a>(label: &str, names: impl Iterator<Item = &'a str>, count: 
     format!("  {:<11} {count}{detail}", format!("{label}:"))
 }
 
-/// Config validation warnings, or a line saying there are none.
 pub fn warning_lines(warnings: &[String]) -> Vec<String> {
     if warnings.is_empty() {
         return vec!["No config validation warnings.".to_string()];
@@ -795,13 +702,10 @@ mod tests {
 
     #[test]
     fn classifies_metrics_group_discovery_as_metrics() {
-        // Group discovery for metrics.k8s.io is attributed to the API it is
-        // about, so a wedged metrics-server shows up in one row.
         assert_eq!(
             Op::classify(&Method::GET, "/apis/metrics.k8s.io/v1beta1", None),
             Op::Metrics
         );
-        // A group whose name merely starts the same way is not the metrics API.
         assert_eq!(
             Op::classify(&Method::GET, "/apis/metrics.k8s.io.example/v1/things", None),
             Op::Read
@@ -813,7 +717,6 @@ mod tests {
         assert_eq!(Op::classify(&Method::GET, "/", None), Op::Read);
         assert_eq!(Op::classify(&Method::GET, "", None), Op::Read);
         assert_eq!(Op::classify(&Method::POST, "/", None), Op::Write);
-        // A resource plural ending in "log" is not the log subresource.
         assert_eq!(
             Op::classify(&Method::GET, "/apis/g/v1/namespaces/n/logs", None),
             Op::Read
@@ -832,8 +735,6 @@ mod tests {
         );
     }
 
-    // One test for the whole registry: it is process-wide, so two tests that
-    // both reset it would race under the default parallel runner.
     #[test]
     fn summarises_recorded_latency() {
         let _guard = LATENCY_TEST_LOCK.lock().unwrap();
@@ -854,8 +755,6 @@ mod tests {
         assert_eq!(read.count, 10);
         assert_eq!(read.errors, 2);
         assert!((read.avg_ms - 101.6).abs() < 1.0, "avg {}", read.avg_ms);
-        // Eight of ten samples are ~2ms, so p50 sits in a small bucket and the
-        // slow pair only shows up from p90 on.
         assert!(read.p50_ms <= 4.2, "p50 {}", read.p50_ms);
         assert!(
             read.p90_ms >= 500.0 && read.p90_ms <= read.max_ms,
@@ -863,7 +762,6 @@ mod tests {
             read.p90_ms
         );
         assert!((read.max_ms - 500.0).abs() < 1.0, "max {}", read.max_ms);
-        // Classes nothing touched stay out of the report entirely.
         assert!(summary.iter().all(|s| s.op != Op::Exec));
 
         let table = latency_lines().join("\n");
@@ -899,8 +797,6 @@ mod tests {
 
     #[tokio::test]
     async fn watch_probe_reports_a_watch_that_never_syncs() {
-        // The fake cluster points at a port nothing answers on, which is the
-        // failure the probe exists to name.
         let cluster = crate::k8s::Cluster::fake();
         let probe = cluster
             .probe_watch("pods", "default", Duration::from_millis(150))
@@ -1044,7 +940,6 @@ mod tests {
             temp_dir: PathBuf::from("/tmp"),
         };
 
-        // Windows prefers XDG_STATE_HOME, then LOCALAPPDATA, then APPDATA, then USERPROFILE.
         assert_eq!(
             state_dir_from(StateDirEnv {
                 local_app_data: Some("C:\\Users\\alice\\AppData\\Local".into()),
@@ -1072,7 +967,6 @@ mod tests {
                 .join("sofka")
         );
 
-        // Unix uses XDG_STATE_HOME, then HOME, then XDG_RUNTIME_DIR, then user-scoped temp.
         assert_eq!(
             state_dir_from(StateDirEnv {
                 xdg_runtime: Some("/run/user/1000".into()),
@@ -1102,7 +996,6 @@ mod tests {
         // SAFETY: `geteuid` always succeeds.
         let uid = unsafe { libc::geteuid() };
 
-        // 1. Fresh creation produces a 0o700 directory owned by geteuid().
         let fresh_base = root.join("fresh");
         std::fs::create_dir_all(&fresh_base).unwrap();
         let created = ensure_private_unix_temp_dir(&fresh_base, uid);
@@ -1112,7 +1005,6 @@ mod tests {
         assert_eq!(meta.uid(), uid);
         assert_eq!(meta.mode() & 0o777, 0o700);
 
-        // 2. Existing directory with loose permissions owned by us is tightened to 0o700.
         std::fs::set_permissions(&created, std::fs::Permissions::from_mode(0o755)).unwrap();
         let tightened = ensure_private_unix_temp_dir(&fresh_base, uid);
         assert_eq!(tightened, created);
@@ -1121,7 +1013,6 @@ mod tests {
             0o700
         );
 
-        // 3. Symlink at primary path is rejected and falls back to a PID-scoped 0o700 dir.
         let sym_base = root.join("symlink");
         let decoy = root.join("decoy");
         std::fs::create_dir_all(&sym_base).unwrap();
@@ -1138,7 +1029,6 @@ mod tests {
         assert!(fb_meta.is_dir() && !fb_meta.file_type().is_symlink());
         assert_eq!(fb_meta.mode() & 0o777, 0o700);
 
-        // 4. Pre-created regular file at primary path also falls back to a PID-scoped 0o700 dir.
         let file_base = root.join("file");
         std::fs::create_dir_all(&file_base).unwrap();
         let primary_file = file_base.join(format!("sofka-uid-{uid}"));
@@ -1150,7 +1040,6 @@ mod tests {
             0o700
         );
 
-        // 5. Directory pre-created by a different UID is rejected and falls back.
         let other_uid = uid.wrapping_add(1);
         let other_base = root.join("other-uid");
         std::fs::create_dir_all(&other_base).unwrap();

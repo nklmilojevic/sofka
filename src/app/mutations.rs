@@ -1,19 +1,9 @@
-//! Native cluster mutation helpers:
-//! - Deployment rollout pause / resume (`spec.paused`)
-//! - Node taint / untaint (`spec.taints` with `resourceVersion` conflict safety)
-//! - Bulk resource label / annotate (`metadata.labels` / `metadata.annotations`)
-//!
-//! Every mutation flows through `deny_readonly()`, `guard()`, `begin_guarded()`,
-//! `context_epoch` validation, managed-resource warnings, and `:journal`.
-
 use std::collections::BTreeMap;
 
 use super::*;
 
-/// Valid Kubernetes taint effects.
 const VALID_TAINT_EFFECTS: &[&str] = &["NoSchedule", "PreferNoSchedule", "NoExecute"];
 
-/// Whether `segment` is a valid lowercase DNS-1123 label (`[a-z0-9]([-a-z0-9]*[a-z0-9])?`, <= 63).
 fn valid_dns_label(segment: &str) -> bool {
     let bytes = segment.as_bytes();
     if bytes.is_empty() || bytes.len() > 63 {
@@ -23,13 +13,10 @@ fn valid_dns_label(segment: &str) -> bool {
     alnum(bytes[0]) && alnum(bytes[bytes.len() - 1]) && bytes.iter().all(|&b| alnum(b) || b == b'-')
 }
 
-/// Whether `prefix` is a valid DNS-1123 subdomain (<= 253 chars, dot-separated DNS labels).
 fn valid_dns_subdomain(prefix: &str) -> bool {
     !prefix.is_empty() && prefix.len() <= 253 && prefix.split('.').all(valid_dns_label)
 }
 
-/// Whether `name` is a valid Kubernetes qualified-name suffix (`<= 63`, starts/ends
-/// ASCII alphanumeric, middle `[A-Za-z0-9-_.]`).
 fn valid_name_part(name: &str) -> bool {
     let bytes = name.as_bytes();
     if bytes.is_empty() || bytes.len() > 63 {
@@ -42,8 +29,6 @@ fn valid_name_part(name: &str) -> bool {
             .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
-/// Kubernetes `IsQualifiedName`: optional DNS-1123 subdomain prefix + `/` + name.
-/// Shared by label keys, annotation keys, and taint keys.
 pub(super) fn valid_k8s_qualified_name(key: &str) -> bool {
     if key.is_empty() {
         return false;
@@ -56,13 +41,10 @@ pub(super) fn valid_k8s_qualified_name(key: &str) -> bool {
     }
 }
 
-/// Kubernetes `IsValidLabelValue`: empty string, or `<= 63` chars starting/ending
-/// with ASCII alphanumeric and containing only `[A-Za-z0-9-_.]`.
 pub(super) fn valid_k8s_label_value(value: &str) -> bool {
     value.is_empty() || valid_name_part(value)
 }
 
-/// A single taint add/update or remove operation (`kubectl taint` syntax).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum TaintOp {
     Add {
@@ -98,9 +80,6 @@ impl TaintOp {
     }
 }
 
-/// Parse one or more space-separated `kubectl taint` expressions:
-/// - `key=value:Effect` or `key:Effect` to add/update
-/// - `key-` or `key:Effect-` to remove
 pub(super) fn parse_taint_ops(input: &str) -> Result<Vec<TaintOp>, String> {
     let tokens: Vec<&str> = input.split_whitespace().collect();
     if tokens.is_empty() {
@@ -174,8 +153,6 @@ pub(super) fn parse_taint_ops(input: &str) -> Result<Vec<TaintOp>, String> {
     Ok(ops)
 }
 
-/// Apply `ops` in order to a node's existing `spec.taints` entries. Returns the
-/// resulting array and whether any taint actually changed.
 pub(super) fn apply_taint_ops(existing: &[Value], ops: &[TaintOp]) -> (Vec<Value>, bool) {
     let mut taints = existing.to_vec();
     let mut changed = false;
@@ -233,9 +210,6 @@ pub(super) fn apply_taint_ops(existing: &[Value], ops: &[TaintOp]) -> (Vec<Value
     (taints, changed)
 }
 
-/// Build an RFC 6902 JSON Patch for updating `spec.taints` on `live`, guarded
-/// by an atomic `test` operation on `/metadata/resourceVersion`. Fails closed
-/// when the live node has no `resourceVersion` or a non-object `spec`.
 pub(super) fn taint_json_patch(
     live: &DynamicObject,
     next_taints: Vec<Value>,
@@ -340,7 +314,6 @@ fn format_taint_api_error(name: &str, error: kube::Error) -> String {
     }
 }
 
-/// Whether we are patching `metadata.labels` or `metadata.annotations`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum MetadataField {
     Labels,
@@ -391,7 +364,6 @@ impl MetadataField {
     }
 }
 
-/// One label or annotation change (`Some(value)` sets, `None` removes via `null`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct MetadataOp {
     pub key: String,
@@ -407,8 +379,6 @@ impl MetadataOp {
     }
 }
 
-/// Split space-separated tokens while supporting optional single- or double-quoted
-/// substrings (e.g. `note="hello world"`).
 fn split_quoted_tokens(input: &str) -> Result<Vec<String>, String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
@@ -460,7 +430,6 @@ fn split_quoted_tokens(input: &str) -> Result<Vec<String>, String> {
     Ok(tokens)
 }
 
-/// Parse space-separated `key=value` and `key-` pairs for labels or annotations.
 pub(super) fn parse_metadata_ops(
     input: &str,
     field: MetadataField,
@@ -498,8 +467,6 @@ pub(super) fn parse_metadata_ops(
         .collect())
 }
 
-/// Build a JSON Merge Patch for `metadata.labels` or `metadata.annotations`.
-/// Removed keys are encoded as JSON `null`.
 pub(super) fn metadata_merge_patch(field: MetadataField, ops: &[MetadataOp]) -> Value {
     let mut entries = serde_json::Map::new();
     for op in ops {
@@ -549,13 +516,15 @@ fn target_name_hint(targets: &[(String, String)]) -> String {
     }
 }
 
-impl App {
-    // ----- Deployment rollout pause / resume -----------------------------
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PauseIntent {
+    Toggle,
+    Pause,
+    Resume,
+}
 
-    /// Pause or resume Deployment rollout (`spec.paused`).
-    /// `desired = None` toggles based on current state; `Some(true)` pauses;
-    /// `Some(false)` resumes.
-    pub(super) fn request_rollout_pause(&mut self, desired: Option<bool>) {
+impl App {
+    pub(super) fn request_rollout_pause(&mut self, intent: PauseIntent) {
         if self.deny_readonly() || self.deny_revision_mutation() {
             return;
         }
@@ -570,22 +539,22 @@ impl App {
         if objs.is_empty() {
             return;
         }
-        let pause = match desired {
-            Some(true) => {
+        let pause = match intent {
+            PauseIntent::Pause => {
                 if objs.iter().all(is_deployment_paused) {
                     self.flash_warn("already paused");
                     return;
                 }
                 true
             }
-            Some(false) => {
+            PauseIntent::Resume => {
                 if objs.iter().all(|o| !is_deployment_paused(o)) {
                     self.flash_warn("not paused");
                     return;
                 }
                 false
             }
-            None => !objs.iter().all(is_deployment_paused),
+            PauseIntent::Toggle => !objs.iter().all(is_deployment_paused),
         };
         let targets: Vec<(String, String)> = objs
             .iter()
@@ -615,7 +584,11 @@ impl App {
             None => question.clone(),
         };
         let name_hint = target_name_hint(&targets);
-        self.begin_guarded(
+        let prompt_prefix = Some(match managed {
+            Some(w) => format!("{question}\n\n{w}"),
+            None => question,
+        });
+        self.begin_guarded_with(
             ConfirmAction::RolloutPause {
                 kind,
                 targets,
@@ -624,12 +597,13 @@ impl App {
             label,
             level,
             name_hint,
+            guardrails::GuardPromptOptions {
+                prompt_prefix,
+                prompt_separator: "\n\n",
+                scroll_bottom: true,
+                ..Default::default()
+            },
         );
-        if self.mode == Mode::Prompt {
-            let warning = managed.map(|w| format!("{w}\n\n")).unwrap_or_default();
-            self.prompt_label = format!("{question}\n\n{warning}{}", self.prompt_label);
-            self.popup_scroll = usize::MAX;
-        }
     }
 
     pub(super) fn do_rollout_pause(
@@ -669,10 +643,6 @@ impl App {
         );
     }
 
-    // ----- Node taint / untaint ------------------------------------------
-
-    /// Start taint/untaint on marked nodes or the selected node.
-    /// `inline` carries arguments passed via `:taint <spec...>`.
     pub(super) fn request_taint(&mut self, inline: Option<&str>) {
         if self.deny_readonly() {
             return;
@@ -764,17 +734,22 @@ impl App {
             [name] => name.clone(),
             many => many.len().to_string(),
         };
-        self.begin_guarded(
+        let prompt_prefix = Some(match managed {
+            Some(w) => format!("{question}\n\n{w}"),
+            None => question,
+        });
+        self.begin_guarded_with(
             ConfirmAction::Taint { kind, targets, ops },
             label,
             level,
             name_hint,
+            guardrails::GuardPromptOptions {
+                prompt_prefix,
+                prompt_separator: "\n\n",
+                scroll_bottom: true,
+                ..Default::default()
+            },
         );
-        if self.mode == Mode::Prompt {
-            let warning = managed.map(|w| format!("{w}\n\n")).unwrap_or_default();
-            self.prompt_label = format!("{question}\n\n{warning}{}", self.prompt_label);
-            self.popup_scroll = usize::MAX;
-        }
     }
 
     pub(super) fn do_taint(&mut self, kind: Kind, targets: Vec<String>, ops: Vec<TaintOp>) {
@@ -870,10 +845,6 @@ impl App {
         });
     }
 
-    // ----- Bulk label / annotate -----------------------------------------
-
-    /// Start labeling or annotating marked rows or the selected row.
-    /// `inline` carries arguments passed via `:label <pairs>` or `:annotate <pairs>`.
     pub(super) fn request_metadata_patch(&mut self, field: MetadataField, inline: Option<&str>) {
         if self.deny_readonly() || self.deny_revision_mutation() {
             return;
@@ -961,7 +932,11 @@ impl App {
             None => question.clone(),
         };
         let name_hint = target_name_hint(&targets);
-        self.begin_guarded(
+        let prompt_prefix = Some(match managed {
+            Some(w) => format!("{question}\n\n{w}"),
+            None => question,
+        });
+        self.begin_guarded_with(
             ConfirmAction::MetadataPatch {
                 kind,
                 targets,
@@ -971,12 +946,13 @@ impl App {
             label,
             level,
             name_hint,
+            guardrails::GuardPromptOptions {
+                prompt_prefix,
+                prompt_separator: "\n\n",
+                scroll_bottom: true,
+                ..Default::default()
+            },
         );
-        if self.mode == Mode::Prompt {
-            let warning = managed.map(|w| format!("{w}\n\n")).unwrap_or_default();
-            self.prompt_label = format!("{question}\n\n{warning}{}", self.prompt_label);
-            self.popup_scroll = usize::MAX;
-        }
     }
 
     pub(super) fn do_metadata_patch(
@@ -1128,7 +1104,6 @@ mod tests {
             json!({"key": "keep", "effect": "PreferNoSchedule"}),
         ];
 
-        // Update existing value for matching key+effect.
         let (next, changed) = apply_taint_ops(
             &existing,
             &parse_taint_ops("dedicated=gpu:NoSchedule").unwrap(),
@@ -1138,25 +1113,21 @@ mod tests {
         assert_eq!(next[0]["value"], "gpu");
         assert_eq!(next[1]["value"], "cpu");
 
-        // Applying identical taint again is a no-op.
         let (_, changed_again) =
             apply_taint_ops(&next, &parse_taint_ops("dedicated=gpu:NoSchedule").unwrap());
         assert!(!changed_again);
 
-        // Removing specific key:Effect leaves the other effect intact.
         let (next, changed) =
             apply_taint_ops(&next, &parse_taint_ops("dedicated:NoSchedule-").unwrap());
         assert!(changed);
         assert_eq!(next.len(), 2);
         assert_eq!(next[0]["effect"], "NoExecute");
 
-        // Removing key- removes all effects for that key.
         let (next, changed) = apply_taint_ops(&existing, &parse_taint_ops("dedicated-").unwrap());
         assert!(changed);
         assert_eq!(next.len(), 1);
         assert_eq!(next[0]["key"], "keep");
 
-        // Removing nonexistent key is a no-op.
         let (_, changed) = apply_taint_ops(&existing, &parse_taint_ops("absent-").unwrap());
         assert!(!changed);
     }
@@ -1166,7 +1137,6 @@ mod tests {
         let node = |v: Value| serde_json::from_value::<DynamicObject>(v).unwrap();
         let taint = json!({"key": "gpu", "value": "true", "effect": "NoSchedule"});
 
-        // Fails closed when metadata.resourceVersion is missing or empty.
         let no_rv = node(json!({
             "apiVersion": "v1",
             "kind": "Node",
@@ -1175,7 +1145,6 @@ mod tests {
         }));
         assert!(taint_json_patch(&no_rv, vec![taint.clone()]).is_err());
 
-        // Existing spec without taints -> test rv + add /spec/taints.
         let no_taints = node(json!({
             "apiVersion": "v1",
             "kind": "Node",
@@ -1190,7 +1159,6 @@ mod tests {
             ])
         );
 
-        // Existing spec.taints -> replace when non-empty, remove when emptied.
         let with_taints = node(json!({
             "apiVersion": "v1",
             "kind": "Node",
@@ -1212,7 +1180,6 @@ mod tests {
             ])
         );
 
-        // Missing spec -> test rv + add /spec {} + add /spec/taints.
         let no_spec = node(json!({
             "apiVersion": "v1",
             "kind": "Node",
@@ -1227,7 +1194,6 @@ mod tests {
             ])
         );
 
-        // Non-object spec fails closed.
         let bad_spec = node(json!({
             "apiVersion": "v1",
             "kind": "Node",
@@ -1295,11 +1261,9 @@ mod tests {
             ]
         );
 
-        // Invalid label value rejected for labels, allowed for annotations.
         assert!(parse_metadata_ops("msg=\"hello world\"", MetadataField::Labels).is_err());
         assert!(parse_metadata_ops("msg=\"hello world\"", MetadataField::Annotations).is_ok());
 
-        // Malformed inputs rejected.
         for bad in ["", "justkey", "=val", "-", "bad key=val", "note=\"unclosed"] {
             assert!(
                 parse_metadata_ops(bad, MetadataField::Labels).is_err(),

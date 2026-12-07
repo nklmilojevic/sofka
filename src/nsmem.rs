@@ -1,12 +1,3 @@
-//! Remembered namespace per context, persisted across restarts.
-//!
-//! Picking a namespace (`n`, `0`, `:ns`, `:<kind> <ns>`) records the choice
-//! for the active context in `<state-dir>/namespaces.toml`, so the next
-//! launch — and the next `:ctx` switch back — lands where you left off. Like
-//! sort memory, this is a separate state file: sofka never rewrites the
-//! user's config, and `default_namespace` there stays the fallback for a
-//! context with no remembered pick. `-n`/`-A` on the CLI always win.
-
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -14,18 +5,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 
-/// Spelling of "all namespaces" in the file, so it stays hand-editable
-/// (the in-app representation is the empty string).
 const ALL: &str = "all";
 
-/// Per-context namespace memory. Keys are kubeconfig context names; values
-/// are a namespace or `all`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NamespaceMemory {
     pub contexts: BTreeMap<String, String>,
     #[serde(skip)]
-    // Each edit has its own completion flag, shared with queued snapshots.
     dirty: BTreeMap<String, Arc<AtomicBool>>,
 }
 
@@ -36,14 +22,10 @@ impl PartialEq for NamespaceMemory {
 }
 
 impl NamespaceMemory {
-    /// Where remembered namespaces live: `<state-dir>/namespaces.toml`.
     pub fn default_path() -> PathBuf {
         crate::diagnostics::state_dir().join("namespaces.toml")
     }
 
-    /// Read and parse `path`. A missing file is empty state; any other read or
-    /// parse error is returned so [`Self::save`] never overwrites an unreadable
-    /// or hand-mangled file with an empty map.
     fn try_load(path: &Path) -> Result<Self, String> {
         match std::fs::read_to_string(path) {
             Ok(text) => {
@@ -54,16 +36,10 @@ impl NamespaceMemory {
         }
     }
 
-    /// Load persisted namespaces. A missing or unparsable file is an empty
-    /// set — startup must not fail over hand-mangled state.
     pub fn load(path: &Path) -> Self {
         Self::try_load(path).unwrap_or_default()
     }
 
-    /// Merge changed keys into the current file and replace it atomically.
-    /// Simultaneous saves from separate processes can still lose changes
-    /// between the read and the write. The file is always complete, and a
-    /// corrupted or unreadable existing file is never silently wiped.
     pub fn save(&self, path: &Path) -> Result<(), String> {
         let mut merged = Self::try_load(path)?;
         merged.merge_pending(self);
@@ -75,7 +51,6 @@ impl NamespaceMemory {
         Ok(())
     }
 
-    /// Apply newer pending changes without losing earlier pending keys.
     pub(crate) fn merge_pending(&mut self, newer: &Self) {
         for (key, saved) in &newer.dirty {
             if saved.load(Ordering::Relaxed) {
@@ -89,15 +64,11 @@ impl NamespaceMemory {
         }
     }
 
-    /// Copy pending changes. Keep each edit until its write succeeds.
     pub fn snapshot(&mut self) -> Self {
         self.dirty.retain(|_, saved| !saved.load(Ordering::Relaxed));
         self.clone()
     }
 
-    /// Remember `namespace` (empty = all namespaces) for `context`. Returns
-    /// whether anything changed, so callers can skip the disk write. An
-    /// empty context name (no kubeconfig context) is never recorded.
     pub fn set(&mut self, context: &str, namespace: &str) -> bool {
         if context.is_empty() {
             return false;
@@ -116,8 +87,6 @@ impl NamespaceMemory {
         true
     }
 
-    /// The remembered namespace for `context`, if any; the empty string means
-    /// all namespaces. Accepts the same `all`/`*` spellings the palette does.
     pub fn get(&self, context: &str) -> Option<String> {
         let v = self.contexts.get(context)?.trim();
         Some(match v {
@@ -127,7 +96,6 @@ impl NamespaceMemory {
     }
 }
 
-/// Resolve namespace scope. An empty explicit or saved value means all namespaces.
 pub fn resolve_namespace(
     explicit: Option<String>,
     prefer_context_namespace: bool,

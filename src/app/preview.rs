@@ -15,14 +15,10 @@ use crate::config::{PreviewConfig, PreviewLayout, PreviewMode};
 use crate::k8s::Kind;
 use crate::store::{EventLine, Msg, PreviewContent};
 
-/// Debounce delay before firing off-thread Describe / Events / Explain fetches
-/// so fast `j`/`k` scrolling never spams the Kubernetes API or `kubectl`.
 pub(crate) const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(150);
 
-/// Lines moved per `preview_scroll_up` / `preview_scroll_down` keypress.
 pub(crate) const PREVIEW_SCROLL_STEP: i32 = 3;
 
-/// Valid subarguments accepted by `:preview` (also used for palette completion).
 pub(crate) const PREVIEW_ARGS: &[&str] = &[
     "yaml", "describe", "events", "explain", "right", "bottom", "on", "off",
 ];
@@ -37,7 +33,6 @@ pub(crate) type PreviewFetcher = std::sync::Arc<
         + Sync,
 >;
 
-/// Snapshot of the table row the preview pane is displaying or fetching.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PreviewTarget {
     pub kind_plural: String,
@@ -79,16 +74,19 @@ impl PreviewTarget {
     }
 }
 
-/// Per-line styling metadata paired with [`PreviewState::doc`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EventRowKind {
+    Normal,
+    Warning,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PreviewBody {
     Empty(String),
     Loading(String),
     Yaml,
     Describe,
-    /// `true` for Normal events, `false` for Warning/other; index 0 is header.
-    Events(Vec<bool>),
-    /// Severity level for each finding line.
+    Events(Vec<EventRowKind>),
     Explain(Vec<crate::explain::Level>),
 }
 
@@ -98,14 +96,12 @@ impl Default for PreviewBody {
     }
 }
 
-/// Runtime state for the optional live preview split pane in table mode.
 pub struct PreviewState {
     pub enabled: bool,
     pub layout: PreviewLayout,
     pub mode: PreviewMode,
     pub min_width: u16,
     pub percent: u16,
-    /// Rendered document content and viewport/scroll state (always wrapped).
     pub doc: Scrollable,
     pub(crate) body: PreviewBody,
     pub(crate) target: Option<PreviewTarget>,
@@ -115,9 +111,7 @@ pub struct PreviewState {
     pub(crate) request: u64,
     pub(crate) task: Option<JoinHandle<()>>,
     pub(crate) debounce: Duration,
-    /// Last terminal width observed by the renderer (`None` before first draw).
     pub(crate) last_frame_width: Option<u16>,
-    /// Last rendered preview pane rect, for mouse wheel routing.
     pub(crate) hit: RefCell<Option<Rect>>,
     #[cfg(test)]
     pub(crate) fetcher: Option<PreviewFetcher>,
@@ -161,13 +155,11 @@ impl Drop for PreviewState {
 }
 
 impl PreviewState {
-    /// Whether the last observed terminal width (if any) meets `min_width`.
     pub fn width_allows(&self) -> bool {
         self.last_frame_width
             .is_none_or(|width| width >= self.min_width)
     }
 
-    /// Whether the split pane should be shown at `frame_width`.
     pub fn visible_at(&self, frame_width: u16) -> bool {
         self.enabled && frame_width >= self.min_width
     }
@@ -186,7 +178,6 @@ impl PreviewState {
 }
 
 impl App {
-    /// Apply `[preview]` settings from [`App::apply_config`].
     pub(super) fn apply_preview_config(&mut self, cfg: PreviewConfig, mode: ConfigApplyMode) {
         match mode {
             ConfigApplyMode::Startup => {
@@ -217,13 +208,10 @@ impl App {
         }
     }
 
-    /// Record the last rendered preview area so mouse wheel scrolling can tell
-    /// the preview pane from the table pane.
     pub fn record_preview_hit(&self, area: Option<Rect>) {
         *self.preview.hit.borrow_mut() = area;
     }
 
-    /// Whether terminal cell `(col, row)` falls inside the rendered preview pane.
     pub(super) fn preview_contains(&self, col: u16, row: u16) -> bool {
         self.preview.hit.borrow().is_some_and(|rect| {
             col >= rect.x
@@ -233,9 +221,6 @@ impl App {
         })
     }
 
-    /// Called by the renderer when drawing the table area so narrow terminals
-    /// auto-hide the split pane without losing `preview.enabled`, and widening
-    /// the terminal resumes live updates cleanly.
     pub fn sync_preview_visibility(&mut self, frame_width: u16) -> bool {
         let was_allowed = self.preview.width_allows();
         self.preview.last_frame_width = Some(frame_width);
@@ -251,7 +236,6 @@ impl App {
         visible
     }
 
-    /// Toggle the live preview split pane on or off (`alt-p` / `:preview`).
     pub(super) fn toggle_preview(&mut self) {
         self.preview.enabled = !self.preview.enabled;
         if self.preview.enabled {
@@ -263,7 +247,6 @@ impl App {
         }
     }
 
-    /// Cycle the live preview content mode (`alt-m`): YAML → Describe → Events → Explain.
     pub(super) fn cycle_preview_mode(&mut self) {
         self.preview.mode = self.preview.mode.next();
         if self.preview.enabled {
@@ -277,7 +260,6 @@ impl App {
         }
     }
 
-    /// Scroll the live preview pane vertically while keeping the table cursor fixed.
     pub(super) fn scroll_preview(&mut self, delta: i32) {
         if !self.preview.enabled || !self.preview.width_allows() {
             return;
@@ -285,7 +267,6 @@ impl App {
         self.preview.doc.scroll_by(delta);
     }
 
-    /// Parse and execute `:preview [on|off|toggle|yaml|describe|events|explain|right|bottom]`.
     pub(super) fn run_preview_command(&mut self, args: &str) {
         let tokens: Vec<String> = args
             .split_whitespace()
@@ -330,7 +311,6 @@ impl App {
             }
         }
 
-        // Choosing a mode or layout implicitly turns the preview on unless `off` was given.
         if !saw_enable_flag {
             next_enabled = true;
         }
@@ -361,7 +341,6 @@ impl App {
         }
     }
 
-    /// Palette argument completions for `:preview <arg>`.
     pub(super) fn suggest_preview_args(&mut self) {
         let slot = preview_word(&self.command);
         let arg = self.command.split_whitespace().nth(slot).unwrap_or("");
@@ -391,7 +370,6 @@ impl App {
         self.cmd_sel = 0;
     }
 
-    /// Abort any in-flight preview fetch and invalidate its request id.
     pub(super) fn cancel_preview_fetch(&mut self) {
         let was_pending = self.preview.task.is_some() || self.preview.loading;
         if let Some(task) = self.preview.task.take() {
@@ -404,7 +382,6 @@ impl App {
         }
     }
 
-    /// Reset preview content and cancel any pending fetch (on context switch or watch change).
     pub(super) fn reset_preview(&mut self) {
         self.cancel_preview_fetch();
         self.preview.target = None;
@@ -414,9 +391,6 @@ impl App {
         self.preview.set_doc_lines(Vec::new(), false);
     }
 
-    /// Synchronize the preview pane with the currently selected table row.
-    /// Safe to call after any input, watch batch, or config change: O(1) when
-    /// disabled, hidden, or unchanged.
     pub(super) fn sync_preview(&mut self) {
         if !self.preview.enabled {
             return;
@@ -473,10 +447,6 @@ impl App {
             .is_some_and(|prev| prev.same_object(&target))
             && self.preview.fetched_mode == Some(mode);
 
-        // Async modes (Describe / Events / Explain) keep the already-fetched or
-        // in-flight result when only `resourceVersion` bumps on the same object,
-        // avoiding watch-driven refetch churn on busy clusters. YAML (and
-        // synchronous Helm decodes) re-render immediately from memory.
         if same_object && !is_helm && mode != PreviewMode::Yaml {
             self.preview.target = Some(target);
             return;
@@ -491,7 +461,6 @@ impl App {
             target.name.clone()
         };
 
-        // Helm storage Secrets are decoded synchronously in-memory.
         if is_helm {
             self.render_helm_preview(&obj, mode, same_object);
             return;
@@ -791,8 +760,6 @@ impl App {
         }
     }
 
-    /// Apply an asynchronous preview result if it still matches the active
-    /// context epoch, watch generation, request id, and preview mode.
     pub(super) fn receive_preview(
         &mut self,
         epoch: u64,
@@ -827,9 +794,18 @@ impl App {
                 self.preview.set_doc_lines(lines, preserve_scroll);
             }
             PreviewContent::Events(lines) => {
-                let normals: Vec<bool> = lines.iter().map(|l| l.normal).collect();
+                let kinds: Vec<EventRowKind> = lines
+                    .iter()
+                    .map(|l| {
+                        if l.normal {
+                            EventRowKind::Normal
+                        } else {
+                            EventRowKind::Warning
+                        }
+                    })
+                    .collect();
                 let texts: Vec<String> = lines.into_iter().map(|l| l.text).collect();
-                self.preview.body = PreviewBody::Events(normals);
+                self.preview.body = PreviewBody::Events(kinds);
                 self.preview.set_doc_lines(texts, preserve_scroll);
             }
             PreviewContent::Explain(findings) => {
@@ -859,7 +835,6 @@ impl App {
     }
 }
 
-/// Which whitespace-separated word of a `:preview ...` command is being completed.
 pub(super) fn preview_word(command: &str) -> usize {
     let words = command.split_whitespace().count();
     if command.ends_with(char::is_whitespace) {

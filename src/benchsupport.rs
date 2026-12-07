@@ -1,16 +1,3 @@
-//! Fixtures and thin wrappers so `benches/` can drive the real hot paths.
-//!
-//! Compiled only under the `bench` feature. It lives inside the crate (rather
-//! than in `benches/`) for one reason: several of the paths worth measuring are
-//! `pub(crate)` or `pub(super)`, and a benchmark is an external crate. Rather
-//! than widening those permanently for the shipped binary, this module reaches
-//! them from the inside and re-exports exactly what the benchmarks need.
-//!
-//! The fixtures deliberately mirror the shape of real API objects — a pod here
-//! carries `containerStatuses` with `state`/`restartCount`, because
-//! `pod_summary` walks that array and a fixture without it would measure an
-//! empty loop.
-
 use k8s_openapi::api::core::v1::Service;
 use kube::core::DynamicObject;
 use serde_json::json;
@@ -20,13 +7,10 @@ use crate::app::App;
 use crate::k8s::Cluster;
 use crate::store::{Msg, row_key};
 
-/// `ui::wrapped_height` is `pub(crate)`; benches measure it through here.
 pub fn wrapped_height(raw: &str, width: usize) -> usize {
     crate::ui::wrapped_height(raw, width)
 }
 
-/// One synthetic pod. `i` varies the namespace, node, phase and restart count
-/// so a filter or sort sees a realistic spread rather than N identical rows.
 pub fn pod(i: usize) -> DynamicObject {
     let ns = format!("ns-{}", i % 24);
     let phase = match i % 7 {
@@ -90,8 +74,6 @@ pub fn pod(i: usize) -> DynamicObject {
     .expect("bench pod fixture is valid")
 }
 
-/// An Argo CD Application with a realistic spread of sync/health states, a
-/// sync policy, and a managed-resource list.
 pub fn application(i: usize) -> DynamicObject {
     let sync = match i % 5 {
         0 => "OutOfSync",
@@ -150,8 +132,8 @@ pub fn application(i: usize) -> DynamicObject {
     .expect("valid Application")
 }
 
-/// A Helm release storage Secret, encoded exactly like the real thing
-/// (base64 -> base64 -> gzip -> JSON), so `helm::decode` does its real work.
+// A Helm release storage Secret, encoded exactly like the real thing
+// (base64 -> base64 -> gzip -> JSON), so `helm::decode` does its real work.
 pub fn helm_secret(i: usize) -> DynamicObject {
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD as BASE64;
@@ -162,8 +144,6 @@ pub fn helm_secret(i: usize) -> DynamicObject {
     let name = format!("release-{}", i % 60);
     let ns = format!("ns-{}", i % 24);
     let revision = (i % 5 + 1) as i64;
-    // A realistic release carries its rendered manifest — that payload is the
-    // reason `decode` is expensive, so the fixture must include one.
     let manifest = "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: x\n".repeat(200);
     let release_json = json!({
         "name": name,
@@ -204,9 +184,6 @@ pub fn helm_secret(i: usize) -> DynamicObject {
     .expect("bench helm fixture is valid")
 }
 
-/// The decompressed release JSON inside a fixture secret — exactly the bytes
-/// `helm::decode` hands to serde. Lets a bench separate the JSON parse from
-/// the base64 + gunzip in front of it.
 pub fn helm_release_json(i: usize) -> Vec<u8> {
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD as BASE64;
@@ -226,10 +203,10 @@ pub fn helm_release_json(i: usize) -> Vec<u8> {
     json
 }
 
-/// Criterion runs benchmarks on a bare thread, but building a kube `Client`
-/// spawns a tower buffer worker and panics without a reactor. One process-wide
-/// runtime, kept alive for the whole run, is enough: the offline client never
-/// actually issues a request.
+// Criterion runs benchmarks on a bare thread, but building a kube `Client`
+// spawns a tower buffer worker and panics without a reactor. One process-wide
+// runtime, kept alive for the whole run, is enough: the offline client never
+// actually issues a request.
 pub fn runtime() -> &'static tokio::runtime::Runtime {
     static RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
     RT.get_or_init(|| {
@@ -240,16 +217,12 @@ pub fn runtime() -> &'static tokio::runtime::Runtime {
     })
 }
 
-/// An offline `App` plus the receiver its messages land in. The receiver must
-/// be held: dropping it closes the channel and later sends start failing.
 pub fn app() -> (App, Receiver<Msg>) {
     let _guard = runtime().enter();
     let (tx, rx) = mpsc::channel(4096);
     (App::new(Cluster::fake(), tx), rx)
 }
 
-/// Feed `objs` through the real watch-event path, exactly as a live stream
-/// would — so the store, timeline and caches all end up in their normal state.
 pub fn seed(app: &mut App, objs: impl IntoIterator<Item = DynamicObject>) {
     for o in objs {
         let key = row_key(&o);
@@ -261,7 +234,6 @@ pub fn seed(app: &mut App, objs: impl IntoIterator<Item = DynamicObject>) {
     }
 }
 
-/// An app holding `n` synthetic pods, already listed as the pods view.
 pub fn pods_app(n: usize) -> (App, Receiver<Msg>) {
     let (mut a, rx) = app();
     a.kind_plural = "pods".to_string();
@@ -271,7 +243,6 @@ pub fn pods_app(n: usize) -> (App, Receiver<Msg>) {
     (a, rx)
 }
 
-/// A pods app with the faults filter active and its first row selected.
 pub fn faults_pods_app(n: usize) -> (App, Receiver<Msg>) {
     let (mut app, rx) = pods_app(n);
     app.faults_only = true;
@@ -280,9 +251,6 @@ pub fn faults_pods_app(n: usize) -> (App, Receiver<Msg>) {
     (app, rx)
 }
 
-/// A store-shaped object map of `n` pods — what one entry of the view cache
-/// holds. Used by the memory probe to price a view snapshot directly, without
-/// driving navigation (which would spawn watches).
 pub fn items(n: usize) -> crate::store::Items {
     (0..n)
         .map(pod)
@@ -290,19 +258,14 @@ pub fn items(n: usize) -> crate::store::Items {
         .collect()
 }
 
-/// What seeding a cached view used to cost: a full deep copy of every object's
-/// `serde_json::Value` body. Kept so the memory probe can price the old path
-/// against the new one in the same process.
 pub fn deep_clone_items(items: &crate::store::Items) -> Vec<DynamicObject> {
     items.values().map(|o| (**o).clone()).collect()
 }
 
-/// What it costs now: a refcount bump per object.
 pub fn arc_clone_items(items: &crate::store::Items) -> crate::store::Items {
     items.clone()
 }
 
-/// An app holding `n` synthetic Helm release Secrets.
 pub fn helm_app(n: usize) -> (App, Receiver<Msg>) {
     let (mut a, rx) = app();
     a.kind_plural = "helm".to_string();
@@ -310,8 +273,6 @@ pub fn helm_app(n: usize) -> (App, Receiver<Msg>) {
     (a, rx)
 }
 
-/// The context switcher's per-row fleet marker, exactly as `draw_contexts`
-/// computes it: one membership test per visible context, per frame.
 pub fn fleet_marks_for_all(app: &App) -> usize {
     app.filtered_contexts()
         .iter()
@@ -319,8 +280,6 @@ pub fn fleet_marks_for_all(app: &App) -> usize {
         .count()
 }
 
-/// An app whose context switcher lists `n` contexts, half of them in the
-/// fleet — the shape the switcher draws.
 pub fn contexts_app(n: usize) -> (App, Receiver<Msg>) {
     let (mut a, rx) = app();
     a.ctx_list = (0..n).map(|i| format!("cluster-{i:03}")).collect();
@@ -331,15 +290,10 @@ pub fn contexts_app(n: usize) -> (App, Receiver<Msg>) {
     (a, rx)
 }
 
-/// Mark the row ordering stale *without* a store write — a filter keystroke
-/// or sort toggle. The distinction matters for anything cached against store
-/// contents: a store write has to recompute it, this does not.
 pub fn invalidate(app: &App) {
     app.bench_invalidate_rows();
 }
 
-/// Mark the row ordering stale the way one watch event does, so a bench
-/// iteration measures a real rebuild rather than a cache hit.
 pub fn touch_one(app: &mut App, i: usize) {
     let o = pod(i);
     let key = row_key(&o);
@@ -350,8 +304,6 @@ pub fn touch_one(app: &mut App, i: usize) {
     });
 }
 
-/// A synthetic log buffer: mostly plain ASCII, with the JSON, klog and
-/// ANSI-coloured lines a real stream mixes in.
 pub fn log_lines(n: usize) -> Vec<String> {
     (0..n)
         .map(|i| match i % 8 {
@@ -373,8 +325,6 @@ pub fn log_lines(n: usize) -> Vec<String> {
         .collect()
 }
 
-/// The same buffer with a wide-character line every so often, so the
-/// `wrapped_height` benchmark exercises the non-ASCII path too.
 pub fn log_lines_wide(n: usize) -> Vec<String> {
     let mut v = log_lines(n);
     for (i, l) in v.iter_mut().enumerate() {
@@ -385,13 +335,10 @@ pub fn log_lines_wide(n: usize) -> Vec<String> {
     v
 }
 
-/// Sender factory for benches that need to construct messages directly.
 pub fn channel() -> (Sender<Msg>, Receiver<Msg>) {
     mpsc::channel(4096)
 }
 
-/// Service-discovery input with many usable candidates. Reverse namespaces
-/// ensure the minimum is not an accidental first-item fast path.
 pub fn services(n: usize) -> Vec<Service> {
     (0..n)
         .map(|i| {
@@ -412,18 +359,14 @@ pub fn services(n: usize) -> Vec<Service> {
         .collect()
 }
 
-/// Production one-pass VictoriaLogs candidate selection.
 pub fn pick_log_service(services: &[Service]) -> Option<(String, String, i32)> {
     crate::providers::bench_pick_log_service(services)
 }
 
-/// Production one-pass Prometheus/VictoriaMetrics candidate selection.
 pub fn pick_metrics_service(services: &[Service]) -> Option<(String, String, i32)> {
     crate::providers::bench_pick_metrics_service(services)
 }
 
-/// The allocation-heavy provider-selection implementation before this
-/// follow-up: materialize every usable candidate, then call `min_by_key`.
 pub fn pick_log_service_collected(services: &[Service]) -> Option<(String, String, i32)> {
     let candidates: Vec<(&Service, i32)> = services
         .iter()
@@ -440,7 +383,6 @@ pub fn pick_log_service_collected(services: &[Service]) -> Option<(String, Strin
     finish_collected(candidates)
 }
 
-/// Metrics-provider form of the former collected implementation.
 pub fn pick_metrics_service_collected(services: &[Service]) -> Option<(String, String, i32)> {
     let candidates: Vec<(&Service, i32)> = services
         .iter()

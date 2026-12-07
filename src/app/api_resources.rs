@@ -1,26 +1,13 @@
-//! The `:api-resources` (alias `:aliases`) view: a searchable table of all
-//! discovered listable Kubernetes API resources (core, aggregated APIs, and
-//! CRDs) with their working aliases, API version, scope, and kind.
-//!
-//! Populated directly from the cluster's cached API discovery with zero extra
-//! requests on open; `r` (or `ctrl-r`) re-runs API discovery in the background
-//! so newly installed CRDs appear without restarting. `⏎` opens the selected
-//! resource's view (using its exact group/version/plural) and `esc` returns.
-
 use super::*;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use tokio::time::timeout;
 
-/// The synthetic plural the view is known by.
 pub(crate) const VIEW: &str = "api-resources";
 
-/// Palette names that open the view.
 pub(super) const NAMES: &[&str] = &[VIEW, "aliases"];
 
 const DISCOVERY_TIME: Duration = Duration::from_secs(30);
 
-/// Keys that keep working on the view's rows. Everything else would act on
-/// a synthetic row as if it were an object.
 const ALLOWED: &[Action] = &[
     Action::Up,
     Action::Down,
@@ -55,7 +42,6 @@ const ALLOWED: &[Action] = &[
     Action::Help,
 ];
 
-/// The kind the view itself is known by. Nothing is ever requested from it.
 fn identity() -> Kind {
     Kind {
         ar: ApiResource {
@@ -70,9 +56,6 @@ fn identity() -> Kind {
     }
 }
 
-/// The store key of an `:api-resources` row: includes API version and kind
-/// alongside the plural so resources sharing a group and plural across API
-/// versions never collide in the store or cell cache.
 pub(crate) fn key(obj: &DynamicObject) -> String {
     format!(
         "{}/{}/{}",
@@ -82,7 +65,6 @@ pub(crate) fn key(obj: &DynamicObject) -> String {
     )
 }
 
-/// One synthetic table row for a discovered API resource.
 pub fn row(resource: &crate::k8s::DiscoveredResource, aliases: &[String]) -> DynamicObject {
     let kind = &resource.kind;
     let scope = if kind.namespaced {
@@ -120,8 +102,6 @@ fn summary_message(count: usize, warning: Option<String>) -> (String, bool) {
 }
 
 impl App {
-    /// Whether the synthetic resource browser view is open, not a custom
-    /// resource that happens to share its plural.
     pub fn api_resources_active(&self) -> bool {
         self.kind_plural == VIEW
             && self
@@ -130,7 +110,6 @@ impl App {
                 .is_some_and(|k| k.ar.group.is_empty() && k.ar.kind == identity().ar.kind)
     }
 
-    /// Open the resource browser as a fresh root view.
     pub(super) fn open_api_resources(&mut self) {
         if self.api_resources_active() {
             return;
@@ -141,13 +120,10 @@ impl App {
         self.start_watch();
     }
 
-    /// Replay the view from history.
     pub(super) fn set_api_resources_root(&mut self) {
         self.set_root_view(identity());
     }
 
-    /// Fill the store directly from the cluster's cached API discovery.
-    /// Returns the number of listable resources populated.
     pub(super) fn populate_api_resources_store(&mut self) -> usize {
         if self.store.begin_reset() {
             self.clear_rows_cache();
@@ -173,7 +149,6 @@ impl App {
         count
     }
 
-    /// Populate `:api-resources` from cached discovery and set the status line.
     pub(super) fn start_api_resources(&mut self) {
         let count = self.populate_api_resources_store();
         let (message, warn) = summary_message(count, self.discovery_warning());
@@ -184,8 +159,6 @@ impl App {
         }
     }
 
-    /// Re-run API discovery in the background (`r` / `ctrl-r`), keeping the
-    /// current rows visible until the fresh discovery lands.
     pub(super) fn refresh_api_resources(&mut self) {
         if !self.cluster.connected {
             self.flash_warn("not connected to a cluster");
@@ -247,8 +220,6 @@ impl App {
         }
     }
 
-    /// Keys that would treat a row as an object say what the view does
-    /// instead. Bookmarks and workspaces still get theirs.
     pub(super) fn api_resources_blocks(&mut self, key: &KeyInput) -> bool {
         if !self.api_resources_active() || key.action.is_none_or(|a| ALLOWED.contains(&a)) {
             return false;
@@ -259,8 +230,6 @@ impl App {
         true
     }
 
-    /// `⏎` on a row: open that resource's own view using its exact group,
-    /// version, and plural.
     pub(super) fn drill_into_api_resource(&mut self, obj: &DynamicObject) {
         let field = |name: &str| obj.data[name].as_str().unwrap_or("").to_string();
         let (group, version, kind, plural) = (

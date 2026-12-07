@@ -7,9 +7,8 @@ use kube::{
 use rustls::pki_types::{CertificateDer, pem::PemObject};
 use secrecy::ExposeSecret;
 
-/// Loaded Kubernetes client configuration together with the context metadata
-/// belonging to that exact source (never mixed across a broken kubeconfig and
-/// an in-cluster fallback).
+pub const DEFAULT_CONTEXT: &str = "default";
+
 pub(crate) struct LoadedConfig {
     pub config: Config,
     pub context: String,
@@ -18,24 +17,17 @@ pub(crate) struct LoadedConfig {
     pub context_namespace: Option<String>,
 }
 
-/// Build a [`Config`] directly from an in-memory [`Kubeconfig`] with proxy
-/// settings resolved via [`super::proxy::apply`].
-///
-/// Building [`Config`] directly avoids kube-rs's strict `NoProxy::from_env()`
-/// parser, which fails the entire kubeconfig on harmless entries like a
-/// trailing comma, so sofka never has to mutate process-wide `NO_PROXY` env
-/// variables.
+// Build a [`Config`] directly from an in-memory [`Kubeconfig`] with proxy
+// settings resolved via [`super::proxy::apply`].
+//
+// Building [`Config`] directly avoids kube-rs's strict `NoProxy::from_env()`
+// parser, which fails the entire kubeconfig on harmless entries like a
+// trailing comma, so sofka never has to mutate process-wide `NO_PROXY` env
+// variables.
 pub(crate) fn from_custom(kubeconfig: Kubeconfig, options: &KubeConfigOptions) -> Result<Config> {
     Ok(build_from_kubeconfig(kubeconfig, options, false)?.config)
 }
 
-/// Load a Kubernetes [`Config`], context metadata, and resolved proxy settings.
-///
-/// When `context` is `Some(name)`, loads that context from the kubeconfig
-/// without falling back to in-cluster credentials. When `context` is `None`,
-/// tries the kubeconfig first and falls back to in-cluster credentials if
-/// kubeconfig loading fails, without carrying any metadata or proxy settings
-/// over from the broken kubeconfig.
 pub(crate) fn load(context: Option<&str>) -> Result<LoadedConfig> {
     if let Some(name) = context {
         let kubeconfig = Kubeconfig::read().context("reading kubeconfig")?;
@@ -79,7 +71,7 @@ where
         super::proxy::apply(&mut config, None).context("resolving proxy for in-cluster config")?;
         return Ok(LoadedConfig {
             config,
-            context: "default".into(),
+            context: DEFAULT_CONTEXT.into(),
             cli_context: None,
             cluster_name: String::new(),
             context_namespace: None,
@@ -343,8 +335,6 @@ mod tests {
 
     #[test]
     fn incluster_fallback_is_not_polluted_by_broken_kubeconfig_metadata() {
-        // Broken kubeconfig: has a current-context, namespace, and explicit proxy-url,
-        // but fails validation because its CA data is invalid base64.
         let broken = Kubeconfig::from_yaml(
             r#"
 apiVersion: v1
