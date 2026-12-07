@@ -160,13 +160,156 @@ const STOP_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
 #[cfg(unix)]
 const FOREGROUND_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 
-pub fn stop_event_stream(reader: &mut Option<crossterm::event::EventStream>) {
-    if reader.take().is_some() {
-        // `EventStream::drop` signals the waker without joining its thread.
-        // Constructing a temporary `EventStream` synchronously acquires
-        // crossterm's `INTERNAL_EVENT_READER` lock (without polling stdin),
-        // blocking until the dropped stream's thread leaves `poll_internal`.
-        drop(crossterm::event::EventStream::new());
+struct ReaderWaitState {
+    active: usize,
+    inner: std::task::Waker,
+}
+
+struct ReaderTaskWaker {
+    shared: SharedReaderWait,
+}
+
+impl ReaderTaskWaker {
+    fn new(shared: SharedReaderWait) -> std::sync::Arc<Self> {
+        {
+            let mut state = shared
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.active += 1;
+        }
+        std::sync::Arc::new(Self { shared })
+    }
+}
+
+impl std::task::Wake for ReaderTaskWaker {
+    fn wake(self: std::sync::Arc<Self>) {
+        let waker = self
+            .shared
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .inner
+            .clone();
+        drop(self);
+        waker.wake();
+    }
+
+    fn wake_by_ref(self: &std::sync::Arc<Self>) {
+        let waker = self
+            .shared
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .inner
+            .clone();
+        waker.wake();
+    }
+}
+
+impl Drop for ReaderTaskWaker {
+    fn drop(&mut self) {
+        let mut state = self
+            .shared
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.active -= 1;
+        if state.active == 0 {
+            self.shared.1.notify_all();
+        }
+    }
+}
+
+const EVENT_READER_STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+type SharedReaderWait = std::sync::Arc<(std::sync::Mutex<ReaderWaitState>, std::sync::Condvar)>;
+
+fn new_reader_shared() -> SharedReaderWait {
+    std::sync::Arc::new((
+        std::sync::Mutex::new(ReaderWaitState {
+            active: 0,
+            inner: std::task::Waker::noop().clone(),
+        }),
+        std::sync::Condvar::new(),
+    ))
+}
+
+pub struct EventReader {
+    stream: Option<crossterm::event::EventStream>,
+    shared: SharedReaderWait,
+}
+
+impl Default for EventReader {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EventReader {
+    pub fn new() -> Self {
+        Self {
+            stream: Some(crossterm::event::EventStream::new()),
+            shared: new_reader_shared(),
+        }
+    }
+
+    pub fn stop(&mut self) {
+        self.stop_with_timeout(EVENT_READER_STOP_TIMEOUT);
+    }
+
+    fn stop_with_timeout(&mut self, timeout: std::time::Duration) {
+        // `crossterm::event::EventStream::drop` always fires the global reader
+        // waker without joining its thread; on edge-triggered `mio` (`kqueue` /
+        // `epoll`), a stray wake delivered alongside `TTY_TOKEN` makes
+        // crossterm return `Interrupted` before reading the TTY and lose that
+        // readiness edge. Only drop `EventStream` while its background task
+        // holds our waker, and wait (bounded) for that task to consume the
+        // wake and exit `poll_internal`.
+        {
+            let mut state = self
+                .shared
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.active == 0 {
+                return;
+            }
+            state.inner = std::task::Waker::noop().clone();
+            self.stream.take();
+            let _ = self
+                .shared
+                .1
+                .wait_timeout_while(state, timeout, |s| s.active > 0)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        self.shared = new_reader_shared();
+    }
+}
+
+impl futures_util::Stream for EventReader {
+    type Item = io::Result<crossterm::event::Event>;
+
+    fn poll_next(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        let stream = this
+            .stream
+            .get_or_insert_with(crossterm::event::EventStream::new);
+        {
+            let mut state = this
+                .shared
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.inner.clone_from(cx.waker());
+        }
+        let waker =
+            std::task::Waker::from(ReaderTaskWaker::new(std::sync::Arc::clone(&this.shared)));
+        let mut inner_cx = std::task::Context::from_waker(&waker);
+        std::pin::Pin::new(stream).poll_next(&mut inner_cx)
     }
 }
 
@@ -418,3 +561,40 @@ impl Drop for SignalGuard {
 
 #[cfg(all(test, unix))]
 mod tests;
+
+#[cfg(test)]
+mod reader_tests {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use super::{EventReader, ReaderTaskWaker, new_reader_shared};
+
+    #[test]
+    fn stop_unblocks_after_timeout_and_resets_shared_state() {
+        let mut reader = EventReader {
+            stream: None,
+            shared: new_reader_shared(),
+        };
+        let old_shared = Arc::clone(&reader.shared);
+        let leaked_waker = ReaderTaskWaker::new(Arc::clone(&old_shared));
+
+        let start = Instant::now();
+        reader.stop_with_timeout(Duration::from_millis(40));
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "stop did not unblock within timeout"
+        );
+        assert!(!Arc::ptr_eq(&reader.shared, &old_shared));
+        assert_eq!(old_shared.0.lock().unwrap().active, 1);
+        assert_eq!(reader.shared.0.lock().unwrap().active, 0);
+
+        let second_start = Instant::now();
+        reader.stop_with_timeout(Duration::from_secs(5));
+        assert!(
+            second_start.elapsed() < Duration::from_secs(1),
+            "subsequent stop should not wait on leaked waker from an earlier stream"
+        );
+        drop(leaked_waker);
+        assert_eq!(old_shared.0.lock().unwrap().active, 0);
+    }
+}

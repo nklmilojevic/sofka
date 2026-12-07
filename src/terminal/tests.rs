@@ -797,39 +797,64 @@ const EVENTSTREAM_CHILD: &str = "terminal::tests::eventstream_drop_child";
 
 #[test]
 fn dropping_eventstream_before_suspend_prevents_keystroke_stealing() {
-    let mut session = Session::start_test(EVENTSTREAM_CHILD, "eventstream", &[]);
-    session.expect("PLUGIN_READY");
-    session.send(b"done\n");
-    session.expect("TUI_RESUMED");
-    session.send(b"?");
-    session.expect("INPUT_OK");
-    session.expect("ALL_DONE");
-    session.finish();
+    for case in ["eventstream-active", "eventstream-idle"] {
+        let mut session = Session::start_test(EVENTSTREAM_CHILD, case, &[]);
+        if case == "eventstream-idle" {
+            session.expect("TUI_READY");
+            session.send(b"s");
+        }
+        session.expect("PLUGIN_READY");
+        session.send(b"done\n");
+        session.expect("TUI_RESUMED");
+        session.send(b"?");
+        session.expect("INPUT_OK");
+        session.expect("ALL_DONE");
+        session.finish();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn eventstream_drop_child() {
     use futures_util::StreamExt as _;
 
-    if std::env::var(CASE_ENV).as_deref() != Ok("eventstream") {
+    let Ok(case) = std::env::var(CASE_ENV) else {
+        return;
+    };
+    if !matches!(case.as_str(), "eventstream-active" | "eventstream-idle") {
         return;
     }
     let mut terminal = ratatui::init();
     let mut termination = Termination::new().unwrap();
-    let mut reader = Some(crossterm::event::EventStream::new());
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(1);
-    let wake = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let _ = tx.send(()).await;
-    });
-    // Poll `EventStream` in `select!` so its background reader thread enters
-    // `poll_internal` on the PTY, then cancel it via `rx.recv()`.
-    tokio::select! {
-        _ = async { reader.as_mut().unwrap().next().await } => panic!("unexpected early key"),
-        _ = rx.recv() => {}
+    let mut reader = EventReader::new();
+    if case == "eventstream-active" {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(1);
+        let wake = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = tx.send(()).await;
+        });
+        tokio::select! {
+            _ = reader.next() => panic!("unexpected early key"),
+            _ = rx.recv() => {}
+        }
+        wake.await.unwrap();
+    } else {
+        println!("TUI_READY");
+        io::stdout().flush().unwrap();
+        let got_trigger = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(Ok(event)) = reader.next().await {
+                if let Event::Key(key) = event
+                    && key.code == KeyCode::Char('s')
+                {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap();
+        assert!(got_trigger);
     }
-    wake.await.unwrap();
-    stop_event_stream(&mut reader);
+    reader.stop();
 
     let exe = std::env::current_exe().unwrap();
     let argv = [
@@ -845,9 +870,11 @@ async fn eventstream_drop_child() {
         .await
         .unwrap();
 
-    let mut reader = crossterm::event::EventStream::new();
     println!("TUI_RESUMED");
     io::stdout().flush().unwrap();
+    // Let the parent's `'?'` land in the PTY before the first post-resume poll
+    // so any stray crossterm wake would race with `TTY_TOKEN` on kqueue/epoll.
+    tokio::time::sleep(Duration::from_millis(50)).await;
     let got_help = tokio::time::timeout(Duration::from_secs(10), async {
         while let Some(Ok(event)) = reader.next().await {
             if let Event::Key(key) = event

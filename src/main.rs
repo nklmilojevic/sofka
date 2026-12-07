@@ -1057,7 +1057,7 @@ async fn dispatch(
     terminal: &mut ratatui::DefaultTerminal,
     app: &mut App,
     keys: Vec<crossterm::event::KeyEvent>,
-    reader: &mut Option<crossterm::event::EventStream>,
+    reader: &mut terminal::EventReader,
     captured: bool,
     dirty: &mut bool,
     termination: &mut terminal::Termination,
@@ -1095,7 +1095,7 @@ async fn dispatch(
 async fn take_suspend(
     terminal: &mut ratatui::DefaultTerminal,
     app: &mut App,
-    reader: &mut Option<crossterm::event::EventStream>,
+    reader: &mut terminal::EventReader,
     captured: bool,
     termination: &mut terminal::Termination,
     teardown: &mut TerminalTeardown,
@@ -1103,10 +1103,7 @@ async fn take_suspend(
     if app.pending.is_none() {
         return;
     }
-    // Drop `EventStream` and synchronize with crossterm's reader lock before
-    // releasing the terminal so its background thread cannot steal keystrokes
-    // from `$EDITOR`, `kubectl exec`, `kubectl attach`, or the shell on `Ctrl-Z`.
-    terminal::stop_event_stream(reader);
+    reader.stop();
     #[cfg(not(unix))]
     let _ = teardown;
     while let Some(command) = app.pending.take() {
@@ -1160,9 +1157,6 @@ async fn take_suspend(
         app.after_suspend();
         terminal_title::set(app.terminal_title().as_deref());
     }
-    if !app.should_quit && !termination.requested() {
-        *reader = Some(crossterm::event::EventStream::new());
-    }
 }
 
 async fn run(
@@ -1172,7 +1166,7 @@ async fn run(
 ) -> Result<TerminalTeardown> {
     let mut termination = terminal::Termination::new()?;
     let mut teardown = TerminalTeardown::Restore;
-    let mut reader = Some(crossterm::event::EventStream::new());
+    let mut reader = terminal::EventReader::new();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let mut activity_frame = tokio::time::interval(Duration::from_millis(100));
     activity_frame.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1218,16 +1212,12 @@ async fn run(
             }
         }
 
-        if reader.is_none() {
-            reader = Some(crossterm::event::EventStream::new());
-        }
-
         tokio::select! {
             _ = termination.wait() => {
                 app.should_quit = true;
                 return Ok(teardown);
             }
-            maybe_event = async { reader.as_mut().expect("event stream").next().await } => {
+            maybe_event = reader.next() => {
                 match maybe_event {
                     Some(Ok(Event::Key(key))) if accept_key_event(key.kind) => {
                         // With capture released the wheel reaches us as
