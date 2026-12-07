@@ -1,29 +1,3 @@
-//! Data-driven palette + semantic styles for the TUI.
-//!
-//! The palette is a 25-swatch [`Palette`] (Catppuccin's slot layout). A named
-//! built-in skin is selected in config, with optional per-swatch hex
-//! overrides:
-//!
-//! ```toml
-//! [skin]
-//! name = "gruvbox"
-//!
-//! [skin.colors]        # optional; keys are swatch names (see `Palette` fields)
-//! red   = "#fb4934"
-//! mauve = "#d3869b"
-//! ```
-//!
-//! Leaving out `[skin]`/`name` entirely defaults to an auto-detected
-//! Catppuccin flavor: `catppuccin-latte` on a light terminal background,
-//! `catppuccin-mocha` otherwise. Detection queries the terminal's background
-//! color (OSC 11) and is best-effort — it silently falls back to mocha on
-//! terminals that don't answer the query (e.g. `TERM=dumb`, piped output, an
-//! SSH hop with high latency).
-//!
-//! [`init`] installs the resolved palette once at startup; every color accessor
-//! (`text()`, `peach()`, …) and semantic style (`title()`, `selected_row()`, …)
-//! reads from it. All 25 palette fields remain available for config overrides.
-
 use std::cell::Cell;
 use std::collections::HashMap;
 #[cfg(not(test))]
@@ -36,21 +10,14 @@ use terminal_colorsaurus::{QueryOptions, ThemeMode};
 
 macro_rules! palette_swatches {
     ($($idx:expr => $field:ident),+ $(,)?) => {
-        /// A full 25-swatch palette. Field names double as the override keys
-        /// accepted under `[skin.colors]` in config.
         #[derive(Debug, Clone, Copy, PartialEq)]
         pub struct Palette {
             $(pub $field: Color,)+
         }
 
-        /// Swatch names in the order the built-in tables list their hex values.
         const FIELDS: &[&str] = &[$(stringify!($field),)+];
 
         impl Palette {
-            /// Build a palette from 25 hex strings in [`FIELDS`] order. Panics
-            /// on a malformed value — only ever called with the hardcoded
-            /// built-in tables, so a bad hex here is a programmer error, not
-            /// user input.
             fn from_hexes(h: &[&str]) -> Palette {
                 assert_eq!(
                     h.len(),
@@ -67,7 +34,6 @@ macro_rules! palette_swatches {
                 }
             }
 
-            /// Override one swatch by name. Returns `false` for an unknown key.
             fn set(&mut self, key: &str, color: Color) -> bool {
                 match key {
                     $(stringify!($field) => self.$field = color,)+
@@ -76,7 +42,6 @@ macro_rules! palette_swatches {
                 true
             }
 
-            /// One swatch by name, `None` for an unknown key.
             fn get(&self, key: &str) -> Option<Color> {
                 match key {
                     $(stringify!($field) => Some(self.$field),)+
@@ -119,11 +84,6 @@ palette_swatches! {
     24 => crust,
 }
 
-// ---------------------------------------------------------------------------
-// Built-in skins
-// ---------------------------------------------------------------------------
-
-/// Names accepted by [`builtin`] (canonical spellings), for help/error text.
 pub const BUILTIN_NAMES: &[&str] = &[
     "catppuccin-mocha",
     "catppuccin-latte",
@@ -144,12 +104,7 @@ pub const BUILTIN_NAMES: &[&str] = &[
     "flexoki-light",
 ];
 
-/// Look up a built-in palette by name (case-insensitive; a few aliases). The
-/// short Catppuccin flavor names (`mocha`, `latte`, …) are accepted too.
 pub fn builtin(name: &str) -> Option<Palette> {
-    // FIELDS order: rosewater, flamingo, pink, mauve, red, maroon, peach,
-    // yellow, green, teal, sky, sapphire, blue, lavender, text, subtext1,
-    // subtext0, overlay1, overlay0, surface2, surface1, surface0, base, mantle, crust
     let hex: [&str; 25] = match name {
         "catppuccin-mocha" | "mocha" => [
             "#f5e0dc", "#f2cdcd", "#f5c2e7", "#cba6f7", "#f38ba8", "#eba0ac", "#fab387", "#f9e2af",
@@ -235,9 +190,6 @@ pub fn builtin(name: &str) -> Option<Palette> {
             "#9893a5", "#9893a5", "#cecacd", "#cecacd", "#dfdad9", "#f2e9e1", "#faf4ed", "#faf4ed",
             "#f4ede8",
         ],
-        // Flexoki (https://stephango.com/flexoki): dark uses the 400 accents
-        // on the black/base-950..800 surface ramp, light the 600 accents on
-        // paper/base-50..200, per the palette's own theme role tables.
         "flexoki" | "flexoki-dark" => [
             "#E47DA8", "#CE5D97", "#CE5D97", "#8B7EC8", "#D14D41", "#AF3029", "#DA702C", "#D0A215",
             "#879A39", "#3AA99F", "#5ABDAC", "#66A0C8", "#4385BE", "#A699D0", "#CECDC3", "#B7B5AC",
@@ -265,15 +217,10 @@ fn catppuccin_mocha() -> Palette {
     builtin("catppuccin-mocha").expect("mocha built-in")
 }
 
-/// Best-effort dark/light detection via an OSC 11 background-color query.
-/// `None` means the terminal didn't answer (unsupported, `TERM=dumb`, piped
-/// output, or the query timed out) — callers should treat that as "assume
-/// dark" rather than blocking or erroring.
 fn detect_terminal_mode() -> Option<ThemeMode> {
     terminal_colorsaurus::theme_mode(QueryOptions::default()).ok()
 }
 
-/// The built-in name of the palette `resolve_skin` draws for `name`.
 pub fn canonical_skin_name(name: &str) -> &'static str {
     let palette = builtin(&name.trim().to_ascii_lowercase()).unwrap_or_else(catppuccin_mocha);
     BUILTIN_NAMES
@@ -282,9 +229,6 @@ pub fn canonical_skin_name(name: &str) -> &'static str {
         .expect("every built-in palette is listed in BUILTIN_NAMES")
 }
 
-/// The skin used when config names none: auto-detected from the terminal's
-/// dark/light mode (OSC 11 query — run this before entering the alternate
-/// screen).
 pub fn auto_skin_name() -> &'static str {
     match detect_terminal_mode() {
         Some(ThemeMode::Light) => "catppuccin-latte",
@@ -292,11 +236,6 @@ pub fn auto_skin_name() -> &'static str {
     }
 }
 
-/// Resolve the active palette from config: start from the named built-in, or
-/// — when no name is configured — auto-detect the terminal's dark/light mode
-/// and pick `catppuccin-latte`/`catppuccin-mocha` accordingly. Then apply
-/// per-swatch hex overrides. Warns on an unknown name, unknown swatch key, or
-/// malformed hex, and carries on.
 pub fn resolve_skin(name: Option<&str>, colors: &HashMap<String, String>) -> Palette {
     let mut p = match name {
         None => builtin(auto_skin_name()).expect("auto skin is a built-in"),
@@ -322,20 +261,13 @@ pub fn resolve_skin(name: Option<&str>, colors: &HashMap<String, String>) -> Pal
     p
 }
 
-/// How the cursor row is highlighted in resource tables.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum CursorStyle {
-    /// Solid `lavender` bar with `base` text, bold (default).
     #[default]
     Bar,
-    /// Lavender-tinted background (`base` blended toward `lavender`), bold,
-    /// with a `lavender` `▌ ` gutter marker and no foreground override so row
-    /// tint, `STATUS` badge, threshold colors and filter matches stay visible.
     Tint,
 }
 
-/// Parse `[skin] cursor`: `None` or `"bar"` is [`CursorStyle::Bar`], `"tint"`
-/// is [`CursorStyle::Tint`], anything else is `None`.
 pub fn parse_cursor_style(value: Option<&str>) -> Option<CursorStyle> {
     let Some(raw) = value else {
         return Some(CursorStyle::Bar);
@@ -347,13 +279,10 @@ pub fn parse_cursor_style(value: Option<&str>) -> Option<CursorStyle> {
     }
 }
 
-/// Resolve `[skin] cursor`, falling back to [`CursorStyle::Bar`] on an unknown
-/// value.
 pub fn resolve_cursor_style(value: Option<&str>) -> CursorStyle {
     parse_cursor_style(value).unwrap_or_default()
 }
 
-/// Validate `[skin] cursor`, returning a warning when set to an unknown value.
 pub fn validate_cursor_style(value: Option<&str>) -> Option<String> {
     if parse_cursor_style(value).is_some() {
         return None;
@@ -364,11 +293,6 @@ pub fn validate_cursor_style(value: Option<&str>) -> Option<String> {
     ))
 }
 
-/// Check a skin selection without applying it: an unknown built-in name, an
-/// unknown swatch key under `[skin.colors]`, or a malformed hex value. One
-/// human-readable warning per problem (sorted for stable output), empty when
-/// the selection is clean — the validation half of [`resolve_skin`], for the
-/// `:reload`/`:config` report.
 pub fn validate_skin(name: Option<&str>, colors: &HashMap<String, String>) -> Vec<String> {
     let mut warns = Vec::new();
     if let Some(n) = name
@@ -394,19 +318,14 @@ pub fn validate_skin(name: Option<&str>, colors: &HashMap<String, String>) -> Ve
     warns
 }
 
-/// Swatch names accepted where config names a skin color.
 pub fn swatch_names() -> &'static [&'static str] {
     FIELDS
 }
 
-/// The active palette's swatch called `name` (lowercase), so a color named
-/// in config follows `:skin` and per-context skins.
 pub fn swatch(name: &str) -> Option<Color> {
     palette().get(name)
 }
 
-/// Parse `#rrggbb` (or `rrggbb`) into a `Color::Rgb`. Returns `None` for any
-/// other length or non-hex content.
 fn parse_hex(s: &str) -> Option<Color> {
     let s = s.trim();
     let s = s.strip_prefix('#').unwrap_or(s);
@@ -419,46 +338,21 @@ fn parse_hex(s: &str) -> Option<Color> {
     Some(Color::Rgb(r, g, b))
 }
 
-// ---------------------------------------------------------------------------
-// Active palette + accessors
-// ---------------------------------------------------------------------------
-
 static ACTIVE: OnceLock<RwLock<Palette>> = OnceLock::new();
 
-/// Bumped whenever the active palette changes. Readers compare it against
-/// their thread-local copy; equal means the copy is current.
-///
-/// Starts at 1 so a thread-local cache initialized at epoch 0 always misses
-/// on first use and loads the real palette.
-static EPOCH: AtomicU64 = AtomicU64::new(1);
+static EPOCH: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
-    /// Per-thread copy of the active palette, tagged with the epoch it was
-    /// taken at.
-    ///
-    /// Every color accessor used to take the `RwLock` and copy the whole
-    /// 25-swatch palette to read one 4-byte `Color` — `ui.rs` alone has 334
-    /// call sites, several inside per-cell and per-log-line closures, so a
-    /// frame cost hundreds of uncontended atomic read-lock acquire/release
-    /// pairs for nothing. The palette only changes on `:skin` or a context
-    /// switch, so the steady state is now one relaxed atomic load and a
-    /// stack copy.
-    static CACHED: Cell<(u64, Palette)> = Cell::new((0, catppuccin_mocha()));
+    static CACHED: Cell<Option<(u64, Palette)>> = const { Cell::new(None) };
 }
 
 #[cfg(test)]
 thread_local! {
-    /// Tests run on parallel threads of one process, so each test thread gets
-    /// its own active palette, background flag and cursor style: a test that
-    /// switches skins can't repaint a frame another test is asserting on.
     static TEST_PALETTE: Cell<Option<Palette>> = const { Cell::new(None) };
     static TEST_BACKGROUND: Cell<bool> = const { Cell::new(false) };
     static TEST_CURSOR_STYLE: Cell<CursorStyle> = const { Cell::new(CursorStyle::Bar) };
 }
 
-/// Reset thread-local test theme state back to clean defaults so reused test
-/// worker threads never inherit a palette, background fill, or cursor style
-/// left behind by an earlier test.
 #[cfg(test)]
 pub(crate) fn reset_for_test() {
     TEST_PALETTE.with(|c| c.set(None));
@@ -466,10 +360,10 @@ pub(crate) fn reset_for_test() {
     TEST_CURSOR_STYLE.with(|c| c.set(CursorStyle::Bar));
 }
 
-/// RAII guard that serializes tests mutating shared/thread-local theme state
-/// and restores clean defaults on drop (even if a test panics).
 #[cfg(test)]
-pub(crate) struct TestGuard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+pub(crate) struct TestGuard {
+    _guard: std::sync::MutexGuard<'static, ()>,
+}
 
 #[cfg(test)]
 impl Drop for TestGuard {
@@ -489,11 +383,9 @@ pub(crate) fn test_guard() -> TestGuard {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     reset_for_test();
-    TestGuard(guard)
+    TestGuard { _guard: guard }
 }
 
-/// Install the active palette. If called after startup, replaces the active
-/// palette so `:skin` can update colors without restarting the TUI.
 pub fn init(p: Palette) {
     if ACTIVE.set(RwLock::new(p)).is_err() {
         set_shared(p);
@@ -514,19 +406,14 @@ fn set_shared(p: Palette) {
         Ok(mut active) => *active = p,
         Err(poisoned) => *poisoned.into_inner() = p,
     }
-    // After the write, so any thread that observes the new epoch also
-    // observes the new palette behind the lock.
     EPOCH.fetch_add(1, Ordering::Release);
 }
 
-/// The active palette, as a snapshot. Prefer this over calling several
-/// individual swatch accessors in a row.
 pub fn snapshot() -> Palette {
     palette()
 }
 
 fn palette() -> Palette {
-    // Never the shared palette in tests: the cache test below rewrites it.
     #[cfg(test)]
     return TEST_PALETTE
         .with(|c| c.get())
@@ -538,18 +425,17 @@ fn palette() -> Palette {
 fn shared_palette() -> Palette {
     let epoch = EPOCH.load(Ordering::Acquire);
     CACHED.with(|c| {
-        let (cached_epoch, cached) = c.get();
-        if cached_epoch == epoch {
+        if let Some((cached_epoch, cached)) = c.get()
+            && cached_epoch == epoch
+        {
             return cached;
         }
         let fresh = load_active();
-        c.set((epoch, fresh));
+        c.set(Some((epoch, fresh)));
         fresh
     })
 }
 
-/// Read through the lock. Only on an epoch change — startup, `:skin`, or a
-/// context switch — never in the per-frame path.
 fn load_active() -> Palette {
     let lock = ACTIVE.get_or_init(|| RwLock::new(catppuccin_mocha()));
     match lock.read() {
@@ -558,22 +444,12 @@ fn load_active() -> Palette {
     }
 }
 
-/// Whether views are filled with the skin's own background (`base`) rather than
-/// left transparent. Independent of the active palette so it survives a live
-/// `:skin`/context switch.
 #[cfg(not(test))]
 static BACKGROUND: AtomicBool = AtomicBool::new(false);
 
-/// Whether resource tables render the cursor row as a status-preserving tint
-/// (`CursorStyle::Tint`) instead of the solid lavender bar (`CursorStyle::Bar`).
 #[cfg(not(test))]
 static CURSOR_TINT: AtomicBool = AtomicBool::new(false);
 
-/// Enable (or disable) painting the palette's `base` swatch as the app
-/// background. Off by default, so sofka inherits the terminal's — possibly
-/// transparent — background. On, every view is filled with the skin's own
-/// background color: pair it with a per-context skin override to make e.g. a
-/// light prod skin visibly glow.
 pub fn set_background(on: bool) {
     #[cfg(test)]
     TEST_BACKGROUND.with(|c| c.set(on));
@@ -581,8 +457,6 @@ pub fn set_background(on: bool) {
     BACKGROUND.store(on, Ordering::Relaxed);
 }
 
-/// The background fill color when enabled, or `None` to leave the terminal
-/// background untouched.
 pub fn background() -> Option<Color> {
     #[cfg(test)]
     let on = TEST_BACKGROUND.with(|c| c.get());
@@ -591,7 +465,6 @@ pub fn background() -> Option<Color> {
     on.then(base)
 }
 
-/// Set how the cursor row is highlighted in resource tables.
 pub fn set_cursor_style(style: CursorStyle) {
     #[cfg(test)]
     TEST_CURSOR_STYLE.with(|c| c.set(style));
@@ -599,7 +472,6 @@ pub fn set_cursor_style(style: CursorStyle) {
     CURSOR_TINT.store(style == CursorStyle::Tint, Ordering::Relaxed);
 }
 
-/// Active resource table cursor style.
 pub fn cursor_style() -> CursorStyle {
     #[cfg(test)]
     return TEST_CURSOR_STYLE.with(|c| c.get());
@@ -611,38 +483,22 @@ pub fn cursor_style() -> CursorStyle {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Semantic styles
-// ---------------------------------------------------------------------------
-
-// The frame styles below mirror k9s' catppuccin skin element-for-element
-// (`frame.title`, `frame.border`, `views.table.*`), so sofka's chrome matches.
-
-/// Border-title text: k9s `frame.title.fgColor` (teal), bold.
 pub fn title() -> Style {
     Style::default().fg(teal()).add_modifier(Modifier::BOLD)
 }
 
-/// Unfocused border: k9s `frame.border.fgColor` (mauve).
 pub fn border() -> Style {
     Style::default().fg(mauve())
 }
 
-/// Focused border: k9s `frame.border.focusColor` (lavender).
 pub fn border_focused() -> Style {
     Style::default().fg(lavender())
 }
 
-/// Table header: k9s `views.table.header.fgColor` (yellow), rendered non-bold.
 pub fn header_row() -> Style {
     Style::default().fg(yellow())
 }
 
-/// Cursor / selected row: a bright lavender bar with dark text, bold. Using
-/// `lavender` (light in dark themes, mid-tone in light themes) as the bg and
-/// `base` as the fg keeps the cursor high-contrast under every skin. Pickers
-/// and lists always use this style; resource tables use [`cursor_row`], which
-/// switches to a lavender-tinted bar when `[skin] cursor = "tint"`.
 pub fn selected_row() -> Style {
     Style::default()
         .bg(lavender())
@@ -650,11 +506,6 @@ pub fn selected_row() -> Style {
         .add_modifier(Modifier::BOLD)
 }
 
-/// Cursor row in resource tables: follows [`cursor_style`]. Under
-/// [`CursorStyle::Bar`] (the default) this is the solid [`selected_row`] bar.
-/// Under [`CursorStyle::Tint`] it paints `base` blended 20% toward `lavender`,
-/// bold, with no foreground of its own so row tint, `STATUS` badge, threshold
-/// colors and filter matches stay visible on the cursor row.
 pub fn cursor_row() -> Style {
     match cursor_style() {
         CursorStyle::Bar => selected_row(),
@@ -664,9 +515,6 @@ pub fn cursor_row() -> Style {
     }
 }
 
-/// The `▌ ` gutter marker on a resource table cursor row: matches
-/// [`selected_row`] under [`CursorStyle::Bar`], or draws in `lavender` on the
-/// tinted bar under [`CursorStyle::Tint`].
 pub fn cursor_marker() -> Style {
     match cursor_style() {
         CursorStyle::Bar => selected_row(),
@@ -674,7 +522,6 @@ pub fn cursor_marker() -> Style {
     }
 }
 
-/// Blend `a` toward `b` by `num / den` in RGB space; non-RGB colors return `a`.
 fn blend_rgb(a: Color, b: Color, num: u16, den: u16) -> Color {
     match (a, b) {
         (Color::Rgb(ar, ag, ab), Color::Rgb(br, bg, bb)) => {
@@ -689,10 +536,6 @@ fn blend_rgb(a: Color, b: Color, num: u16, den: u16) -> Color {
     }
 }
 
-/// Cursor on a marked row: the mark color as the bar, like k9s, so marking
-/// the row under the cursor shows without moving away from it. The text takes
-/// whichever of `base` and `text` reads better on the mark color, since some
-/// skins (gruvbox-light) put `base` and the mark color close together.
 pub fn selected_marked_row() -> Style {
     let bg = mark();
     let fg = if contrast(base(), bg) >= contrast(text(), bg) {
@@ -703,7 +546,6 @@ pub fn selected_marked_row() -> Style {
     Style::default().bg(bg).fg(fg).add_modifier(Modifier::BOLD)
 }
 
-/// WCAG contrast ratio between two colors; 1.0 when either is not RGB.
 fn contrast(a: Color, b: Color) -> f64 {
     fn luminance(color: Color) -> Option<f64> {
         let Color::Rgb(r, g, b) = color else {
@@ -725,17 +567,14 @@ fn contrast(a: Color, b: Color) -> f64 {
     }
 }
 
-/// Sort-indicator arrow in the header: k9s `header.sorterColor` (sky).
 pub fn sorter() -> Color {
     sky()
 }
 
-/// Title `[count]` color: k9s `frame.title.counterColor` (yellow).
 pub fn counter() -> Color {
     yellow()
 }
 
-/// Marked-row color: k9s `views.table.markColor` (rosewater).
 pub fn mark() -> Color {
     rosewater()
 }
@@ -748,12 +587,14 @@ pub fn accent() -> Style {
     Style::default().fg(teal())
 }
 
-/// Colorize a status-like string (pod phase, node condition, etc.) for the
-/// STATUS badge itself. Terminal/faded states (Succeeded, Terminating) match
-/// their [`row_color`] counterpart so the badge blends into the already-faded
-/// row instead of popping green/yellow and contradicting it; active states
-/// (healthy, pending, error) keep a distinct pop color so they stand out
-/// against the row tint.
+pub fn transitional_status_color() -> Color {
+    yellow()
+}
+
+pub fn transitional_row_color() -> Color {
+    peach()
+}
+
 pub fn status_color(s: &str) -> Color {
     with_lowercase(s, |s| {
         if s == "ready,schedulingdisabled" {
@@ -764,12 +605,8 @@ pub fn status_color(s: &str) -> Color {
             s if s.starts_with("init:") => yellow(),
             "running" | "ready" | "active" | "bound" | "true" | "deployed" | "synced"
             | "healthy" => green(),
-            // Faded, not "healthy green" — a finished pod isn't running, and a
-            // scaled-to-zero workload isn't serving.
             "succeeded" | "completed" | "superseded" | "uninstalled" | "scaleddown" => overlay0(),
-            s if pending_status(s) || s == "outofsync" => yellow(),
-            // Matches row_color's killColor — a distinct "on its way out" hue,
-            // not the same bucket as Pending.
+            s if pending_status(s) || s == "outofsync" => transitional_status_color(),
             "terminating" | "uninstalling" => mauve(),
             "unknown" | "" => overlay1(),
             _ => text(),
@@ -777,8 +614,6 @@ pub fn status_color(s: &str) -> Color {
     })
 }
 
-/// Runs `f` on the ASCII-lowercased `s`. Both colorers run for every visible
-/// row on every frame, so status-sized strings are lowered on the stack.
 fn with_lowercase<R>(s: &str, f: impl FnOnce(&str) -> R) -> R {
     let mut buf = [0u8; 48];
     match buf.get_mut(..s.len()) {
@@ -791,8 +626,6 @@ fn with_lowercase<R>(s: &str, f: impl FnOnce(&str) -> R) -> R {
     }
 }
 
-/// `status` must already be lowercase: CRDs spell the same state as
-/// `Healthy`, `healthy` or `HEALTHY`.
 fn pending_status(status: &str) -> bool {
     matches!(
         status,
@@ -812,7 +645,6 @@ fn pending_status(status: &str) -> bool {
     )
 }
 
-/// `status` must already be lowercase, like [`pending_status`].
 fn failure_status(status: &str) -> bool {
     let status = status.strip_prefix("init:").unwrap_or(status);
     matches!(
@@ -849,33 +681,19 @@ fn failure_status(status: &str) -> bool {
             .is_some_and(|n| n != 0)
 }
 
-/// k9s-style whole-row color: every table row is tinted a single color chosen
-/// by its status, exactly like k9s' colorer (`StdColor`/`ErrColor`/
-/// `PendingColor`/`CompletedColor`/`KillColor`).
-///
-/// - errors → red
-/// - transitional (pending/creating/progressing) → peach
-/// - completed/succeeded → dim gray
-/// - terminating/deleting → dimmer gray
-/// - everything healthy (Running/Ready/Bound/…) **or without a status** → the
-///   standard row color (blue), so healthy rows read blue like k9s, not white.
 pub fn row_color(s: &str) -> Color {
     with_lowercase(s, |s| {
         match s.strip_suffix(",schedulingdisabled").unwrap_or(s) {
             s if failure_status(s) => red(),
             s if s.starts_with("init:") => peach(),
-            s if pending_status(s) => peach(),
+            s if pending_status(s) => transitional_row_color(),
             "completed" | "succeeded" | "superseded" | "uninstalled" | "scaleddown" => overlay0(),
-            // k9s killColor — terminating/deleting rows.
             "terminating" | "uninstalling" => mauve(),
             _ => blue(),
         }
     })
 }
 
-/// Foreground tint for a threshold [`Severity`](crate::thresholds::Severity):
-/// a warning stands out in peach, critical in red. The cutoffs themselves are
-/// user-configurable — see [`crate::thresholds`].
 pub fn severity_fg(sev: crate::thresholds::Severity) -> Color {
     match sev {
         crate::thresholds::Severity::Warn => peach(),
@@ -896,7 +714,6 @@ mod tests {
             let ratio = contrast(style.fg.unwrap(), style.bg.unwrap());
             assert!(ratio >= 2.5, "{name}: {ratio:.2}");
         }
-        // gruvbox-light's `base` is cream on its cream mark color.
         set(builtin("gruvbox-light").unwrap());
         assert_eq!(selected_marked_row().fg, Some(text()));
     }
@@ -970,9 +787,6 @@ mod tests {
         assert_eq!(canonical_skin_name("typo"), "catppuccin-mocha");
     }
 
-    /// The per-thread palette cache must not outlive a `:skin` change. This is
-    /// the one hazard the caching introduces, so it gets a test: read a colour
-    /// (populating the cache), swap the palette, and read again.
     #[test]
     fn live_skin_change_invalidates_the_cached_palette() {
         let _guard = test_guard();
@@ -980,11 +794,8 @@ mod tests {
         let dawn = builtin("rose-pine-dawn").unwrap();
         assert_ne!(mocha.base, dawn.base, "test needs two distinct palettes");
 
-        // The shared, cached palette that production reads; test builds
-        // route `set`/accessors to a per-thread copy instead.
         set_shared(mocha);
         assert_eq!(shared_palette().base, mocha.base);
-        // Warm the cache several times, not just once.
         let _ = (shared_palette(), shared_palette());
 
         set_shared(dawn);
@@ -1021,15 +832,14 @@ mod tests {
     #[test]
     fn flexoki_swatches_match_palette_spec() {
         let dark = builtin("flexoki-dark").unwrap();
-        assert_eq!(dark.base, Color::Rgb(0x10, 0x0F, 0x0F)); // flexoki black
-        assert_eq!(dark.red, Color::Rgb(0xD1, 0x4D, 0x41)); // red-400
-        assert_eq!(dark.text, Color::Rgb(0xCE, 0xCD, 0xC3)); // base-200
-        // Bare "flexoki" aliases the dark variant.
+        assert_eq!(dark.base, Color::Rgb(0x10, 0x0F, 0x0F));
+        assert_eq!(dark.red, Color::Rgb(0xD1, 0x4D, 0x41));
+        assert_eq!(dark.text, Color::Rgb(0xCE, 0xCD, 0xC3));
         assert_eq!(builtin("flexoki").unwrap().base, dark.base);
         let light = builtin("flexoki-light").unwrap();
-        assert_eq!(light.base, Color::Rgb(0xFF, 0xFC, 0xF0)); // paper
-        assert_eq!(light.red, Color::Rgb(0xAF, 0x30, 0x29)); // red-600
-        assert_eq!(light.text, Color::Rgb(0x10, 0x0F, 0x0F)); // black
+        assert_eq!(light.base, Color::Rgb(0xFF, 0xFC, 0xF0));
+        assert_eq!(light.red, Color::Rgb(0xAF, 0x30, 0x29));
+        assert_eq!(light.text, Color::Rgb(0x10, 0x0F, 0x0F));
     }
 
     #[test]
@@ -1046,20 +856,18 @@ mod tests {
     fn resolve_applies_overrides_and_ignores_junk() {
         let mut colors = HashMap::new();
         colors.insert("red".to_string(), "#010203".to_string());
-        colors.insert("nope".to_string(), "#040506".to_string()); // unknown key
-        colors.insert("green".to_string(), "zzzzzz".to_string()); // bad hex
+        colors.insert("nope".to_string(), "#040506".to_string());
+        colors.insert("green".to_string(), "zzzzzz".to_string());
         let p = resolve_skin(Some("catppuccin-mocha"), &colors);
         assert_eq!(p.red, Color::Rgb(1, 2, 3));
-        assert_eq!(p.green, builtin("catppuccin-mocha").unwrap().green); // unchanged
+        assert_eq!(p.green, builtin("catppuccin-mocha").unwrap().green);
     }
 
     #[test]
     fn row_color_matches_k9s_model() {
-        // Healthy and status-less rows read blue (k9s StdColor), not white.
         assert_eq!(row_color("Running"), blue());
         assert_eq!(row_color("Ready"), blue());
         assert_eq!(row_color(""), blue());
-        // Special states mirror k9s' colorer.
         assert_eq!(row_color("CrashLoopBackOff"), red());
         assert_eq!(row_color("Pending"), peach());
         assert_eq!(row_color("Completed"), overlay0());
@@ -1071,19 +879,15 @@ mod tests {
 
     #[test]
     fn status_color_fades_terminal_states_pops_active_ones() {
-        // Healthy pops distinct from the row's blue.
         assert_eq!(status_color("Running"), green());
-        // Terminal states fade to match their row_color, not a bright color.
         assert_eq!(status_color("Succeeded"), row_color("Succeeded"));
         assert_eq!(status_color("Completed"), row_color("Completed"));
         assert_eq!(status_color("Terminating"), row_color("Terminating"));
-        // Errors are unambiguously red, still matching the row.
         assert_eq!(status_color("CrashLoopBackOff"), red());
         assert_eq!(
             status_color("CrashLoopBackOff"),
             row_color("CrashLoopBackOff")
         );
-        // Pending pops distinct from the row's peach.
         assert_eq!(status_color("Pending"), yellow());
         assert_ne!(status_color("Pending"), row_color("Pending"));
         assert_eq!(status_color("Ready,SchedulingDisabled"), yellow());
@@ -1093,7 +897,6 @@ mod tests {
 
     #[test]
     fn helm_release_statuses_are_colored() {
-        // Helm's own Status.String() values are lowercase, unlike k8s phases.
         assert_eq!(row_color("deployed"), blue());
         assert_eq!(status_color("deployed"), green());
         assert_eq!(row_color("failed"), red());
@@ -1101,7 +904,6 @@ mod tests {
         assert_eq!(row_color("superseded"), overlay0());
         assert_eq!(row_color("pending-upgrade"), peach());
         assert_eq!(status_color("pending-upgrade"), yellow());
-        // An Argo CD sync in flight is progress, like Progressing.
         assert_eq!(status_color("Syncing"), yellow());
         assert_eq!(row_color("Syncing"), peach());
     }
@@ -1170,8 +972,6 @@ mod tests {
 
     #[test]
     fn detect_terminal_mode_is_best_effort() {
-        // No TTY in the test harness, so this should return `None` promptly
-        // rather than panicking or blocking on the query timeout.
         let _ = detect_terminal_mode();
     }
 
@@ -1203,5 +1003,7 @@ mod tests {
         }
         assert_ne!(row_color("ExitCode:0"), red());
         assert_ne!(status_color("ExitCode:0"), red());
+        assert_eq!(transitional_row_color(), row_color("PodInitializing"));
+        assert_eq!(transitional_status_color(), status_color("PodInitializing"));
     }
 }

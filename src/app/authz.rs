@@ -5,7 +5,6 @@ use k8s_openapi::api::authorization::v1::{
     SelfSubjectRulesReview, SelfSubjectRulesReviewSpec,
 };
 
-/// Ceiling on one `SelfSubjectRulesReview` or `SelfSubjectAccessReview` call.
 const AUTHZ_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,9 +92,6 @@ where
 }
 
 impl App {
-    /// `:can-i` — an overview of what the current identity may do in the active
-    /// namespace, from a `SelfSubjectRulesReview`. Rendered as a scrollable
-    /// document (arrives as [`Msg::Detail`]).
     pub(super) fn open_can_i(&mut self) {
         if self.namespace_is_pattern() {
             self.flash_warn("select one namespace to review its permissions");
@@ -145,9 +141,6 @@ impl App {
         });
     }
 
-    /// `:can-i <verb> <resource[/subresource]> [namespace | -n <namespace>]` —
-    /// a single access check via `SelfSubjectAccessReview`, answered in the
-    /// status line.
     pub(super) fn check_can_i(&mut self, args: &str) {
         let parsed = match parse_can_i_args(args) {
             Ok(parsed) => parsed,
@@ -158,8 +151,6 @@ impl App {
         };
         let verb = parsed.verb;
         let subresource = parsed.subresource;
-        // Resolve the resource so aliases (`deploy`) and group are correct;
-        // fall back to `resource.group` or raw text when it isn't a known kind.
         let (group, res) = match self.cluster.resolve(&parsed.resource) {
             Some(k) => (k.ar.group.clone(), k.ar.plural.to_lowercase()),
             None => match parsed.resource.split_once('.') {
@@ -214,7 +205,6 @@ impl App {
                 Ok(resp) => {
                     let status = resp.status.unwrap_or_default();
                     let reason = status.reason.filter(|r| !r.is_empty());
-                    // `denied` overrides `allowed` (an explicit deny wins).
                     if status.denied.unwrap_or(false) {
                         deny_msg(genr, claim, &subject, reason)
                     } else if status.allowed {
@@ -250,7 +240,6 @@ fn deny_msg(generation: u64, claim: StatusClaim, subject: &str, reason: Option<S
     }
 }
 
-/// Format a `SelfSubjectRulesReview` status into the overview document.
 fn format_rules(
     status: Option<k8s_openapi::api::authorization::v1::SubjectRulesReviewStatus>,
     ns: &str,
@@ -276,7 +265,6 @@ fn format_rules(
     if status.resource_rules.is_empty() {
         lines.push("  (none)".into());
     }
-    // One line per rule: "VERBS  group/resources[  (resourceNames)]".
     let mut rules: Vec<String> = status
         .resource_rules
         .iter()
@@ -322,7 +310,6 @@ fn format_rules(
     lines
 }
 
-/// Join verbs, collapsing a lone `*` to a readable "all".
 fn join_or_star(verbs: &[String]) -> String {
     if verbs.iter().any(|v| v == "*") {
         "all".into()
@@ -331,7 +318,6 @@ fn join_or_star(verbs: &[String]) -> String {
     }
 }
 
-/// Qualify a resource with all of its api groups for display (`apps:deployments`).
 fn qualify(groups: &[String], resource: &str) -> String {
     if groups.is_empty() || groups.iter().any(|g| g == "*") {
         return resource.to_string();

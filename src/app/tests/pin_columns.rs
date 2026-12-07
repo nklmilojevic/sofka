@@ -2,7 +2,6 @@ use super::*;
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{Terminal, backend::TestBackend};
 
-/// Views compiled from TOML, keeping the compile warnings for the caller.
 fn pin_views(app: &mut App, toml_text: &str) {
     let cfg: crate::config::Config = toml::from_str(toml_text).unwrap();
     let (views, warnings) = crate::views::compile(&cfg.views);
@@ -19,7 +18,6 @@ fn pod(name: &str, node: &str) -> serde_json::Value {
     })
 }
 
-/// A pods table that needs horizontal scrolling at 80 columns in wide mode.
 fn pods_app(toml_text: &str, all_namespaces: bool) -> App {
     let (mut app, _rx) = test_app();
     pin_views(&mut app, toml_text);
@@ -44,13 +42,14 @@ fn draw(term: &mut Terminal<TestBackend>, app: &mut App) -> crate::app::mouse::T
     app.table_hit.borrow().clone().expect("geometry recorded")
 }
 
-/// Headers of the visible columns, left to right.
 fn visible(app: &App, hit: &crate::app::mouse::TableHit) -> Vec<String> {
     let headers = app.display_headers();
-    hit.cols.iter().map(|c| headers[c.2].clone()).collect()
+    hit.cols
+        .iter()
+        .map(|c| headers[c.header_idx].clone())
+        .collect()
 }
 
-/// The text the table shows on row `y`, inside the borders.
 fn line(term: &Terminal<TestBackend>, hit: &crate::app::mouse::TableHit, y: u16) -> String {
     (hit.x_min..hit.x_max)
         .map(|x| term.backend().buffer()[(x, y)].symbol())
@@ -81,7 +80,7 @@ async fn pinned_columns_render_first_and_stay_fixed_while_the_rest_scrolls() {
     let moved = draw(&mut term, &mut app);
     assert_eq!(app.col_offset, 5);
     assert_eq!(hit.cols[..2], moved.cols[..2], "pinned columns stay put");
-    let frozen_end = hit.cols[2].0;
+    let frozen_end = hit.cols[2].start_x;
     let before: Vec<String> = (hit.x_min..hit.x_max)
         .map(|x| {
             term.backend().buffer()[(x, hit.rows_y)]
@@ -99,7 +98,6 @@ async fn pinned_columns_render_first_and_stay_fixed_while_the_rest_scrolls() {
         );
     }
 
-    // Header clicks sort by the header that was clicked, not by its place.
     let status = app
         .display_headers()
         .iter()
@@ -107,7 +105,7 @@ async fn pinned_columns_render_first_and_stay_fixed_while_the_rest_scrolls() {
         .unwrap();
     app.handle_mouse(MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
-        column: hit.cols[0].0,
+        column: hit.cols[0].start_x,
         row: hit.header_y,
         modifiers: KeyModifiers::NONE,
     })
@@ -133,7 +131,6 @@ async fn an_empty_pin_list_lets_every_column_scroll() {
         app.handle_key(press(KeyCode::Right)).unwrap();
         draw(&mut term, &mut app);
         assert_eq!(app.col_offset, 5);
-        // Only the selection marker stays; the first column scrolls too.
         for y in [hit.header_y, hit.rows_y] {
             for x in hit.x_min + 2..hit.x_max - 5 {
                 assert_eq!(
@@ -248,7 +245,7 @@ async fn pinned_columns_wider_than_the_table_disable_scrolling() {
     );
     let mut term = Terminal::new(TestBackend::new(40, 24)).unwrap();
     let hit = draw(&mut term, &mut app);
-    let pinned_end = hit.cols.iter().map(|c| c.1).max().unwrap();
+    let pinned_end = hit.cols.iter().map(|c| c.end_x).max().unwrap();
     assert_eq!(pinned_end, hit.x_max, "the pinned columns fill the table");
     assert_eq!(app.col_scroll_max, 0);
     app.handle_key(press(KeyCode::Right)).unwrap();
@@ -266,11 +263,10 @@ async fn a_narrow_table_shares_the_name_minimum_between_the_pinned_columns() {
         app.handle_key(press(KeyCode::Char('w'))).unwrap();
         let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
         let hit = draw(&mut term, &mut app);
-        let width = |c: (u16, u16, usize)| c.1 - c.0;
+        let width = |c: crate::app::ColumnHit| c.end_x - c.start_x;
         assert_eq!(visible(&app, &hit)[0], "NODE");
         assert_eq!(width(hit.cols[0]), (80 - 4) / (2 * pinned), "{pin}");
         if pinned == 1 {
-            // An unpinned NAME scrolls, so it keeps its full width.
             let name = app
                 .display_headers()
                 .iter()
@@ -356,10 +352,9 @@ async fn sorting_filtering_and_selection_follow_headers_under_pin() {
             })
             .collect()
     };
-    // Click NODE (pinned first): rows sort by node, not by the first data column.
     app.handle_mouse(MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
-        column: hit.cols[0].0,
+        column: hit.cols[0].start_x,
         row: hit.header_y,
         modifiers: KeyModifiers::NONE,
     })

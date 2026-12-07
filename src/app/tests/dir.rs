@@ -14,8 +14,6 @@ diff -u -N /tmp/LIVE-1/v1.ConfigMap.default.web /tmp/MERGED-2/v1.ConfigMap.defau
 +  hello: there
 ";
 
-/// A scratch tree, removed on drop: `app/` (plain), `kust/` (kustomization),
-/// `web.yaml`, plus a hidden manifest and a README the browser must skip.
 struct Tree(PathBuf);
 
 impl std::ops::Deref for Tree {
@@ -152,8 +150,6 @@ fn configmap(name: &str, ns: &str) -> serde_json::Value {
         "metadata": {"name": name, "namespace": ns}, "data": {"hello": "there"}})
 }
 
-/// What the off-thread render of `path` would hand back: `objects` written to
-/// a private snapshot, plus a diff for an apply.
 fn plan(path: PathBuf, objects: &[serde_json::Value], diff: Option<&str>) -> DirPlan {
     DirPlan {
         path,
@@ -182,8 +178,6 @@ fn deliver(app: &mut App, request: u64, verb: DirVerb, plan: DirPlan) {
     });
 }
 
-/// Open the browser on `web.yaml` and press `key`, returning the request the
-/// render was started under.
 fn start(root: &Path, key: KeyEvent) -> (App, Receiver<Msg>, u64) {
     let (mut app, rx) = test_app();
     app.cluster
@@ -213,8 +207,6 @@ async fn dir_apply_previews_the_diff_then_confirms_the_snapshot() {
     assert_eq!(app.detail.lines[0], "── v1.ConfigMap.default.web");
     assert!(!app.detail.lines.iter().any(|l| l.starts_with("+++")));
 
-    // Editing the source after the preview changes nothing: the confirmed
-    // action carries the rendered snapshot, not the path.
     std::fs::write(&web, "kind: ConfigMap\nmetadata:\n  name: other\n").unwrap();
     app.handle_key(press(KeyCode::Char('a'))).unwrap();
     assert_eq!(app.mode, Mode::Confirm);
@@ -267,7 +259,6 @@ async fn dir_drops_a_diff_for_an_earlier_selection() {
     let root = manifests();
     let (mut app, _rx, first) = start(&root, press(KeyCode::Char('a')));
 
-    // Another row is diffed before the first result lands.
     select(&mut app, "kust");
     app.handle_key(press(KeyCode::Char('a'))).unwrap();
     let second = app.dir.request;
@@ -322,7 +313,6 @@ async fn dir_leaving_the_preview_drops_the_pending_apply() {
     assert_eq!(app.mode, Mode::Dir);
     assert!(app.dir.preview.is_none());
 
-    // `a` in a diff that did not come from the browser applies nothing.
     app.mode = Mode::Diff;
     app.return_mode = Mode::Table;
     app.handle_key(press(KeyCode::Char('a'))).unwrap();
@@ -346,14 +336,12 @@ async fn dir_palette_navigation_drops_an_open_preview() {
     );
     assert!(app.dir.preview.is_some());
 
-    // A palette visit that returns to the diff keeps it.
     app.handle_key(press(KeyCode::Char(':'))).unwrap();
     assert!(app.dir.preview.is_some());
     app.handle_key(press(KeyCode::Esc)).unwrap();
     assert_eq!(app.mode, Mode::Diff);
     assert!(app.dir.preview.is_some());
 
-    // Help over the diff, and a search inside that help, also return to it.
     app.handle_key(press(KeyCode::Char('?'))).unwrap();
     app.handle_key(press(KeyCode::Char('/'))).unwrap();
     assert!(app.dir.preview.is_some());
@@ -569,7 +557,6 @@ async fn dir_refuses_a_namespaced_object_rendered_without_a_namespace() {
     assert!(app.confirm_action.is_none());
     assert!(app.flash.contains("without a namespace"), "{}", app.flash);
 
-    // A cluster-scoped object has none, and that is fine.
     let (mut app, _rx, request) = start(&root, press(KeyCode::Char('d')));
     let ns = json!({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "web"}});
     deliver(
@@ -690,11 +677,6 @@ fn dir_listing_truncates_after_sorting_and_reports_truncation() {
     assert_eq!(capped_names, expected_names);
 }
 
-/// The kubectl contract `:dir` relies on, checked against a real cluster with
-/// dry runs only: a client-side render fills in the context's default
-/// namespace for a namespaced object and leaves a cluster-scoped one empty,
-/// and `kubectl diff -f -` reads the rendered `List` from stdin.
-/// `SOFKA_TEST_KUBE_CONTEXT=<context> cargo test e2e_dir -- --ignored`
 #[tokio::test]
 #[ignore]
 async fn e2e_dir_render_and_diff_contract() {

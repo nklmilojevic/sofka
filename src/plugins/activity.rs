@@ -1,5 +1,3 @@
-//! Bounded, plain-text diagnostics snapshots; pipe readers never await the UI.
-
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, PoisonError};
 use tokio::sync::watch;
@@ -35,7 +33,6 @@ impl Activity {
         )
     }
 
-    /// Share the bounded tail but identify this job independently of its label.
     pub fn for_stream(&self, stream: usize) -> Self {
         Self {
             stream,
@@ -44,8 +41,6 @@ impl Activity {
     }
 
     pub fn append(&self, label: &str, text: &str) {
-        // Only producers lock the tail. The UI clones an Arc from the watch
-        // slot, then releases that borrow before doing any layout or rendering.
         let mut tail = self.tail.lock().unwrap_or_else(PoisonError::into_inner);
         if tail.stream != Some(self.stream) {
             if tail.stream.is_some() {
@@ -79,8 +74,6 @@ impl Tail {
                 continue;
             }
             if self.pending_cr {
-                // Delay a reset until the next character so split CRLF commits
-                // the existing line, while a bare CR replaces the whole update.
                 if c != '\n' {
                     let current = self.snapshot.lines.back_mut().unwrap();
                     self.bytes -= current.len();
@@ -96,8 +89,6 @@ impl Tail {
                     *current = format!("[{}] ", self.label);
                     self.bytes += current.len();
                 }
-                // A redraw is one transient line, never wrapped fragments in
-                // history. Keep a bounded prefix and let the viewport clip it.
                 if current.len() + c.len_utf8() <= LINE_BYTES {
                     current.push(c);
                     self.bytes += c.len_utf8();
@@ -394,8 +385,6 @@ mod tests {
 
     #[test]
     fn sanitizer_handles_double_esc_terminator_csi_aborts_and_escape_length_cap() {
-        // Consecutive ESC before `\\` in an OSC string must terminate cleanly
-        // instead of trapping the sanitizer in `Escape::String`.
         let bytes = b"\x1b]0;title\x1b\x1b\\visible";
         for width in 1..=bytes.len() {
             let mut sanitizer = Sanitizer::default();
@@ -407,7 +396,6 @@ mod tests {
             assert_eq!(out, "visible", "chunk width {width}");
         }
 
-        // CSI aborted by ESC (starts new sequence), CAN (0x18), or SUB (0x1a).
         for (input, expected) in [
             (b"\x1b[31\x1b[32mok".as_slice(), "ok"),
             (b"\x1b[31\x18ok".as_slice(), "ok"),
@@ -418,8 +406,6 @@ mod tests {
             assert_eq!(out, expected);
         }
 
-        // Unterminated escape sequences are capped at MAX_ESCAPE_BYTES so they
-        // cannot swallow subsequent diagnostic output indefinitely.
         let long_osc = format!("\x1b]0;{}after-osc", "a".repeat(MAX_ESCAPE_BYTES + 16));
         let mut sanitizer = Sanitizer::default();
         assert!(

@@ -21,8 +21,6 @@ const STOP_TEST: &str = "terminal::tests::job_control_child";
 struct Session {
     child: Child,
     master: Option<File>,
-    /// Output read past the last marker, which the next `expect` starts from:
-    /// a child can print two markers in one write.
     unread: Vec<u8>,
 }
 
@@ -54,9 +52,7 @@ impl Session {
             },
             0
         );
-        // SAFETY: Each descriptor is valid and receives one owner.
         let (master, slave) = unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
-        // SAFETY: F_SETFD accepts FD_CLOEXEC for these valid descriptors.
         for fd in [master.as_raw_fd(), slave.as_raw_fd()] {
             assert_ne!(
                 unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) },
@@ -95,7 +91,6 @@ impl Session {
         }
     }
 
-    /// Wait for `marker` and return the output before it.
     fn expect(&mut self, marker: &str) -> Vec<u8> {
         let deadline = Instant::now() + Duration::from_secs(15);
         let mut output = std::mem::take(&mut self.unread);
@@ -108,7 +103,6 @@ impl Session {
                 events: libc::POLLIN,
                 revents: 0,
             };
-            // SAFETY: poll receives one valid pollfd and a bounded timeout.
             let ready = unsafe { libc::poll(&mut fd, 1, 100) };
             if ready > 0 {
                 let mut buffer = [0; 4096];
@@ -126,8 +120,6 @@ impl Session {
         panic!("missing {marker}: {}", String::from_utf8_lossy(&output));
     }
 
-    /// Whether `output` holds `marker`. What follows it is kept for later,
-    /// and `output` keeps what precedes it.
     fn consume(&mut self, output: &mut Vec<u8>, marker: &str) -> bool {
         let Some(at) = output
             .windows(marker.len())
@@ -169,8 +161,6 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         drop(self.master.take());
-        // SAFETY: The test process owns this separate process group. Also stop
-        // any command left in the group if an assertion fails.
         unsafe {
             libc::kill(-(self.child.id() as libc::pid_t), libc::SIGKILL);
         }
@@ -224,7 +214,6 @@ fn terminal_plugin_command() {
     let Ok(case) = std::env::var(CASE_ENV) else {
         return;
     };
-    // Check the dispositions after exec, before the parent can send a signal.
     for signal in [libc::SIGINT, libc::SIGQUIT] {
         assert_eq!(signal_action(signal).unwrap().sa_sigaction, libc::SIG_DFL);
     }
@@ -312,7 +301,6 @@ async fn terminal_plugin_child() {
                 | libc::SA_ONSTACK;
             assert_eq!(restored.sa_flags & flags, previous.sa_flags & flags);
             for member in [libc::SIGINT, libc::SIGQUIT] {
-                // SAFETY: Both masks came from successful sigaction queries.
                 unsafe {
                     assert_eq!(
                         libc::sigismember(&restored.sa_mask, member),
@@ -383,13 +371,8 @@ async fn stderr_drain_stops_for_idle_or_continuously_writing_descendants() {
     assert_eq!(tail.len(), ERROR_LIMIT);
 }
 
-/// The exec plugin the auth test runs: it prompts on the terminal like the
-/// AWS CLI does for an MFA code, and caches the code it accepts.
 const AUTH_PLUGIN: &str = r#"printf "Enter MFA code: " >/dev/tty; read code </dev/tty || exit 1; [ "$code" = 123456 ] || { echo "wrong code" >&2; exit 1; }; printf "%s" "$code" > "$CACHE"; printf "{\"apiVersion\":\"client.authentication.k8s.io/v1beta1\",\"kind\":\"ExecCredential\",\"status\":{\"token\":\"t\"}}""#;
 
-/// Accepting the offer a watch error makes suspends the TUI, runs the exec
-/// plugin on the real terminal where it reads the code, and restores the TUI
-/// whether the plugin succeeds, rejects the code, or is interrupted.
 #[test]
 fn exec_auth_runs_the_plugin_on_the_terminal_and_restores_the_tui() {
     for case in ["ok", "wrong", "interrupt"] {
@@ -502,19 +485,12 @@ async fn exec_auth_child() {
     println!("ALL_DONE");
 }
 
-/// Whether the terminal on stdin echoes and reads lines, as a shell leaves it.
 fn cooked() -> bool {
-    // SAFETY: tcgetattr writes the settings of the valid stdin descriptor.
     let mut settings: libc::termios = unsafe { std::mem::zeroed() };
     assert_eq!(unsafe { libc::tcgetattr(0, &mut settings) }, 0);
     settings.c_lflag & (libc::ICANON | libc::ECHO) == (libc::ICANON | libc::ECHO)
 }
 
-/// A bound `suspend` key releases the terminal and stops the TUI so the
-/// shell's job control sees it stop; `fg` brings the TUI back with its
-/// terminal modes, with and without mouse capture. The second stop is resumed
-/// with `bg` first: the TUI leaves the shell's terminal alone until `fg`, also
-/// when its stdout is not the terminal.
 #[test]
 fn job_control_suspend_stops_and_resumes_the_tui() {
     for case in ["tty", "redirected"] {
@@ -554,14 +530,14 @@ fn job_control_suspend_stops_and_resumes_the_tui() {
     }
 }
 
-/// A minimal job-control shell: it runs the TUI as the foreground job in its
-/// own process group, and on a stop takes the terminal back and checks it.
-/// It resumes the first stop the way `fg` does. It resumes the second with
-/// `bg`, checks that the job keeps running without taking the terminal, then
-/// hands it the terminal without a `SIGCONT`, as bash's `fg` does for a running
-/// job. The TUI cannot be the session leader the harness starts: that group
-/// has no parent in the session, and the kernel discards `SIGTSTP` sent to such
-/// an orphaned group. The `redirected` case sends the TUI's stdout elsewhere.
+// A minimal job-control shell: it runs the TUI as the foreground job in its
+// own process group, and on a stop takes the terminal back and checks it.
+// It resumes the first stop the way `fg` does. It resumes the second with
+// `bg`, checks that the job keeps running without taking the terminal, then
+// hands it the terminal without a `SIGCONT`, as bash's `fg` does for a running
+// job. The TUI cannot be the session leader the harness starts: that group
+// has no parent in the session, and the kernel discards `SIGTSTP` sent to such
+// an orphaned group. The `redirected` case sends the TUI's stdout elsewhere.
 #[test]
 fn job_control_shell() {
     let Ok(case) = std::env::var(CASE_ENV) else {
@@ -577,7 +553,6 @@ fn job_control_shell() {
     if case == "redirected" {
         command.stdout(Stdio::null());
     }
-    // SAFETY: The child only calls signal-safe functions before exec.
     unsafe {
         command.pre_exec(|| {
             libc::signal(libc::SIGTTOU, libc::SIG_DFL);
@@ -597,7 +572,6 @@ fn job_control_shell() {
     let mut stops = 0;
     loop {
         let mut status = 0;
-        // SAFETY: waitpid writes the status of this shell's own child.
         assert_eq!(
             unsafe { libc::waitpid(job, &mut status, libc::WUNTRACED) },
             job
@@ -605,20 +579,17 @@ fn job_control_shell() {
         if libc::WIFSTOPPED(status) {
             assert_eq!(libc::WSTOPSIG(status), libc::SIGTSTP);
             stops += 1;
-            // SAFETY: These calls take plain integers for this session.
             unsafe { assert_eq!(libc::tcsetpgrp(0, libc::getpgrp()), 0) };
             assert!(cooked(), "the stopped TUI kept the terminal in raw mode");
             println!("JOB_STOPPED");
             io::stdout().flush().unwrap();
             if stops == 1 {
-                // SAFETY: As above; SIGCONT resumes the stopped job's group.
                 unsafe {
                     assert_eq!(libc::tcsetpgrp(0, job), 0);
                     assert_eq!(libc::kill(-job, libc::SIGCONT), 0);
                 }
                 continue;
             }
-            // SAFETY: As above.
             unsafe { assert_eq!(libc::kill(-job, libc::SIGCONT), 0) };
             std::thread::sleep(Duration::from_millis(500));
             // SAFETY: A background job that touches the terminal stops with
@@ -629,11 +600,9 @@ fn job_control_shell() {
                 "the background job stopped or exited: {status}"
             );
             assert!(cooked(), "the background job changed the terminal");
-            // SAFETY: Plain integers for this session.
             unsafe { assert_eq!(libc::tcgetpgrp(0), libc::getpgrp()) };
             println!("JOB_BACKGROUND");
             io::stdout().flush().unwrap();
-            // SAFETY: As above.
             unsafe { assert_eq!(libc::tcsetpgrp(0, job), 0) };
             continue;
         }
@@ -643,7 +612,6 @@ fn job_control_shell() {
         );
         break;
     }
-    // SAFETY: Take the terminal back from the finished job.
     unsafe { assert_eq!(libc::tcsetpgrp(0, libc::getpgrp()), 0) };
     assert_eq!(stops, 2);
     println!("ALL_DONE");
@@ -654,7 +622,6 @@ async fn job_control_child() {
     if std::env::var(CASE_ENV).is_err() {
         return;
     }
-    // Markers go to stderr, which stays on the terminal when stdout does not.
     let (tx, _rx) = tokio::sync::mpsc::channel(32);
     let mut app = App::new(Cluster::fake(), tx);
     let config: crate::config::Config =
@@ -710,7 +677,6 @@ const SIGINT_CHILD: &str = "terminal::tests::external_sigint_child";
 fn external_sigint_resolves_termination() {
     let mut session = Session::start_test(SIGINT_CHILD, "sigint", &[]);
     session.expect("WAITING_SIGINT");
-    // SAFETY: Send SIGINT only to this test's isolated child process.
     assert_eq!(
         unsafe { libc::kill(session.child.id() as libc::pid_t, libc::SIGINT) },
         0
@@ -762,7 +728,6 @@ fn stop_terminated_in_background_shell() {
     command
         .args(["--exact", STOP_TERM_CHILD, "--nocapture"])
         .env(CASE_ENV, "stop-term");
-    // SAFETY: Only async-signal-safe calls before exec.
     unsafe {
         command.pre_exec(|| {
             libc::signal(libc::SIGTTOU, libc::SIG_DFL);
@@ -773,19 +738,16 @@ fn stop_terminated_in_background_shell() {
         });
     }
     let job = command.spawn().unwrap().id() as libc::pid_t;
-    // SAFETY: Plain integers for this isolated session.
     unsafe {
         libc::setpgid(job, job);
         assert_eq!(libc::tcsetpgrp(0, job), 0);
     }
     let mut status = 0;
-    // SAFETY: Reap stop status of our own child.
     assert_eq!(
         unsafe { libc::waitpid(job, &mut status, libc::WUNTRACED) },
         job
     );
     assert!(libc::WIFSTOPPED(status) && libc::WSTOPSIG(status) == libc::SIGTSTP);
-    // SAFETY: Take back the terminal, resume job in background, then SIGTERM it.
     unsafe {
         assert_eq!(libc::tcsetpgrp(0, libc::getpgrp()), 0);
         assert_eq!(libc::kill(-job, libc::SIGCONT), 0);
@@ -794,7 +756,6 @@ fn stop_terminated_in_background_shell() {
     println!("JOB_STOPPED");
     io::stdout().flush().unwrap();
     std::thread::sleep(Duration::from_millis(100));
-    // SAFETY: Send SIGTERM to the backgrounded job.
     unsafe {
         assert_eq!(libc::kill(job, libc::SIGTERM), 0);
     }
@@ -834,9 +795,6 @@ async fn stop_terminated_in_background_child() {
 
 const EVENTSTREAM_CHILD: &str = "terminal::tests::eventstream_drop_child";
 
-/// Dropping `EventStream` while its background reader is actively polling the
-/// TTY prevents it from stealing keystrokes typed to a suspended child, and
-/// recreating it after `suspend_and_run` restores TUI input.
 #[test]
 fn dropping_eventstream_before_suspend_prevents_keystroke_stealing() {
     let mut session = Session::start_test(EVENTSTREAM_CHILD, "eventstream", &[]);
@@ -871,12 +829,9 @@ async fn eventstream_drop_child() {
         _ = rx.recv() => {}
     }
     wake.await.unwrap();
-    // Drop `EventStream` and synchronize with crossterm's reader lock before
-    // suspending for the interactive child.
     stop_event_stream(&mut reader);
 
     let exe = std::env::current_exe().unwrap();
-    // `terminal_plugin_command` reads `"done\n"` from stdin when CASE_ENV == "exit".
     let argv = [
         "sh".to_string(),
         "-c".to_string(),
@@ -890,7 +845,6 @@ async fn eventstream_drop_child() {
         .await
         .unwrap();
 
-    // Recreate `EventStream` and confirm TUI key input works again.
     let mut reader = crossterm::event::EventStream::new();
     println!("TUI_RESUMED");
     io::stdout().flush().unwrap();

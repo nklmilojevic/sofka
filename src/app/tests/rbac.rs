@@ -553,7 +553,6 @@ async fn namespaced_binding_keeps_role_scope_and_does_not_grant_urls() {
     app.handle_key(press(KeyCode::Char('t'))).unwrap();
     assert!(output(&app).contains("Not granted by this namespaced binding."));
 
-    // A group discovery skipped may serve a namespaced `nodes`.
     app.cluster.discovery_warnings = vec!["API discovery could not read broken.io/v1".into()];
     app.handle_key(press(KeyCode::Char('t'))).unwrap();
     let text = output(&app);

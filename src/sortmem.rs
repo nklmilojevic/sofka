@@ -1,13 +1,3 @@
-//! Remembered sort choices, persisted across restarts.
-//!
-//! Picking a sort column (`S`, a header click) or flipping direction (`I`)
-//! records the choice per resource kind in `<state-dir>/sort.toml`, so the
-//! next visit to that kind — in this session or the next — comes back sorted
-//! the same way. Picking the pinned default ordering forgets the entry. Like
-//! fleet marks, this is deliberately a separate state file: sofka never
-//! rewrites the user's config, and a `[views] sort` there stays the
-//! hand-edited fallback these choices overlay.
-
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -15,15 +5,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 
-/// Per-kind sort memory. Keys are the kind plural (or a synthetic view name
-/// like `helm`); values are `HEADER` or `HEADER:desc`, the same spec format
-/// bookmarks use, so the file stays hand-editable.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SortMemory {
     pub kinds: BTreeMap<String, String>,
     #[serde(skip)]
-    // Each edit has its own completion flag, shared with queued snapshots.
     dirty: BTreeMap<String, Arc<AtomicBool>>,
 }
 
@@ -34,14 +20,10 @@ impl PartialEq for SortMemory {
 }
 
 impl SortMemory {
-    /// Where remembered sorts live: `<state-dir>/sort.toml`.
     pub fn default_path() -> PathBuf {
         crate::diagnostics::state_dir().join("sort.toml")
     }
 
-    /// Read and parse `path`. A missing file is empty state; any other read or
-    /// parse error is returned so [`Self::save`] never overwrites an unreadable
-    /// or hand-mangled file with an empty map.
     fn try_load(path: &Path) -> Result<Self, String> {
         match std::fs::read_to_string(path) {
             Ok(text) => {
@@ -52,16 +34,10 @@ impl SortMemory {
         }
     }
 
-    /// Load persisted sorts. A missing or unparsable file is an empty set —
-    /// startup must not fail over hand-mangled state.
     pub fn load(path: &Path) -> Self {
         Self::try_load(path).unwrap_or_default()
     }
 
-    /// Merge changed keys into the current file and replace it atomically.
-    /// Simultaneous saves from separate processes can still lose changes
-    /// between the read and the write. The file is always complete, and a
-    /// corrupted or unreadable existing file is never silently wiped.
     pub fn save(&self, path: &Path) -> Result<(), String> {
         let mut merged = Self::try_load(path)?;
         merged.merge_pending(self);
@@ -73,7 +49,6 @@ impl SortMemory {
         Ok(())
     }
 
-    /// Apply newer pending changes without losing earlier pending keys.
     pub(crate) fn merge_pending(&mut self, newer: &Self) {
         for (key, saved) in &newer.dirty {
             if saved.load(Ordering::Relaxed) {
@@ -87,13 +62,11 @@ impl SortMemory {
         }
     }
 
-    /// Copy pending changes. Keep each edit until its write succeeds.
     pub fn snapshot(&mut self) -> Self {
         self.dirty.retain(|_, saved| !saved.load(Ordering::Relaxed));
         self.clone()
     }
 
-    /// Remember `header` (+ direction) for `kind`.
     pub fn set(&mut self, kind: &str, header: &str, desc: bool) {
         let spec = if desc {
             format!("{header}:desc")
@@ -105,8 +78,6 @@ impl SortMemory {
             .insert(kind.to_string(), Arc::new(AtomicBool::new(false)));
     }
 
-    /// Record an explicit removal, even if the local entry is absent.
-    /// Returns whether a local entry existed.
     pub fn clear(&mut self, kind: &str) -> bool {
         let removed = self.kinds.remove(kind).is_some();
         self.dirty
@@ -114,9 +85,6 @@ impl SortMemory {
         removed
     }
 
-    /// The remembered `(HEADER, desc)` for `kind`, if any. Parses the same
-    /// `COLUMN[:asc|:desc]` spec bookmarks accept, uppercased to match
-    /// display headers.
     pub fn get(&self, kind: &str) -> Option<(String, bool)> {
         let spec = self.kinds.get(kind)?;
         let (name, desc) = match spec.rsplit_once(':') {

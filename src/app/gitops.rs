@@ -2,15 +2,9 @@ use super::*;
 
 use crate::gitops::{self, FluxRef, Node};
 
-/// Flux kinds resolved up front so the off-thread gather can map a
-/// `sourceRef.kind` / `dependsOn` to an API resource without the cluster
-/// registry (which isn't available in the spawned task).
 type FluxKinds = HashMap<String, (ApiResource, bool, String)>;
 
 impl App {
-    /// Open the GitOps view for the selection: its Flux owner, source, the
-    /// dependsOn chain, and reconciliation state. Gathered off-thread; the
-    /// findings arrive as [`Msg::Gitops`].
     pub(super) fn open_gitops(&mut self) {
         if self.kind.is_none() {
             self.flash_warn("select a resource first");
@@ -36,7 +30,6 @@ impl App {
         self.spawn_gitops();
     }
 
-    /// `r` in the GitOps view — re-gather for the same object.
     pub(super) fn refresh_gitops(&mut self) {
         if self.gitops_source.is_some() {
             self.spawn_gitops();
@@ -91,7 +84,6 @@ impl App {
         tokio::spawn(async move {
             let gathered: Result<_, String> = async {
                 let obj = report_source(&client, &kind.ar, kind.namespaced, &obj).await?;
-                // Use the label reference first. Flux resources can have an owner too.
                 let selection_ref = FluxRef {
                     kind: kind.ar.kind.clone(),
                     name,
@@ -101,8 +93,6 @@ impl App {
                     gitops::is_owner_plural(&group, &plural).then(|| selection_ref.clone())
                 });
                 let self_is_owner = owner_ref.as_ref() == Some(&selection_ref);
-                // A Terraform reconciles from its own source and dependencies
-                // even when a Kustomization applied it.
                 let reconciler = (is_terraform && !self_is_owner).then(|| Node {
                     reference: selection_ref.clone(),
                     plural: plural.clone(),
@@ -110,9 +100,6 @@ impl App {
                 });
 
                 let mut warn = None;
-                // Owner: the selection itself, or fetched from its label
-                // reference. Its API resource also resolves its dependencies,
-                // which are objects of the same kind.
                 let owner_kind = owner_ref.as_ref().and_then(|r| {
                     if self_is_owner {
                         Some((kind.ar.clone(), kind.namespaced, plural.clone()))
@@ -140,7 +127,6 @@ impl App {
                     }
                 };
 
-                // Source + dependencies, read from the reconciling object.
                 let mut source = None;
                 let mut deps = Vec::new();
                 if let Some(owner_obj) = reconciler
@@ -184,8 +170,6 @@ impl App {
                     deps,
                     reconciler,
                 };
-                // The providers of the selected ResourceSet, or of the
-                // ResourceSet that applied the selection.
                 let providers = if is_resourceset {
                     Some(&obj)
                 } else {
@@ -219,9 +203,6 @@ impl App {
         });
     }
 
-    /// Resolve the Flux kinds the chain can reference (owner, sources,
-    /// dependencies) into API resources, keyed by both lowercased kind and
-    /// plural so a `sourceRef.kind` or plural both look up.
     fn flux_kind_map(&self) -> FluxKinds {
         let mut m = FluxKinds::new();
         for k in [
@@ -240,9 +221,6 @@ impl App {
                 m.insert(plural, entry);
             }
         }
-        // flux-operator and tofu-controller plurals are generic enough that
-        // another group may hold the bare key, so resolve them in their group
-        // and jump by the group-qualified plural.
         for (k, group) in [
             ("ResourceSet", FLUX_OPERATOR_GROUP),
             ("FluxInstance", FLUX_OPERATOR_GROUP),
@@ -291,7 +269,6 @@ impl App {
             (Some(Action::Last), _) if len > 0 => self.gitops_state.select(Some(len - 1)),
             (Some(Action::Refresh), _) => self.refresh_gitops(),
             (Some(Action::Wrap), _) => self.toggle_findings_wrap(),
-            // Jump to the resource behind the selected chain node.
             (Some(Action::Accept), _) => {
                 let target = self
                     .gitops_state
@@ -311,10 +288,6 @@ impl App {
     }
 }
 
-/// Fetch one Flux object by reference, returning its resolved plural (empty if
-/// the kind is unknown to the cluster) and the object (`None` if not found).
-/// A read *failure* (a 403, a timeout) is recorded in `warn` — folding it into
-/// `None` would make the chain view assert the object doesn't exist.
 async fn fetch_flux(
     client: &Client,
     flux: &FluxKinds,
@@ -327,8 +300,6 @@ async fn fetch_flux(
     fetch_resolved(client, resolved, r, warn).await
 }
 
-/// Fetch one Flux object by reference through an already resolved API
-/// resource, as [`fetch_flux`] does.
 async fn fetch_resolved(
     client: &Client,
     (ar, namespaced, plural): &(ApiResource, bool, String),

@@ -1,5 +1,3 @@
-//! Table list and watch requests for the active generic resource view.
-
 use std::collections::HashSet;
 use std::time::Duration;
 
@@ -22,6 +20,12 @@ const ACCEPT_METADATA: &str =
 const RETRY_INTERVAL: Duration = Duration::from_secs(5);
 const REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TableWatchOutcome {
+    StreamEnded,
+    NotATable,
+}
 
 struct Feed {
     client: Client,
@@ -55,7 +59,6 @@ pub(super) fn spawn(
 }
 
 fn table_request(mut request: http::Request<Vec<u8>>) -> Result<http::Request<Vec<u8>>> {
-    // Full objects continue to arrive through the resource watch.
     let uri = format!("{}&includeObject=Metadata", request.uri());
     *request.uri_mut() = uri.parse()?;
     request
@@ -105,9 +108,6 @@ impl Feed {
         match result {
             Err(kube::Error::Api(status)) if status.code == 406 => {
                 ensure!(!mid_pagination, "Table response changed during pagination");
-                // Confirm the resource is readable without downloading 500 full
-                // objects: probe with limit=1 and prefer
-                // PartialObjectMetadataList before plain JSON.
                 let mut probe = self.params.clone();
                 probe.limit = Some(1);
                 probe.continue_token = None;
@@ -192,8 +192,7 @@ impl Feed {
         }
     }
 
-    /// Return false when this endpoint sends ordinary objects instead of Tables.
-    async fn watch(&self, version: &str, mut columns: Vec<Column>) -> Result<bool> {
+    async fn watch(&self, version: &str, mut columns: Vec<Column>) -> Result<TableWatchOutcome> {
         let params = WatchParams {
             label_selector: self.params.label_selector.clone(),
             field_selector: self.params.field_selector.clone(),
@@ -214,7 +213,7 @@ impl Feed {
                     value["metadata"].is_object(),
                     "invalid JSON fallback from Table watch"
                 );
-                return Ok(false);
+                return Ok(TableWatchOutcome::NotATable);
             }
             let table = Table::decode(value, &columns)?;
             columns.clone_from(&table.columns);
@@ -225,7 +224,7 @@ impl Feed {
             })
             .await?;
         }
-        Ok(true)
+        Ok(TableWatchOutcome::StreamEnded)
     }
 
     async fn run(self, retry_interval: Duration, refresh_interval: Duration) {
@@ -249,10 +248,10 @@ impl Feed {
                     // watch instead of streaming incremental updates.
                     if watch_supported && !version.is_empty() && version != "0" {
                         match timeout(refresh_interval, self.watch(&version, columns)).await {
-                            Ok(Ok(true)) => {
+                            Ok(Ok(TableWatchOutcome::StreamEnded)) => {
                                 last_error = None;
                             }
-                            Ok(Ok(false)) => {
+                            Ok(Ok(TableWatchOutcome::NotATable)) => {
                                 watch_supported = false;
                                 last_error = None;
                                 wait = refresh_interval;

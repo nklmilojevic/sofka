@@ -3,9 +3,6 @@ use super::*;
 use crate::rollout::{self, Workload};
 
 impl App {
-    /// Open the rollout history of the selected Deployment, StatefulSet, or
-    /// DaemonSet (`kubectl rollout history`): one row per ReplicaSet or
-    /// ControllerRevision it owns, newest first.
     pub(super) fn open_rollout_history(&mut self) {
         let Some(workload) = Workload::from_plural(&self.kind_plural) else {
             self.flash_warn("rollout history applies to deployments, statefulsets, and daemonsets");
@@ -34,8 +31,6 @@ impl App {
         });
         self.rollout_managed = gitops_managed_by(&obj);
         self.scope_label = Some(format!("{}/{name}", workload.short()));
-        // A workload filter (`-f metadata.name=web`, a workload-only label)
-        // would hide revisions, or make an older one look current.
         self.filter.clear();
         self.reset_sort();
         self.table_state.select(Some(0));
@@ -51,10 +46,6 @@ impl App {
         self.invalidate_rows();
     }
 
-    /// Whether `o` belongs in the table under the current owner scope. Rollout
-    /// history only takes revisions whose owner reference carries the
-    /// workload's UID: an orphaned ReplicaSet left by an earlier workload of
-    /// the same name is not part of this one's history.
     pub(super) fn in_owner_scope(&self, o: &DynamicObject) -> bool {
         match &self.owner {
             None => true,
@@ -63,8 +54,6 @@ impl App {
         }
     }
 
-    /// The highest revision of the workload whose history is open. Computed
-    /// once per store change: every row's STATUS asks for it.
     pub(super) fn rollout_current(&self) -> Option<i64> {
         let key = (self.generation, self.store.version());
         if let Some((generation, version, current)) = self.rollout_current_cache.get()
@@ -83,10 +72,6 @@ impl App {
         current
     }
 
-    /// Refuse a direct change to a revision object. Deleting or editing a
-    /// ReplicaSet or ControllerRevision from the history view would destroy
-    /// or rewrite history, and guardrails written for those kinds would not
-    /// match the history view's plural.
     pub(super) fn deny_revision_mutation(&mut self) -> bool {
         if self.kind_plural != rollout::VIEW {
             return false;
@@ -95,10 +80,10 @@ impl App {
         true
     }
 
-    /// Enter on a revision: what rolling back to it would change, as a diff of
-    /// the live workload's pod template against this revision's. The live
-    /// template is read rather than taken from the newest revision, which
-    /// lags behind a paused Deployment's edits or a rollout just started.
+    // Enter on a revision: what rolling back to it would change, as a diff of
+    // the live workload's pod template against this revision's. The live
+    // template is read rather than taken from the newest revision, which
+    // lags behind a paused Deployment's edits or a rollout just started.
     pub(super) fn open_rollout_diff(&mut self, obj: &DynamicObject) {
         let Some(owner) = self.owner.clone() else {
             return;
@@ -158,8 +143,6 @@ impl App {
         });
     }
 
-    /// `r` on a revision: roll the workload back to it after confirmation
-    /// (`kubectl rollout undo --to-revision`). Never bulk, like Helm rollback.
     pub(super) fn request_rollout_undo(&mut self) {
         if self.deny_readonly() {
             return;
@@ -205,7 +188,7 @@ impl App {
             Some(warning) => format!("{warning} {question}"),
             None => question,
         };
-        self.begin_guarded(
+        self.begin_guarded_with(
             ConfirmAction::RolloutUndo {
                 kind,
                 workload,
@@ -217,20 +200,14 @@ impl App {
             label,
             level,
             name,
+            guardrails::GuardPromptOptions {
+                prompt_prefix: warning,
+                prompt_separator: " ",
+                ..Default::default()
+            },
         );
-        // A typed guardrail confirmation shows its own prompt, not the label.
-        if self.mode == Mode::Prompt
-            && let Some(warning) = warning
-        {
-            self.prompt_label = format!("{warning} {}", self.prompt_label);
-        }
     }
 
-    /// Patch the workload with the revision's template. The workload is read
-    /// first, so a paused Deployment, a template that already matches, or a
-    /// workload recreated since its history was opened is reported instead of
-    /// patched. The patch carries the read's resourceVersion, so a change in
-    /// between fails as a conflict.
     pub(super) fn do_rollout_undo(
         &mut self,
         kind: Kind,

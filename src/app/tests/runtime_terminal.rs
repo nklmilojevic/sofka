@@ -235,7 +235,6 @@ async fn osc52_fallback_queues_for_main_loop_and_enforces_size_cap_via_handle_ke
         );
         assert_eq!(app.take_osc52(), None, "sequence is drained once");
 
-        // Oversized payload is refused cleanly without queuing an OSC 52 write.
         app.detail = Scrollable {
             lines: vec!["x".repeat(OSC52_MAX_BYTES + 1)].into(),
             ..Default::default()
@@ -434,11 +433,10 @@ async fn log_link_key_opens_documented_templates_encoded_through_handle_key() {
 
     for (template, expected) in cases {
         let (mut app, _rx) = test_app();
-        app.log_link = Some(crate::providers::LogLink::Template {
+        app.log_backend = LogBackendState::Link(crate::providers::LogLink::Template {
             url: template.into(),
             lookback: "1h".into(),
         });
-        app.log_provider_configured = true;
         app.switch_kind("pods");
         apply(
             &mut app,
@@ -470,11 +468,10 @@ async fn log_link_key_rejects_unsafe_urls_through_handle_key() {
         "https://logs.example.com/\x1b[31m?pod={pod}",
     ] {
         let (mut app, _rx) = test_app();
-        app.log_link = Some(crate::providers::LogLink::Template {
+        app.log_backend = LogBackendState::Link(crate::providers::LogLink::Template {
             url: template.into(),
             lookback: "1h".into(),
         });
-        app.log_provider_configured = true;
         app.switch_kind("pods");
         apply(
             &mut app,
@@ -513,8 +510,6 @@ async fn decoded_secret_edit_refuses_symlink_swap_through_handle_key() {
     app.handle_key(press(KeyCode::Char('x'))).unwrap();
     assert_eq!(app.mode, Mode::Detail);
 
-    // Deliver the fresh Secret returned by `e` (SecretEditFetch) directly,
-    // after triggering `e` via handle_key.
     app.handle_key(press(KeyCode::Char('e'))).unwrap();
     let _ = rx.try_recv();
     let fresh: DynamicObject = serde_json::from_value(secret).unwrap();

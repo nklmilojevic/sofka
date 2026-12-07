@@ -1,6 +1,3 @@
-//! Kubernetes connectivity: client bootstrap, resource discovery, alias
-//! resolution, and async watch streams that feed the in-memory store.
-
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -29,6 +26,7 @@ use crate::store::{Msg, WatchFailure, row_key};
 pub mod completion;
 mod discovery;
 pub(crate) mod kubeconfig;
+pub use kubeconfig::DEFAULT_CONTEXT;
 pub mod portforward;
 mod proxy;
 mod table;
@@ -43,12 +41,9 @@ pub(crate) async fn build_client(
         .map(|built| built.client)
 }
 
-/// A client and the certificate an exec plugin issued for it.
 pub struct ExecClient {
     pub client: Client,
-    /// DER leaf of the exec-issued certificate. Two clients carry the same
-    /// identity only when these match; expiry alone cannot tell.
-    certificate: Option<Vec<u8>>,
+    leaf_cert_der: Option<Vec<u8>>,
 }
 
 #[cfg(test)]
@@ -56,19 +51,19 @@ impl ExecClient {
     pub fn new(client: Client, certificate: &[u8]) -> Self {
         Self {
             client,
-            certificate: Some(certificate.to_vec()),
+            leaf_cert_der: Some(certificate.to_vec()),
         }
     }
 
     pub fn token(client: Client) -> Self {
         Self {
             client,
-            certificate: None,
+            leaf_cert_der: None,
         }
     }
 
     pub fn has_certificate(&self) -> bool {
-        self.certificate.is_some()
+        self.leaf_cert_der.is_some()
     }
 }
 
@@ -83,11 +78,10 @@ pub(crate) async fn build_exec_client(
         .filter(|token| !token.expose_secret().is_empty());
     let mut command = String::new();
     if let Some(exec) = &mut config.auth_info.exec {
-        // Authentication commands must not read from or write to the TUI terminal.
         exec.interactive_mode = Some(kube::config::ExecInteractiveMode::Never);
         command = exec_command_line(exec);
     }
-    let (builder, certificate) = crate::legacy_tls::client_builder_with_certificate(
+    let (builder, leaf_cert_der) = crate::legacy_tls::client_builder_with_certificate(
         config,
         allow_v1_client_cert,
         no_tls_resumption,
@@ -128,16 +122,12 @@ pub(crate) async fn build_exec_client(
         .build();
     Ok(ExecClient {
         client,
-        certificate,
+        leaf_cert_der,
     })
 }
 
-/// An exec auth plugin stopped because it wanted terminal input, such as an
-/// MFA code. sofka runs plugins without a terminal, so the user has to run the
-/// command themselves.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecNeedsInput {
-    /// The plugin command line as the kubeconfig spells it.
     pub command: String,
     mfa: bool,
 }
@@ -247,8 +237,8 @@ fn exec_auth_failure(
     None
 }
 
-/// The plugin that needs terminal input somewhere in `error`'s source chain.
-/// Also looks inside `io::Error`s, whose `source` skips the error they wrap.
+// The plugin that needs terminal input somewhere in `error`'s source chain.
+// Also looks inside `io::Error`s, whose `source` skips the error they wrap.
 pub fn exec_needs_input<'a>(
     error: &'a (dyn std::error::Error + 'static),
 ) -> Option<&'a ExecNeedsInput> {
@@ -279,20 +269,21 @@ fn is_shell_identifier(name: &str) -> bool {
         && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-/// The exec plugin's command line, for telling the user what to run. The
-/// kubeconfig's `env` entries come first as assignments, since they can pick
-/// the profile the command runs with. This text ends up on screen and in the
-/// log, so the word after a credential-named flag is always redacted (it may
-/// look like a flag), as are credential-named variables, and every other word
-/// goes through [`crate::redact::credentials`] for URL passwords and inline
-/// tokens before it is quoted, so the line stays runnable.
 fn exec_command_line(exec: &kube::config::ExecConfig) -> String {
+    let mut words = format_exec_env(exec.env.as_deref().unwrap_or_default());
+    words.extend(
+        exec.command
+            .as_deref()
+            .map(|command| shell_quote_arg(&crate::redact::credentials(command))),
+    );
+    words.extend(redact_exec_args(exec.args.as_deref().unwrap_or_default()));
+    words.join(" ")
+}
+
+fn format_exec_env(env: &[HashMap<String, String>]) -> Vec<String> {
     let redacted = crate::redact::REDACTED;
-    let mut words = Vec::new();
-    let env_entries: Vec<(&str, &str)> = exec
-        .env
+    let env_entries: Vec<(&str, &str)> = env
         .iter()
-        .flatten()
         .filter_map(|var| {
             let name = var.get("name")?.as_str();
             let value = var.get("value")?.as_str();
@@ -302,10 +293,11 @@ fn exec_command_line(exec: &kube::config::ExecConfig) -> String {
             Some((name, value))
         })
         .collect();
-    let needs_env_prefix = env_entries
+    let mut words = Vec::new();
+    if env_entries
         .iter()
-        .any(|(name, _)| !is_shell_identifier(name));
-    if needs_env_prefix {
+        .any(|(name, _)| !is_shell_identifier(name))
+    {
         words.push("env".into());
         words.push("--".into());
     }
@@ -314,44 +306,45 @@ fn exec_command_line(exec: &kube::config::ExecConfig) -> String {
             words.push(if crate::redact::is_credential_key(name) {
                 format!("{name}={redacted}")
             } else {
-                format!("{name}={}", shell_word(&crate::redact::credentials(value)))
+                format!(
+                    "{name}={}",
+                    shell_quote_arg(&crate::redact::credentials(value))
+                )
             });
         } else if crate::redact::is_credential_key(name) {
-            words.push(shell_word(&format!("{name}={redacted}")));
+            words.push(shell_quote_arg(&format!("{name}={redacted}")));
         } else {
-            words.push(shell_word(&format!(
+            words.push(shell_quote_arg(&format!(
                 "{name}={}",
                 crate::redact::credentials(value)
             )));
         }
     }
-    words.extend(
-        exec.command
-            .as_deref()
-            .map(|command| shell_word(&crate::redact::credentials(command))),
-    );
+    words
+}
+
+fn redact_exec_args(args: &[String]) -> Vec<String> {
+    let redacted = crate::redact::REDACTED;
+    let mut words = Vec::with_capacity(args.len());
     let mut secret_next = false;
-    for arg in exec.args.iter().flatten() {
+    for arg in args {
         if secret_next {
             words.push(redacted.into());
-            // A credential flag immediately following another credential flag
-            // (e.g. a boolean `--use-token` followed by `--password secret`)
-            // still carries a secret in the next word when it lacks `=`.
             secret_next =
                 arg.starts_with('-') && crate::redact::is_credential_key(arg) && !arg.contains('=');
         } else if !arg.starts_with('-') || !crate::redact::is_credential_key(arg) {
-            words.push(shell_word(&crate::redact::credentials(arg)));
+            words.push(shell_quote_arg(&crate::redact::credentials(arg)));
         } else if let Some((flag, _)) = arg.split_once('=') {
-            words.push(format!("{}={redacted}", shell_word(flag)));
+            words.push(format!("{}={redacted}", shell_quote_arg(flag)));
         } else {
-            words.push(shell_word(arg));
+            words.push(shell_quote_arg(arg));
             secret_next = true;
         }
     }
-    words.join(" ")
+    words
 }
 
-fn shell_word(word: &str) -> String {
+fn shell_quote_arg(word: &str) -> String {
     let plain = !word.is_empty()
         && word
             .chars()
@@ -363,24 +356,9 @@ fn shell_word(word: &str) -> String {
     }
 }
 
-/// The argument that makes sofka run the rest of its arguments as a detached
-/// exec auth plugin. See [`run_detached`].
 pub const EXEC_DETACHED_ARG: &str = "--exec-detached";
 
-/// Inspect `NO_PROXY` / `no_proxy` without mutating the process environment
-/// and return a warning for each active variable that contains unrecognized
-/// non-empty entries.
 pub fn check_no_proxy_env() -> Vec<String> {
-    proxy::check_env()
-}
-
-/// Non-mutating compatibility wrapper around [`check_no_proxy_env`].
-///
-/// # Safety
-///
-/// Kept `unsafe` for signature compatibility with existing callers; does not
-/// modify the process environment.
-pub unsafe fn sanitize_no_proxy_env() -> Vec<String> {
     proxy::check_env()
 }
 
@@ -393,20 +371,11 @@ pub(crate) fn should_detach_exec_plugins() -> bool {
     DETACH_EXEC_PLUGINS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Keep exec auth plugins in the current process group instead of calling
-/// `setsid()` per plugin. Used by the completion worker, which already runs
-/// inside its own detached session and kills `-pgid` on timeout/exit.
 #[cfg(unix)]
 pub fn keep_exec_plugins_in_process_group() {
     DETACH_EXEC_PLUGINS.store(false, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Retained for startup call-site compatibility; exec auth plugins now detach
-/// directly via Unix `pre_exec(setsid)` without re-execing the sofka binary.
-pub fn detach_exec_plugins(_exe: std::path::PathBuf) {}
-
-/// Run `argv` in a new session with no controlling terminal, replacing this
-/// process. Only returns if the command cannot be started.
 #[cfg(unix)]
 pub fn run_detached(argv: &[std::ffi::OsString]) -> std::io::Error {
     use std::os::unix::process::CommandExt;
@@ -422,11 +391,9 @@ pub fn run_detached(argv: &[std::ffi::OsString]) -> std::io::Error {
     std::process::Command::new(command).args(args).exec()
 }
 
-/// Why a connection could not be made, as the UI needs it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectError {
     pub message: String,
-    /// The exec auth plugin wanted terminal input; see [`ExecNeedsInput`].
     pub needs_input: bool,
 }
 
@@ -460,11 +427,6 @@ impl std::fmt::Display for ConnectError {
     }
 }
 
-/// Run the exec auth plugin of `context` (the current context when `None`)
-/// attached to the terminal, so it can prompt for an MFA code or a login.
-/// Its credential output goes to /dev/null: the plugin is expected to cache what
-/// it obtained, as the AWS CLI does for assumed roles, so the next detached
-/// run succeeds without input. Call only while sofka is not drawing.
 pub async fn authenticate_interactively(context: Option<&str>) -> Result<()> {
     authenticate_interactively_until(context, std::future::pending()).await
 }
@@ -540,8 +502,6 @@ async fn run_exec_interactively(
     Ok(())
 }
 
-/// What a failed watch request ran into, judged from the error's source
-/// chain rather than its text.
 fn watch_failure(error: &watcher::Error) -> WatchFailure {
     if exec_needs_input(error).is_some() {
         return WatchFailure::NeedsInput;
@@ -568,9 +528,6 @@ fn watch_failure(error: &watcher::Error) -> WatchFailure {
     WatchFailure::NoResponse
 }
 
-/// Whether the server refused the client's credentials: an Unauthorized
-/// status, or a TLS alert rejecting the client certificate. An outage or a
-/// forbidden resource is something else, and renewing would not help.
 pub(crate) fn credentials_refused(error: &(dyn std::error::Error + 'static)) -> bool {
     use rustls::AlertDescription as Alert;
     let mut source = Some(error);
@@ -614,12 +571,6 @@ pub(crate) fn credentials_refused(error: &(dyn std::error::Error + 'static)) -> 
     false
 }
 
-/// Times every Kubernetes API request into [`crate::diagnostics`] and, at
-/// `debug`, logs one line per request.
-///
-/// Latency is measured to response *headers*, not to the end of the body: a
-/// watch's body stays open for the life of the view, and a list's decode time
-/// belongs to us rather than to the API server.
 #[derive(Clone, Copy)]
 struct MeterLayer;
 
@@ -640,9 +591,6 @@ impl<S, B> tower::Service<http::Request<kube::client::Body>> for Meter<S>
 where
     S: tower::Service<http::Request<kube::client::Body>, Response = http::Response<B>>,
     S::Error: std::fmt::Display,
-    // kube's default stack is a `BoxService`, whose future is already pinned on
-    // the heap. Requiring `Unpin` inherits that and lets the wrapper project
-    // safely, so metering adds no allocation of its own.
     S::Future: Unpin,
 {
     type Response = S::Response;
@@ -667,8 +615,6 @@ where
     }
 }
 
-/// The in-flight half of [`Meter`]: records the elapsed time once, either when
-/// the response arrives or when its caller cancels the request.
 struct Metered<F> {
     inner: F,
     op: Op,
@@ -695,7 +641,6 @@ where
     type Output = F::Output;
 
     fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
-        // Safe projection: every field is `Unpin`, so `Self` is too.
         let this = self.get_mut();
         let result = match Pin::new(&mut this.inner).poll(cx) {
             Poll::Pending => return Poll::Pending,
@@ -741,24 +686,17 @@ impl<F> Drop for Metered<F> {
     }
 }
 
-/// Outcome of [`Cluster::probe_watch`].
 pub enum WatchProbe {
-    /// The resource is not in this cluster's discovery.
     Unresolved,
     Ran {
-        /// Time until the initial sync and watch headers arrive; `None` on failure.
         synced: Option<Duration>,
-        /// Objects in the initial list.
         objects: usize,
-        /// RBAC refused the watch, so the view would poll with a list
-        /// every [`POLL_INTERVAL`] instead.
         polling: bool,
         errors: usize,
         last_error: Option<String>,
     },
 }
 
-/// A resolvable Kubernetes resource type.
 #[derive(Clone)]
 pub struct Kind {
     pub ar: ApiResource,
@@ -766,7 +704,6 @@ pub struct Kind {
     pub scalable: bool,
 }
 
-/// A discovered API resource with the metadata the `:api-resources` browser shows.
 #[derive(Clone)]
 pub struct DiscoveredResource {
     pub kind: Kind,
@@ -774,8 +711,6 @@ pub struct DiscoveredResource {
     pub listable: bool,
 }
 
-/// An `Api` for `ar` in `namespace`, where `""` means every namespace. A
-/// cluster-scoped resource ignores the namespace.
 pub fn dynamic_api(
     client: Client,
     ar: &ApiResource,
@@ -791,7 +726,6 @@ pub fn dynamic_api(
 }
 
 impl Kind {
-    /// An `Api` for this kind in `namespace`. See [`dynamic_api`].
     pub fn api(&self, client: Client, namespace: &str) -> Api<DynamicObject> {
         dynamic_api(client, &self.ar, self.namespaced, namespace)
     }
@@ -808,11 +742,6 @@ impl Kind {
         }
     }
 
-    /// Whether this kind comes from a custom API group (a CRD or third-party
-    /// aggregated API) rather than one Kubernetes ships with. Custom kinds own
-    /// their name in the command palette even when a built-in command shares
-    /// it (`:snapshots` with a snapshots.* CRD installed); built-in Kubernetes
-    /// API groups don't get that priority.
     pub fn is_custom(&self) -> bool {
         let group = self.ar.group.as_str();
         !group.is_empty()
@@ -824,54 +753,27 @@ impl Kind {
     }
 }
 
-/// Connection + discovery context for a cluster.
 pub struct Cluster {
     pub client: Client,
     pub context: String,
-    /// Kubeconfig cluster name referenced by `context` (empty when unknown,
-    /// e.g. in-cluster). Keys per-cluster config overrides.
     pub cluster_name: String,
     pub cluster_url: String,
-    /// Kubernetes API-server revision (`gitVersion` from `/version`). Empty
-    /// when disconnected or when the optional version request fails.
     pub server_version: String,
     pub default_namespace: String,
-    /// Namespace explicitly set in the kubeconfig context, without a fallback.
     pub context_namespace: Option<String>,
-    /// Context name to pass to `kubectl` shell-outs (`--context`). `None` when
-    /// we connected without a named kubeconfig context (e.g. in-cluster), in
-    /// which case kubectl falls back to its own default.
     cli_context: Option<String>,
-    /// lookup key (alias/plural/kind, lowercased) -> Kind
     registry: HashMap<String, Kind>,
-    /// Previous `registry` value for each active user alias (`None` when the
-    /// alias introduced a new key), so `:reload` can remove deleted aliases
-    /// and restore shadowed built-in/discovered entries.
     user_alias_backups: HashMap<String, Option<Kind>>,
-    /// stable, de-duplicated list of plural names for completion
     pub catalog: Vec<String>,
-    /// discovered resources with short names and list capability
     discovered: Vec<DiscoveredResource>,
-    /// False for the placeholder built by [`Cluster::disconnected`] when the
-    /// current context is unreachable at launch — the app then starts in the
-    /// context picker instead of a resource view.
     pub connected: bool,
-    /// Explicit consent for v1 client certificates, retained for this run.
     pub allow_v1_client_cert: bool,
-    /// Disable TLS session resumption for all clients in this run.
     pub no_tls_resumption: bool,
-    /// Per-API-group support for Kubernetes streaming-list watch startup:
-    /// unknown, supported, or unsupported. Shared by all view watches so one
-    /// aggregated API group rejecting `sendInitialEvents` only falls back for
-    /// that group without disabling streaming lists for core/built-in groups.
     streaming_lists: Arc<StreamingLists>,
     pub child_kinds: Vec<Kind>,
     pub discovery_warnings: Vec<String>,
     pub discovery_fallback: Option<String>,
-    /// Config the client was built from, kept while the client holds an
-    /// exec-issued certificate so the plugin can issue the next one.
     credential_source: Option<Config>,
-    /// DER leaf of the client's exec-issued certificate.
     exec_certificate: Option<Vec<u8>>,
 }
 
@@ -926,37 +828,19 @@ const VERSION_TIMEOUT: Duration = Duration::from_secs(2);
 const VERSION_TIMEOUT: Duration = Duration::from_millis(50);
 const SERVER_VERSION_MAX_CHARS: usize = 128;
 
-/// API metadata is remote input and reaches both the TUI and plain terminal
-/// output. Drop terminal control characters once at ingestion, then bound the
-/// value so every downstream sink can safely render the stored revision.
 fn sanitize_server_version(version: &str) -> String {
     let visible: String = version.chars().filter(|c| !c.is_control()).collect();
     crate::text::ellipsize(&visible, SERVER_VERSION_MAX_CHARS)
 }
 
-/// What the kubeconfig says about contexts, from one read: every context by
-/// the normalized server URL it talks to, and every context with its cluster
-/// entry name in file order. The two answer different questions — a
-/// server-URL destination and a name destination — and must come from the
-/// same snapshot of the file, so they are built together.
-///
-/// Two contexts may point at one cluster (a short alias next to the full
-/// name). `by_server` keeps whichever came last; `clusters` keeps both.
-///
-/// Only contexts that can connect are in either: a context whose cluster
-/// entry is missing or has no server is left out, so a stale
-/// `eks-prod-general` context does not outrank a working `prod` alias.
 #[derive(Debug, Clone, Default)]
 pub struct ContextIndex {
     pub by_server: HashMap<String, String>,
     pub clusters: Vec<(String, String)>,
-    /// Context → normalized server, aliases included.
     pub server_by_context: HashMap<String, String>,
 }
 
 impl ContextIndex {
-    /// Read once by callers that resolve several destinations, so the file is
-    /// not parsed per lookup and never on a worker thread mid-gather.
     pub fn read() -> Self {
         Kubeconfig::read()
             .map(|config| Self::from_kubeconfig(&config))
@@ -990,8 +874,6 @@ impl ContextIndex {
     }
 }
 
-/// An API-server URL reduced to a comparable form, so the same cluster written
-/// with a stray trailing slash or in mixed case still matches.
 pub(crate) fn normalize_server(server: &str) -> String {
     server.trim().trim_end_matches('/').to_lowercase()
 }
@@ -1029,7 +911,6 @@ impl Cluster {
         .await
     }
 
-    /// Connect using a specific kubeconfig context (for the `:ctx` switcher).
     pub async fn connect_context(
         name: &str,
         allow_v1_client_cert: bool,
@@ -1062,7 +943,7 @@ impl Cluster {
         let source = config.clone();
         let ExecClient {
             client,
-            certificate: exec_certificate,
+            leaf_cert_der: exec_certificate,
         } = build_exec_client(config, allow_v1_client_cert, no_tls_resumption)
             .await
             .context("building kube client")?;
@@ -1092,9 +973,6 @@ impl Cluster {
             credential_source,
             exec_certificate,
         };
-        // Version is useful metadata, not a connectivity prerequisite. Fetch
-        // it alongside discovery so it adds no serial startup latency, and
-        // keep the cluster usable if an unusual API proxy rejects `/version`.
         let version = tokio::time::timeout(VERSION_TIMEOUT, version_client.apiserver_version());
         let (discovery, version) = tokio::join!(cluster.discover(), version);
         if let Err(e) = &discovery {
@@ -1119,14 +997,6 @@ impl Cluster {
         Ok(cluster)
     }
 
-    /// A placeholder for launching when the current context's API server is
-    /// unreachable (k9s drops you into the context picker in this situation
-    /// instead of exiting). Identity fields come straight from the kubeconfig
-    /// so the header still names the broken context; the offline client fails
-    /// immediately without loading the OS TLS root store.
-    /// `requested` is the `--context` flag when the failed connect targeted a
-    /// named context, so the header names what the user asked for instead of
-    /// the kubeconfig current-context.
     pub fn disconnected(requested: Option<&str>) -> Self {
         let kubeconfig = Kubeconfig::read().ok();
         let context = requested
@@ -1184,14 +1054,10 @@ impl Cluster {
         }
     }
 
-    /// When the client's exec-issued certificate expires. kube-rs records the
-    /// expiry but leaves renewal to the caller.
     pub fn credential_expiry(&self) -> Option<Timestamp> {
         *self.client.valid_until()
     }
 
-    /// An async job that runs the exec plugin again and builds a client with
-    /// the certificate it returns, or `None` when the client has none to renew.
     pub fn credential_renewal(
         &self,
     ) -> Option<Pin<Box<dyn Future<Output = Result<ExecClient>> + Send>>> {
@@ -1203,25 +1069,19 @@ impl Cluster {
         }))
     }
 
-    /// Whether `renewed` presents the certificate this client already sends.
     pub fn has_certificate_of(&self, renewed: &ExecClient) -> bool {
-        renewed.certificate.is_some() && renewed.certificate == self.exec_certificate
+        renewed.leaf_cert_der.is_some() && renewed.leaf_cert_der == self.exec_certificate
     }
 
-    /// Whether the client came from an exec plugin that can issue a new one.
     pub fn renews_credentials(&self) -> bool {
         self.credential_source.is_some()
     }
 
-    /// Switch to a client built with a renewed exec certificate.
     pub fn install_exec_client(&mut self, renewed: ExecClient) {
         self.client = renewed.client;
-        self.exec_certificate = renewed.certificate;
+        self.exec_certificate = renewed.leaf_cert_der;
     }
 
-    /// Context name to pass to `kubectl` (`--context`), when known. Keeps
-    /// shell-outs (edit/describe/exec/attach) on the same cluster
-    /// sofka is connected to, even after an in-app `:ctx` switch.
     pub fn kubectl_context(&self) -> Option<&str> {
         self.cli_context.as_deref()
     }
@@ -1232,18 +1092,12 @@ impl Cluster {
         }
     }
 
-    /// All context names from the kubeconfig.
-    /// Context names from the kubeconfig. A read/parse failure is an error,
-    /// not an empty list — "no contexts" and "your kubeconfig is invalid"
-    /// must not look the same in the picker.
     pub fn list_contexts() -> Result<Vec<String>, String> {
         Kubeconfig::read()
             .map(|k| k.contexts.into_iter().map(|c| c.name).collect())
             .map_err(|e| format!("reading kubeconfig: {e}"))
     }
 
-    /// Kubeconfig contexts paired with their cluster names (empty when a
-    /// context names none), from one kubeconfig read.
     pub fn list_context_clusters() -> Result<Vec<(String, String)>, String> {
         Kubeconfig::read()
             .map(|k| {
@@ -1258,19 +1112,12 @@ impl Cluster {
             .map_err(|e| format!("reading kubeconfig: {e}"))
     }
 
-    /// The kubeconfig context served by `server`, if any.
-    ///
-    /// Argo CD records a destination as the API-server URL of the target
-    /// cluster, which is the same string a kubeconfig holds for it, so the two
-    /// can be matched directly — no Argo CD cluster Secret needs reading, and
-    /// no credentials are involved.
     pub fn context_for_server(server: &str) -> Option<String> {
         ContextIndex::read()
             .by_server
             .remove(&normalize_server(server))
     }
 
-    /// Merge user-defined aliases (alias -> canonical) into the registry.
     pub fn add_aliases(&mut self, aliases: &HashMap<String, String>) {
         let resolved: Vec<(String, Kind)> = aliases
             .iter()
@@ -1289,8 +1136,6 @@ impl Cluster {
         }
     }
 
-    /// Replace any previously applied user-defined aliases with `aliases`,
-    /// restoring built-in or discovered entries they shadowed.
     pub fn set_user_aliases(&mut self, aliases: &HashMap<String, String>) {
         for (alias, previous) in self.user_alias_backups.drain() {
             match previous {
@@ -1305,18 +1150,12 @@ impl Cluster {
         self.add_aliases(aliases);
     }
 
-    /// Index resource names and short names from API discovery.
     async fn discover(&mut self) -> Result<()> {
-        // Aggregated discovery needs two requests and tolerates stale APIService
-        // entries. Legacy discovery is used when negotiation fails.
         let discovered = rediscover(&self.client).await?;
         self.apply_discovery(discovered);
         Ok(())
     }
 
-    /// Rebuild the registry, catalog, child kinds and discovery warnings from
-    /// a discovery result. User aliases are not carried over; re-apply them
-    /// with [`Self::set_user_aliases`] or [`Self::add_aliases`].
     pub fn apply_discovery(&mut self, discovery: Discovery) {
         let discovered = discovery.0;
         self.child_kinds = discovered.child_kinds;
@@ -1328,10 +1167,6 @@ impl Cluster {
     }
 
     fn register_resources(&mut self, mut resources: Vec<discovery::Resource>) {
-        // Higher priority groups claim bare names, kinds, and short names
-        // first. Alphabetical group order makes collisions between
-        // equal-priority groups deterministic and consistent across bare names
-        // and short names.
         resources.sort_by(|a, b| {
             group_priority(&b.kind.ar.group)
                 .cmp(&group_priority(&a.kind.ar.group))
@@ -1361,9 +1196,6 @@ impl Cluster {
                 catalog.push(qualified);
             }
         }
-        // Insert bare plurals and kinds in the same descending priority /
-        // ascending group order as short names, so bare names and short names
-        // always agree on which group owns a collision.
         for resource in &resources {
             let kind = &resource.kind;
             let plural = kind.ar.plural.to_lowercase();
@@ -1379,7 +1211,6 @@ impl Cluster {
         catalog.dedup();
         self.catalog = catalog;
 
-        // Built-in short aliases (k9s-style), resolved against the registry.
         for (alias, target) in ALIASES {
             if let Some(k) = self.registry.get(*target).cloned() {
                 self.registry.entry((*alias).to_string()).or_insert(k);
@@ -1401,13 +1232,10 @@ impl Cluster {
         self.registry.get(&key).cloned()
     }
 
-    /// Discovered API resources for the current cluster.
     pub fn discovered_resources(&self) -> &[DiscoveredResource] {
         &self.discovered
     }
 
-    /// Working aliases (API short names, built-in shorthands, and user
-    /// `[aliases]`) that resolve to `kind`, sorted and deduplicated.
     pub fn aliases_for(&self, kind: &Kind) -> Vec<String> {
         let plural = kind.ar.plural.to_lowercase();
         let singular = kind.ar.kind.to_lowercase();
@@ -1432,16 +1260,6 @@ impl Cluster {
         aliases
     }
 
-    /// Resolve a kind within an API group, as an `ownerReference` names it
-    /// (`kind` + the group of its `apiVersion`), so a kind name shared by
-    /// several groups lands on the right one. "" is the core group.
-    /// Every kind the cluster knows, keyed by lowercased `(kind, group)` and
-    /// mapped to its lowercased plural.
-    ///
-    /// For callers that must resolve kinds off-thread, where the registry isn't
-    /// available. Keyed by group as well as kind because kind names collide
-    /// across groups (`Service` in core and in `serving.knative.dev`), and
-    /// resolving one to the other's plural would open the wrong object.
     pub fn kind_plurals(&self) -> HashMap<(String, String), String> {
         self.registry
             .values()
@@ -1454,8 +1272,6 @@ impl Cluster {
             .collect()
     }
 
-    /// Whether each discovered kind is namespaced, keyed by lowercased
-    /// `(group, plural)`.
     pub fn resource_scopes(&self) -> HashMap<(String, String), bool> {
         self.registry
             .values()
@@ -1480,10 +1296,6 @@ impl Cluster {
         found.first().cloned().cloned()
     }
 
-    /// Spawn a watch task for `kind` in `namespace` ("" = all namespaces),
-    /// optionally scoped by a label and/or field selector (used for drill-down,
-    /// e.g. deployment -> its pods, or node -> pods on that node).
-    /// Messages are tagged with `gen` so the UI can drop stale streams.
     pub fn spawn_watch(
         &self,
         kind: &Kind,
@@ -1549,13 +1361,6 @@ impl Cluster {
         )
     }
 
-    /// Open the watch a launch would open, wait for its initial sync, and
-    /// report what happened. For `sofka info`, which has no session to count
-    /// watches over and so runs one instead.
-    ///
-    /// Discovery working says nothing about whether watches do: a proxy or
-    /// load balancer that closes long-lived connections passes every other
-    /// check and still leaves the TUI with an empty, never-syncing table.
     pub async fn probe_watch(
         &self,
         resource: &str,
@@ -1574,7 +1379,6 @@ impl Cluster {
             let client = client.clone();
             let headers_tx = headers_tx.clone();
             async move {
-                // A list clears evidence from an earlier streaming-list attempt.
                 headers_tx.send_replace(false);
                 let watch = request.uri().query().is_some_and(|q| {
                     form_urlencoded::parse(q.as_bytes())
@@ -1620,7 +1424,6 @@ impl Cluster {
             unreachable!("just constructed")
         };
         let deadline = tokio::time::Instant::now() + timeout;
-        // A polled view has no watch whose headers could arrive.
         while synced.is_none() || !(*polling || *headers_rx.borrow()) {
             tokio::select! {
                 _ = tokio::time::sleep_until(deadline) => break,
@@ -1632,8 +1435,6 @@ impl Cluster {
                 msg = rx.recv() => match msg {
                     Some(Msg::Applied { .. }) => *objects += 1,
                     Some(Msg::Synced { .. }) => *synced = Some(started.elapsed()),
-                    // The poll sends its whole first list after this, which
-                    // replaces whatever the refused watch's list counted.
                     Some(Msg::WatchPolling { .. }) => {
                         *polling = true;
                         *objects = 0;
@@ -1663,7 +1464,6 @@ impl Cluster {
         probe
     }
 
-    /// List namespaces for the namespace switcher.
     pub async fn namespaces(&self) -> Result<Vec<String>> {
         if let Some(kind) = self.resolve("namespaces") {
             let api: Api<DynamicObject> = Api::all_with(self.client.clone(), &kind.ar);
@@ -1681,16 +1481,12 @@ impl Cluster {
     }
 }
 
-/// One API discovery run, applied to a cluster with [`Cluster::apply_discovery`].
 pub struct Discovery(discovery::Discovered);
 
-/// Run API discovery again, off the UI thread, for a connected cluster.
 pub async fn rediscover(client: &Client) -> Result<Discovery> {
     Ok(Discovery(discovery::discover(client).await?))
 }
 
-/// Every namespaced kind the cluster serves `list` on, from a fresh API
-/// discovery, with the API groups discovery had to skip.
 pub async fn namespaced_kinds(client: &Client) -> Result<(Vec<Kind>, Vec<String>)> {
     let discovered = discovery::discover(client).await?;
     Ok((discovered.child_kinds, discovered.skipped))
@@ -1700,10 +1496,6 @@ fn is_gone_status(status: &kube::core::Status) -> bool {
     status.code == 410 || status.reason == "Expired"
 }
 
-/// A watch error the watcher recovers from by itself: the resourceVersion the
-/// watch resumed from was already compacted away by etcd (HTTP 410 Gone,
-/// reason `Expired` — "too old resource version"). Routine on quiet resources
-/// with short compaction windows; the watcher re-lists and carries on.
 pub fn watch_error_is_benign(e: &watcher::Error) -> bool {
     match e {
         watcher::Error::WatchError(status) => is_gone_status(status),
@@ -1713,12 +1505,12 @@ pub fn watch_error_is_benign(e: &watcher::Error) -> bool {
     }
 }
 
-/// kube-runtime leaves `State::InitListed { resource_version }` intact when an
-/// HTTP 410 arrives during watch start/read rather than as an inline
-/// `WatchEvent::Error`, and only resets inline `WatchEvent::Error` on
-/// `code == 410`. Rebuild the watch stream whenever a gone/expired error would
-/// otherwise reuse the stale resourceVersion.
-fn needs_watch_reset(e: &watcher::Error) -> bool {
+// kube-runtime leaves `State::InitListed { resource_version }` intact when an
+// HTTP 410 arrives during watch start/read rather than as an inline
+// `WatchEvent::Error`, and only resets inline `WatchEvent::Error` on
+// `code == 410`. Rebuild the watch stream whenever a gone/expired error would
+// otherwise reuse the stale resourceVersion.
+pub(crate) fn needs_watch_reset(e: &watcher::Error) -> bool {
     match e {
         watcher::Error::WatchStartFailed(kube::Error::Api(status))
         | watcher::Error::WatchFailed(kube::Error::Api(status)) => is_gone_status(status),
@@ -1727,11 +1519,11 @@ fn needs_watch_reset(e: &watcher::Error) -> bool {
     }
 }
 
-/// Errors that specifically mean the API server rejected streaming-list
-/// watch parameters. Authentication, throttling, transport, and server errors
-/// remain visible to the user instead of being disguised by a fallback. The
-/// one server error accepted is the apiserver's refusal to stream from a store
-/// without watch progress support, such as kine in KubeSolo.
+// Errors that specifically mean the API server rejected streaming-list
+// watch parameters. Authentication, throttling, transport, and server errors
+// remain visible to the user instead of being disguised by a fallback. The
+// one server error accepted is the apiserver's refusal to stream from a store
+// without watch progress support, such as kine in KubeSolo.
 fn streaming_lists_unsupported(e: &watcher::Error) -> bool {
     let unsupported_status = |status: &kube::core::Status| {
         matches!(status.code, 400 | 404 | 405 | 422)
@@ -1745,11 +1537,8 @@ fn streaming_lists_unsupported(e: &watcher::Error) -> bool {
     }
 }
 
-/// How often a view lists its objects when RBAC refuses its watch.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(2);
 
-/// RBAC refused the watch request itself: the streaming list, or the watch
-/// after a plain list. A refused list is a different failure and stays one.
 fn watch_forbidden(e: &watcher::Error) -> bool {
     match e {
         watcher::Error::WatchStartFailed(kube::Error::Api(status))
@@ -1770,11 +1559,6 @@ async fn list_objects(
     Ok(list.items)
 }
 
-/// Keep a view current with a list every [`POLL_INTERVAL`] after RBAC refused
-/// its watch. Each list is diffed against the previous one by resourceVersion,
-/// so the store gets the adds, changes, and deletes a re-list would give it
-/// without re-applying the rows that did not change. `relist` resets the store
-/// first when an earlier list already filled it.
 async fn poll_lists(
     api: Api<DynamicObject>,
     params: ListParams,
@@ -1888,10 +1672,6 @@ struct WatchEventHeader {
     event_type: Option<String>,
 }
 
-/// Inspects only the first newline-delimited JSON event read from a resumed
-/// watch stream so `WatchRecovered` is emitted only after an actual non-`ERROR`
-/// Kubernetes watch event (including `BOOKMARK`) succeeds on the body, never
-/// prematurely on HTTP 200 headers alone.
 struct WatchStatusBody {
     inner: kube::client::Body,
     failed: Arc<AtomicBool>,
@@ -1930,10 +1710,6 @@ impl WatchStatusBody {
         } else if self.line_buf.len() + data.len() <= MAX_WATCH_INSPECT_BYTES {
             self.line_buf.extend_from_slice(data);
         } else {
-            // Valid >64 KiB ADDED/MODIFIED/DELETED events still emit
-            // WatchRecovered via `Event::Apply`/`Event::Delete` in
-            // `spawn_watch_task`; stop buffering without guessing from raw
-            // bytes so large non-JSON error pages cannot trigger false recovery.
             self.line_buf.clear();
             self.line_buf.shrink_to_fit();
             self.inspected = true;
@@ -2001,6 +1777,13 @@ fn watch_status_client(
     Client::new(service, namespace)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WatchPhase {
+    Initializing,
+    Listing,
+    Watching,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_watch_task(
     api: Api<DynamicObject>,
@@ -2017,12 +1800,7 @@ fn spawn_watch_task(
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut using_streaming = streaming_lists.get(&group) != STREAMING_UNSUPPORTED;
-        let mut initializing = true;
-        // Distinct from `initializing`, which drives the streaming-list
-        // fallback and must keep its current lifetime: this tracks whether a
-        // list is in flight, so an Init after the first list logs a re-list.
-        // Starts true because the Reset below opens the first list.
-        let mut listing = true;
+        let mut phase = WatchPhase::Initializing;
         let list_params = ListParams {
             label_selector: cfg.label_selector.clone(),
             field_selector: cfg.field_selector.clone(),
@@ -2077,7 +1855,7 @@ fn spawn_watch_task(
                 break;
             }
             if using_streaming
-                && initializing
+                && phase == WatchPhase::Initializing
                 && event.as_ref().is_err_and(streaming_lists_unsupported)
             {
                 streaming_lists.mark_unsupported(&group);
@@ -2085,9 +1863,6 @@ fn spawn_watch_task(
                 stream = build_stream(false);
                 continue;
             }
-            // kube's watcher would only retry the refused watch, so a list
-            // that RBAC allows takes over as a poll. If the list is refused
-            // too, the watch error below is reported as before.
             if let Err(e) = &event
                 && watch_forbidden(e)
             {
@@ -2140,28 +1915,19 @@ fn spawn_watch_task(
                     key: row_key(&obj),
                 },
                 Ok(watcher::Event::Init) => {
-                    if !listing {
-                        // The watcher healed a desync by re-listing. The
-                        // UI counts this as a reconnect off the same
-                        // message, so nothing extra crosses the channel.
+                    if phase == WatchPhase::Watching {
                         crate::log_info!("watch.relist", kind = kind, generation = generation);
+                        phase = WatchPhase::Listing;
                     }
-                    listing = true;
                     Msg::Reset { generation }
                 }
                 Ok(watcher::Event::InitDone) => {
-                    initializing = false;
-                    listing = false;
+                    phase = WatchPhase::Watching;
                     if using_streaming {
                         streaming_lists.mark_supported_if_unknown(&group);
                     }
                     Msg::Synced { generation }
                 }
-                // The watcher heals a desync by re-listing (or we rebuild the
-                // stream when HTTP 410 arrived on WatchStartFailed/WatchFailed
-                // where kube-runtime keeps the expired resourceVersion). Apply
-                // bounded exponential backoff so broken servers returning
-                // immediate 410s cannot spin in a tight loop.
                 Err(e) if watch_error_is_benign(&e) => {
                     crate::log_debug!("watch.desync", kind = kind, error = e);
                     if needs_watch_reset(&e) {
@@ -2195,7 +1961,7 @@ fn spawn_watch_task(
                 }
             };
             if tx.send(msg).await.is_err() {
-                break; // UI gone
+                break;
             }
             if let Some(delay) = retry_delay {
                 tokio::select! {
@@ -2206,17 +1972,23 @@ fn spawn_watch_task(
         }
         if let Some(objects) = polled {
             drop(stream);
-            poll_lists(api, list_params, kind, objects, !listing, generation, tx).await;
+            poll_lists(
+                api,
+                list_params,
+                kind,
+                objects,
+                phase == WatchPhase::Watching,
+                generation,
+                tx,
+            )
+            .await;
         }
     })
 }
 
-/// Higher wins when two API groups expose the same bare plural/kind (e.g.
-/// core `pods` should beat `pods.metrics.k8s.io`, and built-in Kubernetes API
-/// groups should beat third-party CRDs).
 fn group_priority(group: &str) -> u8 {
     match group {
-        "" => 100, // core/v1
+        "" => 100,
         "apps" => 90,
         "batch" => 85,
         "networking.k8s.io" => 80,
@@ -2228,9 +2000,6 @@ fn group_priority(group: &str) -> u8 {
     }
 }
 
-/// A requested kubeconfig context (or the current one when none was requested),
-/// its cluster name, and API-server URL, read offline. For `sofka info` when no
-/// live connection is available. The server URL never carries credentials.
 pub fn context_info(requested: Option<&str>) -> Option<(String, String, String)> {
     let kubeconfig = kube::config::Kubeconfig::read().ok();
     context_info_from(kubeconfig.as_ref(), requested)
@@ -2256,8 +2025,6 @@ fn context_info_from(
     Some((context, cluster_name, server))
 }
 
-/// The namespace a kubeconfig context pins, if any. For the offline
-/// diagnostics report, which has no live client to ask.
 pub fn context_namespace(context: &str) -> Option<String> {
     let kubeconfig = kube::config::Kubeconfig::read().ok()?;
     context_namespace_from(&kubeconfig, Some(context))
@@ -2276,13 +2043,10 @@ fn context_namespace_from(kubeconfig: &Kubeconfig, context: Option<&str>) -> Opt
         .filter(|ns| !ns.is_empty())
 }
 
-/// Public wrapper over [`cluster_name_for`] for resolving per-context config
-/// (fleet dashboard read-only policy) without a live connection.
 pub fn cluster_name_for_context(context: &str) -> String {
     cluster_name_for(context).unwrap_or_default()
 }
 
-/// Kubeconfig cluster name a context points at, when the kubeconfig knows it.
 fn cluster_name_for(context: &str) -> Option<String> {
     let kubeconfig = kube::config::Kubeconfig::read().ok()?;
     kubeconfig
@@ -2294,7 +2058,6 @@ fn cluster_name_for(context: &str) -> Option<String> {
         .map(|c| c.cluster.clone())
 }
 
-/// Built-in short aliases -> canonical plural. Mirrors common k9s/kubectl ones.
 pub const ALIASES: &[(&str, &str)] = &[
     ("po", "pods"),
     ("pod", "pods"),
@@ -2329,7 +2092,6 @@ pub const ALIASES: &[(&str, &str)] = &[
     ("np", "networkpolicies"),
     ("pdb", "poddisruptionbudgets"),
     ("sc", "storageclasses"),
-    // Flux CD — the CRDs' own `shortNames`.
     ("ks", "kustomizations"),
     ("hr", "helmreleases"),
 ];
@@ -2343,19 +2105,11 @@ impl Cluster {
         cluster
     }
 
-    /// Keep `config` for credential renewal, as a connect does when the
-    /// client holds an exec-issued certificate.
     pub fn keep_credential_source(&mut self, config: Config, certificate: &[u8]) {
         self.credential_source = Some(config);
         self.exec_certificate = Some(certificate.to_vec());
     }
 
-    /// A connectionless cluster for unit tests: the client points at a dummy
-    /// URL (no I/O happens until a request is actually made) and the registry
-    /// is a small hand-built set of common kinds.
-    ///
-    /// Also compiled under the `bench` feature, because `benches/` links the
-    /// library without `cfg(test)` and needs the same offline fixture.
     pub fn fake() -> Self {
         let config = Config::new("https://127.0.0.1:6443".parse().unwrap());
         let client = Client::try_from(config).expect("build test client");
@@ -2403,9 +2157,6 @@ impl Cluster {
             "kustomizations",
             true,
         );
-        // An alias/plural pair that collide on fuzzy matching (`hr` is a
-        // subsequence of horizontalpodautoscalers), for suggestion-priority
-        // tests.
         cluster.register_kind(
             "helm.toolkit.fluxcd.io",
             "HelmRelease",
@@ -2426,16 +2177,10 @@ impl Cluster {
             "externalsecrets",
             true,
         );
-        // A CR without curated columns, for custom-view tests.
         cluster.register_kind("cert-manager.io", "Certificate", "certificates", true);
-        // A CRD whose plural collides with the `:snapshots` built-in command,
-        // for palette-priority tests (CRD names outrank built-ins).
         cluster.register_kind("kopiur.home-operations.com", "Snapshot", "snapshots", true);
-        // ArgoCD CRDs, for the `t` suspend/resume/sync menu.
         cluster.register_kind("argoproj.io", "Application", "applications", true);
         cluster.register_kind("argoproj.io", "ApplicationSet", "applicationsets", true);
-        // A second `events` kind, reachable only by its qualified name — the
-        // bare plural stays with core, as `discover` would leave it.
         let events_k8s_io = Kind {
             ar: ApiResource {
                 group: "events.k8s.io".to_string(),
@@ -2458,19 +2203,10 @@ impl Cluster {
         cluster
     }
 
-    /// Add one kind to a test cluster, indexed the way [`Cluster::discover`]
-    /// indexes a discovered one: by bare plural, lowercased kind, and — for a
-    /// grouped kind — `plural.group`, with the plural (and qualified name)
-    /// joining the catalog. Lets a test that needs a specific CRD declare it
-    /// itself, rather than parking every such kind in [`Cluster::fake`].
-    ///
-    /// Every kind is registered at version `v1`; the fixture has no need for
-    /// anything else.
     pub fn register_kind(&mut self, group: &str, kind: &str, plural: &str, namespaced: bool) {
         self.register_kind_version(group, "v1", kind, plural, namespaced);
     }
 
-    /// [`Self::register_kind`] at a specific API version.
     pub fn register_kind_version(
         &mut self,
         group: &str,
@@ -2523,7 +2259,6 @@ impl Cluster {
         self.catalog.sort();
     }
 
-    /// Register a kind the way discovery does, with the CRD's `shortNames`.
     pub fn register_discovered_kind(
         &mut self,
         group: &str,
@@ -2542,7 +2277,6 @@ impl Cluster {
         self.apply_discovery(discovery);
     }
 
-    /// The discovery a real cluster serving this fixture's kinds would return.
     pub fn fake_discovery(&self) -> Discovery {
         let mut resources: Vec<discovery::Resource> = self
             .discovered
@@ -2573,8 +2307,6 @@ impl Cluster {
         })
     }
 
-    /// Drop every index entry for one kind, for a test of a cluster that does
-    /// not serve it.
     pub fn unregister_kind(&mut self, group: &str, kind: &str) {
         self.registry
             .retain(|_, k| !(k.ar.group == group && k.ar.kind == kind));
@@ -2953,7 +2685,6 @@ pub(crate) mod tests {
     #[cfg(unix)]
     #[test]
     fn exec_auth_failure_matches_sso_on_word_boundaries_and_sanitizes_stderr() {
-        // Substrings containing "sso" inside other words must NOT suggest `aws sso login`.
         for non_sso in [
             "No role associated with profile prod",
             "Session dissolved unexpectedly",
@@ -2967,7 +2698,6 @@ pub(crate) mod tests {
             );
             assert!(msg.contains(non_sso), "{non_sso}: {msg}");
         }
-        // Genuine word-bounded SSO errors still suggest `aws sso login`.
         for sso in [
             "Error loading SSO Token: expired",
             "aws-sso login required",
@@ -2976,7 +2706,6 @@ pub(crate) mod tests {
             let msg = exec_auth_message(&exec_run_failure(sso)).unwrap();
             assert!(msg.contains("aws sso login"), "{sso}: {msg}");
         }
-        // Control characters and credentials in stderr are sanitized/redacted.
         let leaky = "\x1b[31mLogin failed\x1b[0m: token=super-secret-value\nBearer eyJabcdef";
         let msg = exec_auth_message(&exec_run_failure(leaky)).unwrap();
         assert!(msg.contains("Login failed"), "{msg}");
@@ -3119,8 +2848,6 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn probe_reports_polling_when_rbac_forbids_the_watch() {
-        // The fallback list has one more pod than the refused watch's list,
-        // so a count from the earlier list would show up as 1.
         let cluster = probe_cluster(false, 403, Duration::ZERO);
         let probe = cluster
             .probe_watch("pods", "default", Duration::from_secs(1))
@@ -3223,9 +2950,6 @@ pub(crate) mod tests {
         assert!(after_cancelled.2 >= 1.0, "max {}", after_cancelled.2);
     }
 
-    /// A context whose cluster entry is missing, or has no server, cannot
-    /// connect and must not be offered as a destination — while every alias
-    /// that can connect stays, both by server and by name.
     #[test]
     fn context_index_skips_contexts_without_a_server() {
         let kubeconfig: Kubeconfig = serde_yaml::from_str(
@@ -3643,8 +3367,6 @@ clusters:
 
     #[tokio::test]
     async fn storage_without_watch_progress_falls_back_to_list_watch() {
-        // kine-backed servers such as KubeSolo accept the streaming watch,
-        // then fail it with a 500 because the store cannot report progress.
         let rejected = "{\"type\":\"ERROR\",\"object\":{\"kind\":\"Status\",\"apiVersion\":\"v1\",\"status\":\"Failure\",\"message\":\"a watch stream was requested by the client but the required storage feature RequestWatchProgress is disabled\",\"reason\":\"InternalError\",\"code\":500}}\n".to_string();
         let listed = r#"{"apiVersion":"v1","kind":"PodList","metadata":{"resourceVersion":"10"},"items":[{"apiVersion":"v1","kind":"Pod","metadata":{"name":"a","namespace":"default","resourceVersion":"10"}}]}"#.to_string();
         let (url, requests) =
@@ -3792,13 +3514,11 @@ clusters:
 
     #[test]
     fn core_group_outranks_metrics() {
-        // The fix for `pods` resolving to pods.metrics.k8s.io.
         assert!(group_priority("") > group_priority("metrics.k8s.io"));
         assert!(group_priority("apps") > group_priority("metrics.k8s.io"));
         assert!(group_priority("") > group_priority("apps"));
         assert_eq!(group_priority("custom.metrics.k8s.io"), 0);
         assert_eq!(group_priority("external.metrics.k8s.io"), 0);
-        // All built-in Kubernetes API groups outrank third-party CRDs.
         for builtin in [
             "autoscaling",
             "extensions",
@@ -3861,7 +3581,6 @@ clusters:
                 }]
             }),
         ]));
-        // Built-in `coordination.k8s.io` beats alphabetically earlier CRD `acme.io`.
         assert_eq!(
             cluster.resolve("leases").unwrap().ar.group,
             "coordination.k8s.io"
@@ -3874,8 +3593,6 @@ clusters:
             cluster.resolve("ls").unwrap().ar.group,
             "coordination.k8s.io"
         );
-        // Between equal-priority CRDs, bare plural, bare kind, and shortName all
-        // pick the same alphabetically first group (`acme.io`).
         assert_eq!(cluster.resolve("widgets").unwrap().ar.group, "acme.io");
         assert_eq!(cluster.resolve("widget").unwrap().ar.group, "acme.io");
         assert_eq!(cluster.resolve("wg").unwrap().ar.group, "acme.io");
@@ -3941,7 +3658,6 @@ clusters:
         );
         assert_eq!(cluster.streaming_lists.get(""), STREAMING_UNKNOWN);
 
-        // Core pods still use streaming lists untouched by the legacy group.
         let pods = cluster.resolve("pods").unwrap();
         let (tx, rx) = tokio::sync::mpsc::channel(16);
         let task = cluster.spawn_watch(&pods, "default", None, None, 2, tx);
@@ -4033,7 +3749,6 @@ clusters:
         .expect("HTTP 410 watch start did not reset and re-list");
         task.abort();
         assert_eq!(last_name, "fresh");
-        // Backoff grows from 200ms after first 410 to >= 400ms after second 410.
         assert!(sync_times[1].duration_since(sync_times[0]) >= Duration::from_millis(180));
         assert!(sync_times[2].duration_since(sync_times[1]) >= Duration::from_millis(360));
         let reqs = requests.lock().unwrap();
@@ -4042,8 +3757,6 @@ clusters:
 
     #[tokio::test]
     async fn watch_recovered_handles_split_bookmark_frames_and_rejects_oversized_non_json() {
-        // (a) A resumed BOOKMARK JSON line split across two HTTP frames must
-        // still parse and emit WatchRecovered.
         let watch_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let watch_calls_svc = Arc::clone(&watch_calls);
         let mut cluster = Cluster::fake();
@@ -4123,8 +3836,6 @@ clusters:
         assert!(saw_error);
         assert!(saw_recovered);
 
-        // (b) An unterminated >64 KiB non-JSON body containing `"ADDED"` must
-        // stop buffering and NOT signal recovery.
         let failed = Arc::new(AtomicBool::new(true));
         let recovered_flag = Arc::new(AtomicBool::new(false));
         let recovered_notify = Arc::new(Notify::new());
@@ -4154,19 +3865,12 @@ clusters:
 
     #[test]
     fn aliases_point_at_plurals() {
-        // Every alias target should be non-empty and distinct from its short form.
         for (alias, target) in ALIASES {
             assert!(!target.is_empty());
             assert_ne!(alias, target);
         }
     }
 
-    /// A minimal mock apiserver for discovery tests: `apps` (healthy, serves
-    /// deployments), `broken.example.com` (its APIService backend is down —
-    /// the per-group walk gets a 503, aggregated discovery gets a stale
-    /// entry), and the core group (pods). When `supports_aggregated` is
-    /// false it behaves like a pre-1.26 server and answers the aggregated
-    /// request with the legacy document.
     pub(crate) async fn mock_apiserver(
         supports_aggregated: bool,
         include_broken: bool,
@@ -4221,16 +3925,10 @@ clusters:
             let include_broken = opts.include_broken;
             let broken_legacy = r#",{"name":"broken.example.com","versions":[{"groupVersion":"broken.example.com/v1beta1","version":"v1beta1"}],"preferredVersion":{"groupVersion":"broken.example.com/v1beta1","version":"v1beta1"}},{"name":"odd.example.com","versions":[{"groupVersion":"odd.example.com/v1alpha3","version":"v1alpha3"}],"preferredVersion":{"groupVersion":"odd.example.com/v1alpha3","version":"v1alpha3"}}"#;
             let broken_v2 = r#",{"metadata":{"name":"broken.example.com"},"versions":[{"version":"v1beta1","resources":[],"freshness":"Stale"}]}"#;
-            // A mixed-version group modeled on the netbird.io operator: the
-            // preferred version (v1) serves `widgets`, while `gadgets` is
-            // only served at v1alpha1 — a preferred-version-only walk never
-            // sees gadgets.
             let mixed_v2 = r#",{"metadata":{"name":"mixed.example.com"},"versions":[{"version":"v1","resources":[{"resource":"widgets","responseKind":{"group":"mixed.example.com","version":"v1","kind":"Widget"},"scope":"Namespaced","singularResource":"widget","shortNames":["zz","po","pods","shared","native","cross"],"verbs":["get","list","watch"]}],"freshness":"Current"},{"version":"v1alpha1","resources":[{"resource":"gadgets","responseKind":{"group":"mixed.example.com","version":"v1alpha1","kind":"Gadget"},"scope":"Namespaced","singularResource":"gadget","shortNames":["gd","shared"],"verbs":["get","list","watch"]},{"resource":"widgets","responseKind":{"kind":"Widget"},"scope":"Namespaced","shortNames":["oldwidget"],"verbs":["get","list","watch"]}],"freshness":"Current"}]}"#;
             let mixed_legacy = r#",{"name":"mixed.example.com","versions":[{"groupVersion":"mixed.example.com/v1","version":"v1"},{"groupVersion":"mixed.example.com/v1alpha1","version":"v1alpha1"}],"preferredVersion":{"groupVersion":"mixed.example.com/v1","version":"v1"}}"#;
             let capi_legacy = r#",{"name":"cluster.x-k8s.io","versions":[{"groupVersion":"cluster.x-k8s.io/v1beta1","version":"v1beta1"}],"preferredVersion":{"groupVersion":"cluster.x-k8s.io/v1beta1","version":"v1beta1"}}"#;
             let capi_v2 = r#",{"metadata":{"name":"cluster.x-k8s.io"},"versions":[{"version":"v1beta1","freshness":"Current","resources":[{"resource":"machinedeployments","responseKind":{"kind":"MachineDeployment"},"scope":"Namespaced","shortNames":["md","cross"],"verbs":["get","list","watch"]},{"resource":"machinedrainrules","responseKind":{"kind":"MachineDrainRule"},"scope":"Namespaced","verbs":["get","list","watch"]}]}]}"#;
-            // Modeled on KubeVirt: subresources.kubevirt.io sends null verbs and
-            // lists the parent resource that kubevirt.io actually serves.
             let null_verbs_v2 = r#",{"metadata":{"name":"kubevirt.io"},"versions":[{"version":"v1","resources":[{"resource":"virtualmachineinstances","responseKind":{"group":"kubevirt.io","version":"v1","kind":"VirtualMachineInstance"},"scope":"Namespaced","singularResource":"virtualmachineinstance","shortNames":["vmi"],"verbs":["get","list","watch"]}],"freshness":"Current"}]},{"metadata":{"name":"subresources.kubevirt.io"},"versions":[{"version":"v1","resources":[{"resource":"virtualmachineinstances","responseKind":{"group":"","version":"","kind":""},"scope":"Namespaced","singularResource":"","verbs":null,"subresources":[{"subresource":"console","responseKind":{"group":"","version":"","kind":""},"verbs":null}]}],"freshness":"Current"}]}"#;
             match (path, aggregated) {
                 ("/apis", true) if opts.groups_ignore_negotiation => route(path, false, opts),
@@ -4319,7 +4017,6 @@ clusters:
                 tokio::spawn(async move {
                     let (r, mut w) = sock.split();
                     let mut reader = BufReader::new(r);
-                    // Serve sequential keep-alive requests on the connection.
                     loop {
                         let mut request_line = String::new();
                         if reader.read_line(&mut request_line).await.unwrap_or(0) == 0 {
@@ -4347,9 +4044,6 @@ clusters:
                                 wants_aggregated = true;
                             }
                         }
-                        // Leave the version request unanswered to prove the
-                        // optional lookup has its own deadline and cannot
-                        // hold an otherwise healthy connection open.
                         if path == "/version" && !serve_version {
                             continue;
                         }
@@ -4371,9 +4065,6 @@ clusters:
 
     pub(crate) async fn connect_mock(url: String) -> Result<Cluster> {
         let mut config = Config::new(url.parse().expect("mock url"));
-        // The client's default retry policy (15 attempts, exponential
-        // backoff) turns the mock's deliberate 503 into a ~4-minute stall;
-        // retrying is not what these tests exercise.
         config.default_retry = false;
         Cluster::from_config(
             config,
@@ -4443,9 +4134,6 @@ clusters:
 
     #[tokio::test]
     async fn discovery_tolerates_broken_apiservice() {
-        // A dead aggregated API backend (e.g. metrics-server) must not make
-        // the whole cluster unconnectable: aggregated discovery serves the
-        // broken group as stale instead of 503ing.
         let url = mock_apiserver(true, true, true).await;
         let cluster = connect_mock(url)
             .await
@@ -4490,9 +4178,6 @@ clusters:
 
     #[tokio::test]
     async fn discovery_falls_back_without_aggregated_support() {
-        // Pre-1.26 servers answer the aggregated request with the legacy
-        // document, which deserializes as an *empty* group list (not an
-        // error) — discovery must detect that and take the per-group walk.
         let url = mock_apiserver(false, false, true).await;
         let cluster = connect_mock(url)
             .await
@@ -4503,10 +4188,6 @@ clusters:
         assert!(cluster.discovery_fallback.is_none());
     }
 
-    /// Asserts every kind of the mixed-version group resolved: `widgets` at
-    /// the preferred v1, `gadgets` only served at v1alpha1. A discovery walk
-    /// limited to each group's preferred version loses gadgets entirely
-    /// (the netbird.io bug: `:sidecarprofiles.netbird.io` -> no match).
     fn assert_mixed_group(cluster: &Cluster) {
         assert!(cluster.resolve("oldwidget").is_none());
         assert!(cluster.resolve("statusalias").is_none());

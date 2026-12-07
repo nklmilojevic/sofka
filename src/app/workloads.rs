@@ -1,22 +1,9 @@
-//! The `:workloads` view: Deployments, StatefulSets, DaemonSets, CronJobs,
-//! Jobs and Pods in one table.
-//!
-//! Each kind runs its own watch, tagged as one store partition, and every row
-//! carries its kind in `types`. The view's own identity is the synthetic
-//! `workloads` kind. A key that acts on a row runs with the row's real kind
-//! in `kind`/`kind_plural`, so delete, describe, logs, scale and the rest
-//! behave exactly as in that kind's own view, guardrails and plugins
-//! included.
-
 use super::*;
 
-/// The synthetic plural the view is known by.
 pub(crate) const VIEW: &str = "workloads";
 
-/// Palette names that open the view.
 pub(super) const NAMES: &[&str] = &["workloads", "workload", "wk"];
 
-/// The kinds the view lists, as (group, kind, plural).
 const KINDS: &[(&str, &str, &str)] = &[
     ("apps", "Deployment", "deployments"),
     ("apps", "StatefulSet", "statefulsets"),
@@ -26,18 +13,13 @@ const KINDS: &[(&str, &str, &str)] = &[
     ("", "Pod", "pods"),
 ];
 
-/// Controllers whose pods and jobs are one `enter` away from a row the view
-/// already lists, and so hidden by default.
 const LISTED_OWNERS: &[&str] = &["ReplicaSet", "StatefulSet", "DaemonSet", "Job", "CronJob"];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct WorkloadsView {
-    /// Show pods and jobs that a listed workload owns.
-    pub all: bool,
+    pub show_owned: bool,
 }
 
-/// The kind the view itself is known by. Nothing is ever requested from it:
-/// every API call goes through a row's own kind.
 fn identity() -> Kind {
     Kind {
         ar: ApiResource {
@@ -52,7 +34,6 @@ fn identity() -> Kind {
     }
 }
 
-/// A row's API group and plural, from the kind its watch stamped on it.
 pub(super) fn group_plural(obj: &DynamicObject) -> Option<(&'static str, &'static str)> {
     let kind = obj.types.as_ref()?.kind.as_str();
     KINDS
@@ -65,9 +46,6 @@ fn plural_of(obj: &DynamicObject) -> Option<&'static str> {
     group_plural(obj).map(|(_, plural)| plural)
 }
 
-/// The store key of a workloads row: its plural before the usual
-/// `namespace/name`, so a Deployment and a Pod of the same name never
-/// collide.
 pub(crate) fn key(obj: &DynamicObject) -> String {
     match plural_of(obj) {
         Some(plural) => format!("{plural}/{}", row_key(obj)),
@@ -75,7 +53,6 @@ pub(crate) fn key(obj: &DynamicObject) -> String {
     }
 }
 
-/// A Pod or Job whose controller is a workload the view also lists.
 fn listed_elsewhere(obj: &DynamicObject) -> bool {
     obj.metadata
         .owner_references
@@ -90,8 +67,6 @@ impl App {
         self.workloads.is_some()
     }
 
-    /// The plural the store, timeline, and session diff file rows under:
-    /// the view's own, even while a key runs with a row's kind.
     pub(super) fn view_plural(&self) -> &str {
         if self.workloads.is_some() {
             VIEW
@@ -100,8 +75,6 @@ impl App {
         }
     }
 
-    /// The kind a watched row belongs to: the view's own, or for a
-    /// workloads row the plural its key starts with.
     pub(super) fn watched_plural<'a>(&'a self, key: &'a str) -> &'a str {
         if self.workloads.is_some() {
             key.split_once('/').map_or(key, |(plural, _)| plural)
@@ -110,7 +83,6 @@ impl App {
         }
     }
 
-    /// The store key of `obj` in the current view.
     pub(crate) fn key_of(&self, obj: &DynamicObject) -> String {
         if self.workloads.is_some() {
             key(obj)
@@ -121,7 +93,6 @@ impl App {
         }
     }
 
-    /// Open the view as a fresh root, optionally in namespace `ns`.
     pub(super) fn open_workloads(&mut self, ns: Option<&str>) {
         self.save_history_filter();
         if let Some(ns) = ns {
@@ -145,7 +116,6 @@ impl App {
         self.workloads = Some(view);
     }
 
-    /// Put the view's own identity back after a key ran with a row's kind.
     pub(super) fn restore_workloads_identity(&mut self) {
         if self.workloads.is_some() {
             self.kind = Some(identity());
@@ -153,9 +123,6 @@ impl App {
         }
     }
 
-    /// Whether `key` acts on the selected row rather than on the view.
-    /// Navigation, marks, filters, sorting and view switches keep the
-    /// view's own identity; everything else runs with the row's kind.
     pub(super) fn acts_on_row(&self, key: &KeyInput) -> bool {
         if self.workloads.is_none() {
             return false;
@@ -205,9 +172,6 @@ impl App {
                             | Action::Help
                     )
             }),
-            // Palette commands that act on the selected row focus it
-            // themselves (`run_action`, palette plugins); the rest, such as
-            // `:reload`, act on the view.
             Mode::Command
             | Mode::Filter
             | Mode::Help
@@ -219,15 +183,10 @@ impl App {
         }
     }
 
-    /// Run the next key with the kind of the row it acts on. A key in the
-    /// table or palette starts a new action on the cursor row; a key in a dialog or
-    /// prompt that action opened keeps the kind it started with, even if a
-    /// watch update has since moved the cursor to a row of another kind.
     pub(super) fn focus_workload_row(&mut self) {
         if self.workloads.is_none() {
             return;
         }
-        // The table and the palette start a new action on the cursor row.
         if matches!(self.mode, Mode::Table | Mode::Command) {
             self.workload_skipped = 0;
             self.workload_focus = self.selected_ref().and_then(|obj| {
@@ -250,8 +209,6 @@ impl App {
         }
     }
 
-    /// Tell a confirmation or prompt raised over mixed marks which marked
-    /// rows it leaves out.
     pub(super) fn note_skipped_marks(&mut self, before: Mode) {
         let skipped = std::mem::take(&mut self.workload_skipped);
         if before != Mode::Table {
@@ -268,8 +225,6 @@ impl App {
         match self.mode {
             Mode::Confirm => {
                 self.confirm_label.push_str(&note);
-                // Kept for the dialog's lifetime: toggling force or cascade
-                // rebuilds the label.
                 self.confirm_note = note;
             }
             Mode::Prompt => self.prompt_label.push_str(&note),
@@ -277,36 +232,31 @@ impl App {
         }
     }
 
-    /// Whether a marked row is one the running action can act on: in the
-    /// workloads view, a row of the cursor row's kind.
     pub(super) fn in_row_focus(&self, obj: &DynamicObject) -> bool {
         self.workloads.is_none()
             || group_plural(obj).is_some_and(|(_, plural)| plural == self.kind_plural)
     }
 
-    /// Whether a row passes the view's default top-level filter.
     pub(super) fn workload_row_visible(&self, obj: &DynamicObject) -> bool {
         self.workloads
-            .is_none_or(|view| view.all || !listed_elsewhere(obj))
+            .is_none_or(|view| view.show_owned || !listed_elsewhere(obj))
     }
 
     pub(super) fn toggle_workloads_owned(&mut self) {
         let Some(view) = self.workloads.as_mut() else {
             return;
         };
-        view.all = !view.all;
-        let all = view.all;
+        view.show_owned = !view.show_owned;
+        let show_owned = view.show_owned;
         self.invalidate_rows();
         self.table_state.select(Some(0));
-        self.set_flash(if all {
+        self.set_flash(if show_owned {
             "showing owned pods and jobs"
         } else {
             "showing top-level workloads"
         });
     }
 
-    /// One watch per kind (per namespace for a namespace pattern), each a
-    /// store partition so its relist replaces only its own rows.
     pub(super) fn start_workload_watches(
         &mut self,
         labels: Option<String>,

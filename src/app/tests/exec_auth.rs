@@ -129,9 +129,18 @@ async fn an_authenticated_retry_still_lands_where_the_switch_was_going() {
         let (mut app, _rx) = test_app();
         bind_bookmark(&mut app, "services", "west");
         app.handle_key(ctrl(KeyCode::Char('y'))).unwrap();
-        assert!(app.pending_bookmark.is_some());
+        assert!(matches!(
+            app.pending_switch,
+            Some(PendingSwitchDestination::Bookmark(_))
+        ));
         switch_failed(&mut app, "west", needs_input());
-        assert!(app.pending_bookmark.is_some(), "dropped before the answer");
+        assert!(
+            matches!(
+                app.pending_switch,
+                Some(PendingSwitchDestination::Bookmark(_))
+            ),
+            "dropped before the answer"
+        );
         if accepted {
             let (context, switch) = accept(&mut app);
             assert!(switch);
@@ -140,33 +149,45 @@ async fn an_authenticated_retry_still_lands_where_the_switch_was_going() {
                 app.context_switch_target,
                 Some((app.generation, "west".to_string()))
             );
-            assert!(app.pending_bookmark.is_some(), "retry lost the bookmark");
+            assert!(
+                matches!(
+                    app.pending_switch,
+                    Some(PendingSwitchDestination::Bookmark(_))
+                ),
+                "retry lost the bookmark"
+            );
         } else {
             app.handle_key(press(KeyCode::Char('n'))).unwrap();
-            assert!(app.pending_bookmark.is_none(), "declined switch kept it");
+            assert!(app.pending_switch.is_none(), "declined switch kept it");
         }
     }
 }
 
-/// An Argo CD jump reloads the live context on purpose; authenticating that
-/// reload retries it rather than only restarting the watch.
 #[tokio::test]
 async fn an_authenticated_reload_of_the_live_context_is_retried() {
     let (mut app, _rx) = test_app();
-    app.pending_bookmark = Some(crate::config::Bookmark {
-        name: "bm".into(),
-        resource: "services".into(),
-        ..Default::default()
-    });
+    app.pending_switch = Some(PendingSwitchDestination::Bookmark(Box::new(
+        crate::config::Bookmark {
+            name: "bm".into(),
+            resource: "services".into(),
+            ..Default::default()
+        },
+    )));
     switch_failed(&mut app, "test", needs_input());
-    assert!(app.pending_bookmark.is_some());
+    assert!(matches!(
+        app.pending_switch,
+        Some(PendingSwitchDestination::Bookmark(_))
+    ));
     let (context, switch) = accept(&mut app);
     app.authenticated(context, switch, Ok(()));
     assert_eq!(
         app.context_switch_target,
         Some((app.generation, "test".to_string()))
     );
-    assert!(app.pending_bookmark.is_some());
+    assert!(matches!(
+        app.pending_switch,
+        Some(PendingSwitchDestination::Bookmark(_))
+    ));
 }
 
 #[tokio::test]

@@ -1,32 +1,11 @@
-//! Redaction shared by everything sofka writes out: diagnostic bundles, the
-//! `:info` / `sofka info` reports, and the structured log.
-//!
-//! Two layers, because there are two kinds of output. [`CREDENTIAL_HINTS`] is
-//! the key-name vocabulary — what a *field name* has to look like before its
-//! value counts as a credential — and is used directly by `bundle` when it
-//! walks an object's annotations. [`text`] applies that same vocabulary to
-//! free-form strings (a log field, an API server URL, an error message from a
-//! library that echoed the request back), where the key and the value arrive
-//! together in one line.
-//!
-//! `text` is deliberately eager: a false positive costs one unreadable value
-//! in a log, a false negative leaks a bearer token to disk.
-
 use std::borrow::Cow;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::OnceLock;
 
-use aho_corasick::{AhoCorasick, MatchKind};
+use aho_corasick::AhoCorasick;
 
-/// Placeholder substituted for any redacted value.
 pub const REDACTED: &str = "«redacted»";
 
-/// Key-name substrings that mark a value as credential-like. Matched
-/// case-insensitively as a substring, so `access_token` and `clientSecret` are
-/// covered by `token` and `secret`.
-///
-/// Substrings only — no bare `key` or `auth`, which would swallow `key=CPU`
-/// and every `authorized-*` annotation without protecting anything.
 pub const CREDENTIAL_HINTS: &[&str] = &[
     "token",
     "password",
@@ -48,21 +27,27 @@ pub const CREDENTIAL_HINTS: &[&str] = &[
     "cookie",
 ];
 
-/// Extra literals `text` looks for that aren't key names: the two header
-/// schemes that carry a credential inline, the JWT prefix, URL userinfo, and
-/// PEM private key blocks.
 const SPECIALS: &[&str] = &["bearer", "basic", "eyj", "://", "-----begin "];
 
-/// Where a value ends when it isn't quoted.
 const TERMINATORS: &[u8] = b" \t\r\n,;&\"'}])";
 
-/// Header schemes whose value runs to end of line rather than to the next
-/// space (`Authorization: Bearer <jwt>` is one credential, not two tokens).
 const SCHEMES: &[&str] = &["bearer", "basic", "negotiate", "digest"];
 
 const PEM_BEGIN: &[u8] = b"-----begin ";
 const PEM_END: &[u8] = b"-----end ";
 const PEM_DASHES: &[u8] = b"-----";
+
+enum MatchKind {
+    CredentialHint,
+    Special(&'static str),
+}
+
+fn classify_match(idx: usize) -> MatchKind {
+    match idx.checked_sub(CREDENTIAL_HINTS.len()) {
+        None => MatchKind::CredentialHint,
+        Some(special) => MatchKind::Special(SPECIALS[special]),
+    }
+}
 
 fn matcher() -> &'static AhoCorasick {
     static MATCHER: OnceLock<AhoCorasick> = OnceLock::new();
@@ -70,33 +55,21 @@ fn matcher() -> &'static AhoCorasick {
         let patterns: Vec<&str> = CREDENTIAL_HINTS.iter().chain(SPECIALS).copied().collect();
         AhoCorasick::builder()
             .ascii_case_insensitive(true)
-            .match_kind(MatchKind::LeftmostLongest)
+            .match_kind(aho_corasick::MatchKind::LeftmostLongest)
             .build(patterns)
             .expect("static redaction patterns")
     })
 }
 
-/// Whether `key` names a credential (case-insensitive substring match against
-/// [`CREDENTIAL_HINTS`]).
-///
-/// Runs against every annotation key of every object in a diagnostic bundle,
-/// so it reuses the shared matcher — one pass, no lowercased copy of the key.
-/// [`SPECIALS`] share that matcher and are not key names, hence the index
-/// check.
 pub fn is_credential_key(key: &str) -> bool {
-    matcher()
-        .find_iter(key)
-        .any(|m| m.pattern().as_usize() < CREDENTIAL_HINTS.len())
+    matcher().find_iter(key).any(|m| {
+        matches!(
+            classify_match(m.pattern().as_usize()),
+            MatchKind::CredentialHint
+        )
+    })
 }
 
-/// Replace credential-like values and literal IP addresses with [`REDACTED`].
-///
-/// Recognises `key=value` / `key: value` (quoted or bare) for any key matching
-/// [`CREDENTIAL_HINTS`], `Bearer`/`Basic` header values, bare JWTs, and URL
-/// userinfo (`https://user:pass@host` → `https://«redacted»@host`).
-///
-/// Borrows when there is nothing to redact, which is the overwhelmingly common
-/// case — this runs on every structured log field.
 pub fn text(input: &str) -> Cow<'_, str> {
     match credentials(input) {
         Cow::Borrowed(value) => ip_addresses(value),
@@ -157,11 +130,6 @@ fn ip_addresses(input: &str) -> Cow<'_, str> {
     }
 }
 
-/// When a candidate immediately precedes an identifier character (e.g.
-/// `10.40.0.3:http`, `10.40.0.3:6443:tls`, `10.40.0.3:error`,
-/// `2001:db8::1:refused`), trim back to the last single `:` separator so the
-/// trailing word fragment does not prevent IP recognition. Rejects `::`
-/// namespace paths (`foo::bar`, `std::fmt`) and candidates with no `:`.
 fn trim_attached_right(cand: &str) -> Option<&str> {
     let colon = cand.rfind(':')?;
     let prefix = &cand[..colon];
@@ -171,8 +139,6 @@ fn trim_attached_right(cand: &str) -> Option<&str> {
     Some(prefix)
 }
 
-/// Handle all-hex trailing labels after a single `:` (e.g. `10.40.0.3:bad` or
-/// `10.40.0.3:6443:dead`) when the full candidate did not parse as an address.
 fn trim_trailing_hex_label(raw: &str) -> Option<&str> {
     let colon = raw.rfind(':')?;
     let prefix = &raw[..colon];
@@ -194,10 +160,6 @@ fn find_ip_in_candidate(input: &str, cand_start: usize, raw: &str) -> Option<(us
     let mut offset = 0;
 
     if attached_left {
-        // The leading hex characters belong to a preceding identifier such as
-        // `node:10.0.0.1` or `failed:10.40.0.3:6443`. Skip past the single `:`
-        // separator (preserving `::` namespace paths like `foo::dead::beef`,
-        // while allowing `:::` when a label precedes a `::` IPv6 address).
         let colon = raw.find(':')?;
         if raw[colon..].starts_with("::") && !raw[colon..].starts_with(":::") {
             return None;
@@ -211,8 +173,6 @@ fn find_ip_in_candidate(input: &str, cand_start: usize, raw: &str) -> Option<(us
         return Some((offset, len));
     }
 
-    // Handle all-hex label prefixes before a single `:`, such as `bad:10.0.0.1`
-    // or `deadbeef:2001:db8::1`.
     while let Some(rel_colon) = raw[offset..].find(':') {
         let seg = &raw[offset..offset + rel_colon];
         let after_colon = &raw[offset + rel_colon..];
@@ -248,30 +208,21 @@ fn ip_name_char(ch: char) -> bool {
     ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.')
 }
 
-/// [`text`] without the IP address pass: only credential-like values. For
-/// text that has to stay usable, such as a command the user is told to run.
 pub fn credentials(input: &str) -> Cow<'_, str> {
     let bytes = input.as_bytes();
     let mut out: Option<String> = None;
     let mut last = 0usize;
 
     for m in matcher().find_iter(input) {
-        // A previous value already swallowed this match (`token=Bearer x`).
         if m.start() < last {
             continue;
         }
-        let span = if m.pattern().as_usize() < CREDENTIAL_HINTS.len() {
-            key_value_span(input, m.start(), m.end())
-        } else {
-            match SPECIALS[m.pattern().as_usize() - CREDENTIAL_HINTS.len()] {
-                "://" => userinfo_span(bytes, m.end()),
-                // A JWT loose in an error message, with no key naming it.
-                "eyj" => jwt_span(input, m.start()),
-                // A PEM private key block (`-----BEGIN ... PRIVATE KEY-----`).
-                "-----begin " => pem_private_key_span(bytes, m.start()),
-                // `Bearer <token>` / `Basic <b64>` reached without a key in front of it.
-                _ => standalone_scheme_span(input, m.start(), m.end()),
-            }
+        let span = match classify_match(m.pattern().as_usize()) {
+            MatchKind::CredentialHint => key_value_span(input, m.start(), m.end()),
+            MatchKind::Special("://") => userinfo_span(bytes, m.end()),
+            MatchKind::Special("eyj") => jwt_span(input, m.start()),
+            MatchKind::Special("-----begin ") => pem_private_key_span(bytes, m.start()),
+            MatchKind::Special(_) => standalone_scheme_span(input, m.start(), m.end()),
         };
         let Some((start, end)) = span else { continue };
         let out = out.get_or_insert_with(|| String::with_capacity(input.len()));
@@ -289,9 +240,6 @@ pub fn credentials(input: &str) -> Cow<'_, str> {
     }
 }
 
-/// Whether `flag` is a CLI long option naming a credential whose next argument
-/// is a secret value (e.g. `--token`, `--password`, `--api-key`), excluding
-/// boolean toggle flags such as `--enable-bootstrap-token-auth`.
 pub(crate) fn is_credential_cli_flag(flag: &str) -> bool {
     let Some(rest) = flag.strip_prefix("--") else {
         return false;
@@ -322,9 +270,6 @@ pub(crate) fn is_credential_cli_flag(flag: &str) -> bool {
     )
 }
 
-/// The value span following a credential key that spans `key_start..after_key`,
-/// or `None` when the key isn't actually introducing a value (`kind=secrets`,
-/// the word "password" in prose).
 fn key_value_span(input: &str, key_start: usize, after_key: usize) -> Option<(usize, usize)> {
     let bytes = input.as_bytes();
     let mut i = after_key;
@@ -335,8 +280,6 @@ fn key_value_span(input: &str, key_start: usize, after_key: usize) -> Option<(us
         i += 1;
     }
     let key_end = i;
-    // Closing quote(s) of a quoted or JSON-escaped key ("client-secret": …,
-    // \"token\": …), then any horizontal padding before the separator.
     let mut saw_quote = false;
     while i < bytes.len() {
         match bytes[i] {
@@ -401,11 +344,12 @@ fn value_span(
     match bytes.get(i) {
         Some(&q @ (b'"' | b'\'')) => quoted_value_span(bytes, i + 1, q),
         Some(&b) => {
-            if is_yaml_colon
-                && matches!(b, b'|' | b'>')
-                && let Some(block) = yaml_block_scalar_span(bytes, key_start, i)
-            {
-                return block;
+            if is_yaml_colon && matches!(b, b'|' | b'>') {
+                match yaml_block_scalar_span(bytes, key_start, i) {
+                    BlockScalar::Span(start, end) => return Some((start, end)),
+                    BlockScalar::Empty => return None,
+                    BlockScalar::NotBlock => {}
+                }
             }
             if reject_leading_dash && (b == b'-' || TERMINATORS.contains(&b)) {
                 return None;
@@ -413,8 +357,6 @@ fn value_span(
             if let Some(span) = pem_private_key_span(bytes, i) {
                 return Some(span);
             }
-            // `Authorization: Bearer <jwt>` — the scheme word is part of the
-            // credential's shape, so the whole rest of the line goes.
             if let Some(span) = scheme_here(bytes, i) {
                 return Some(span);
             }
@@ -447,17 +389,14 @@ fn escaped_quoted_value_span(bytes: &[u8], start: usize, q: u8) -> Option<(usize
             c if c == q => break,
             b'\\' => {
                 if bytes.get(end + 1) == Some(&q) {
-                    // Closing escaped quote (`\"` / `\'`).
                     break;
                 }
                 if bytes.get(end + 1) == Some(&b'\\') {
                     if bytes.get(end + 2) == Some(&b'\\')
                         && matches!(bytes.get(end + 3), Some(&c) if c == q || c == b'\\')
                     {
-                        // Inner escaped quote (`\\\"`) or literal backslash (`\\\\`).
                         end += 4;
                     } else {
-                        // Outer escaped backslash (`\\`).
                         end += 2;
                     }
                 } else if bytes.get(end + 1).is_some_and(u8::is_ascii) {
@@ -472,14 +411,13 @@ fn escaped_quoted_value_span(bytes: &[u8], start: usize, q: u8) -> Option<(usize
     (end > start).then_some((start, end))
 }
 
-/// If `scalar_pos` starts a YAML block scalar header (`|` or `>` followed by
-/// optional indicators/comment and a line break), returns `Some(span)` where
-/// `span` covers the indented block body (or `Some(None)` if the block is empty).
-fn yaml_block_scalar_span(
-    bytes: &[u8],
-    key_start: usize,
-    scalar_pos: usize,
-) -> Option<Option<(usize, usize)>> {
+enum BlockScalar {
+    NotBlock,
+    Empty,
+    Span(usize, usize),
+}
+
+fn yaml_block_scalar_span(bytes: &[u8], key_start: usize, scalar_pos: usize) -> BlockScalar {
     let mut p = scalar_pos + 1;
     let mut saw_chomp = false;
     let mut explicit_indent: Option<usize> = None;
@@ -506,7 +444,7 @@ fn yaml_block_scalar_span(
         Some(b'\n') => p + 1,
         Some(b'\r') if bytes.get(p + 1) == Some(&b'\n') => p + 2,
         Some(b'\r') => p + 1,
-        _ => return None,
+        _ => return BlockScalar::NotBlock,
     };
 
     let key_line_start = bytes[..key_start]
@@ -555,7 +493,10 @@ fn yaml_block_scalar_span(
         };
     }
 
-    Some(content_start.map(|start| (start, content_end)))
+    match content_start {
+        Some(start) => BlockScalar::Span(start, content_end),
+        None => BlockScalar::Empty,
+    }
 }
 
 fn pem_private_key_span(bytes: &[u8], at: usize) -> Option<(usize, usize)> {
@@ -599,8 +540,6 @@ fn contains_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> bool {
     find_bytes_case_insensitive(haystack, needle).is_some()
 }
 
-/// Span of the JWT starting at `at` — case-sensitive `eyJ` preceded by a
-/// non-token boundary, with three non-empty `.`-separated segments.
 fn jwt_span(input: &str, at: usize) -> Option<(usize, usize)> {
     let bytes = input.as_bytes();
     if !bytes[at..].starts_with(b"eyJ") {
@@ -634,8 +573,6 @@ fn jwt_span(input: &str, at: usize) -> Option<(usize, usize)> {
     Some((at, end))
 }
 
-/// Span of a standalone `Bearer`/`Basic` credential with word boundaries before
-/// and ASCII whitespace after the scheme word.
 fn standalone_scheme_span(input: &str, start: usize, after: usize) -> Option<(usize, usize)> {
     if input[..start]
         .chars()
@@ -647,7 +584,6 @@ fn standalone_scheme_span(input: &str, start: usize, after: usize) -> Option<(us
     scheme_span(input.as_bytes(), after)
 }
 
-/// Span of a `Bearer`/`Basic` credential whose scheme word ends at `after`.
 fn scheme_span(bytes: &[u8], after: usize) -> Option<(usize, usize)> {
     if !matches!(bytes.get(after), Some(b' ' | b'\t')) {
         return None;
@@ -661,9 +597,6 @@ fn scheme_span(bytes: &[u8], after: usize) -> Option<(usize, usize)> {
     (end > start).then_some((start, end))
 }
 
-/// Whether a header scheme word starts at `at` and, if so, the span of the
-/// credential after it. The scheme name itself stays: `Bearer «redacted»` says
-/// which auth path the request took, which is exactly what a log is for.
 fn scheme_here(bytes: &[u8], at: usize) -> Option<(usize, usize)> {
     let rest = &bytes[at..];
     for scheme in SCHEMES {
@@ -678,7 +611,6 @@ fn scheme_here(bytes: &[u8], at: usize) -> Option<(usize, usize)> {
     None
 }
 
-/// Userinfo between a `://` ending at `after` and the authority's last `@`.
 fn userinfo_span(bytes: &[u8], after: usize) -> Option<(usize, usize)> {
     let authority_end = bytes[after..]
         .iter()
@@ -860,8 +792,6 @@ mod tests {
 
     #[test]
     fn redacts_bearer_header_to_end_of_line() {
-        // The scheme name survives; everything after it does not, so a token
-        // with a space in it cannot slip through on the tail.
         assert_eq!(
             red("authorization: Bearer eyJhbGciOi.J9.sig"),
             format!("authorization: Bearer {REDACTED}")
@@ -898,8 +828,6 @@ mod tests {
 
     #[test]
     fn keeps_resource_plurals_and_prose() {
-        // The one false positive that would matter: `secrets` is a kind name
-        // that shows up in discovery output and every log line about them.
         assert_eq!(
             red("event=watch.start kind=secrets ns=default"),
             "event=watch.start kind=secrets ns=default"

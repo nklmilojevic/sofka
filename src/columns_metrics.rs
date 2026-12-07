@@ -97,7 +97,6 @@ impl MetricColumn {
         )
     }
 
-    /// Sources computed from the pods scheduled on each node.
     pub fn node_load(self) -> bool {
         matches!(
             self,
@@ -185,9 +184,6 @@ fn intern(name: &str) -> &'static str {
     leaked
 }
 
-/// Any resource quantity in thousandths of its unit. Requests and allocatable
-/// share the scale, so only their ratio matters.
-/// `i128` keeps petabyte-scale memory from saturating once scaled and summed.
 fn quantity_milli(s: &str) -> Option<i128> {
     let value = crate::views::parse_quantity(s)?;
     if value < 0.0 {
@@ -216,8 +212,6 @@ fn committed_pct(
     Some((used as f64 / base as f64 * 100.0).round() as i64)
 }
 
-/// What the pods bound to one node commit: the pod count and the summed
-/// requests and limits per resource, in [`quantity_milli`] units.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NodeLoad {
     pub pods: usize,
@@ -258,7 +252,6 @@ impl PodLoad {
     }
 }
 
-/// Per-node totals kept incrementally from a pod watch, keyed by pod.
 #[derive(Debug, Default)]
 pub struct NodeLoads {
     pods: HashMap<String, PodLoad>,
@@ -271,7 +264,6 @@ impl NodeLoads {
         self.nodes.clear();
     }
 
-    /// Record the latest version of `pod`. Returns whether any node changed.
     pub fn apply(&mut self, key: String, pod: &DynamicObject) -> bool {
         match PodLoad::of(pod) {
             Some(load) => {
@@ -288,7 +280,6 @@ impl NodeLoads {
         }
     }
 
-    /// Forget a pod. Returns whether any node changed.
     pub fn remove(&mut self, key: &str) -> bool {
         match self.pods.remove(key) {
             Some(old) => {
@@ -341,9 +332,9 @@ impl NodeLoads {
     }
 }
 
-/// A pod's requests or limits as the scheduler and `kubectl describe node`
-/// count them: app containers and native sidecars summed, raised to the
-/// largest init container step, plus overhead. Pod-level declarations win.
+// A pod's requests or limits as the scheduler and `kubectl describe node`
+// count them: app containers and native sidecars summed, raised to the
+// largest init container step, plus overhead. Pod-level declarations win.
 fn pod_effective(pod: &DynamicObject, section: &str) -> BTreeMap<String, i128> {
     let read = |resources: Option<&Value>| quantities(resources.and_then(|r| r.get(section)));
     let add = |into: &mut BTreeMap<String, i128>, from: &BTreeMap<String, i128>| {
@@ -404,8 +395,6 @@ fn quantities(list: Option<&Value>) -> BTreeMap<String, i128> {
         .collect()
 }
 
-// These totals describe application containers and native sidecars after startup.
-// Pod-level declarations take precedence. Init peaks and overhead are excluded.
 fn pod_resource(obj: &DynamicObject, cpu: bool, limit: bool) -> Option<i64> {
     let resource = if cpu { "cpu" } else { "memory" };
     let section = if limit { "limits" } else { "requests" };
@@ -461,8 +450,6 @@ mod tests {
             .unwrap()
         };
         let res = |cpu: &str| json!({"requests": {"cpu": cpu}, "limits": {"cpu": cpu}});
-        // Sidecars add to the app containers; a plain init container only
-        // raises the total when its step, plus earlier sidecars, is larger.
         let p = pod(json!({
             "nodeName": "n",
             "overhead": {"cpu": "100m", "memory": "64Mi"},

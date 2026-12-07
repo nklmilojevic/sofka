@@ -1,9 +1,13 @@
 use super::*;
 use std::sync::Mutex;
 
-type Respond = dyn Fn(&str, &str, usize) -> (u16, TestBody) + Send + Sync;
+enum MockResponse {
+    Reply(u16, TestBody),
+    Hang,
+}
 
-/// A response body fed by `rx`, ending when its sender is dropped.
+type Respond = dyn Fn(&str, &str, usize) -> MockResponse + Send + Sync;
+
 fn channel_body(rx: mpsc::Receiver<String>) -> TestBody {
     http_body_util::StreamBody::new(
         futures_util::stream::unfold(rx, |mut rx| async move {
@@ -17,7 +21,6 @@ fn channel_body(rx: mpsc::Receiver<String>) -> TestBody {
     )
 }
 
-/// The receiver for the first request that takes it, an idle body after.
 fn take_body(slot: &Mutex<Option<mpsc::Receiver<String>>>) -> TestBody {
     match slot.lock().unwrap().take() {
         Some(rx) => channel_body(rx),
@@ -25,8 +28,6 @@ fn take_body(slot: &Mutex<Option<mpsc::Receiver<String>>>) -> TestBody {
     }
 }
 
-/// Serve the API from `respond(path, query, nth)`, where `nth` counts earlier
-/// requests to the same path. Returns every `path?query` it saw.
 fn serve(app: &mut App, respond: Arc<Respond>) -> Arc<Mutex<Vec<String>>> {
     let requests = Arc::new(Mutex::new(Vec::<String>::new()));
     let seen = requests.clone();
@@ -43,13 +44,12 @@ fn serve(app: &mut App, respond: Arc<Respond>) -> Arc<Mutex<Vec<String>>> {
                 seen.push(format!("{path}?{query}"));
                 nth
             };
-            let (status, body) = respond(&path, &query, nth);
+            let response = respond(&path, &query, nth);
             async move {
-                // 0 stands for a request that never answers, as one sent
-                // before the machine slept.
-                if status == 0 {
-                    std::future::pending::<()>().await;
-                }
+                let (status, body) = match response {
+                    MockResponse::Reply(status, body) => (status, body),
+                    MockResponse::Hang => std::future::pending().await,
+                };
                 Ok::<_, std::convert::Infallible>(
                     http::Response::builder().status(status).body(body).unwrap(),
                 )
@@ -83,15 +83,17 @@ fn pod_logs_app() -> (App, Receiver<Msg>) {
     (app, rx)
 }
 
-/// The pod a selector test reads by name, if `path` is one.
-fn named_pod(path: &str) -> Option<(u16, TestBody)> {
+fn named_pod(path: &str) -> Option<MockResponse> {
     let name = path.strip_prefix("/api/v1/namespaces/default/pods/")?;
     let uid = name.strip_prefix("web-")?;
-    Some((200, closed_body(pod_json(name, uid, 0).to_string())))
+    Some(MockResponse::Reply(
+        200,
+        closed_body(pod_json(name, uid, 0).to_string()),
+    ))
 }
 
-fn not_found() -> (u16, TestBody) {
-    (
+fn not_found() -> MockResponse {
+    MockResponse::Reply(
         404,
         closed_body(
             json!({"kind": "Status", "apiVersion": "v1", "status": "Failure",
@@ -133,20 +135,19 @@ async fn followed_logs_resume_after_a_container_restart_without_repeating_lines(
         Arc::new(|path, _query, nth| {
             if path.ends_with("/log") {
                 if nth == 0 {
-                    (
+                    MockResponse::Reply(
                         200,
                         closed_body("2026-10-06T10:00:00.5Z one\n2026-10-06T10:00:01.2Z two\n"),
                     )
                 } else {
-                    (
+                    MockResponse::Reply(
                         200,
                         open_body("2026-10-06T10:00:01.2Z two\n2026-10-06T10:00:02Z three\n"),
                     )
                 }
             } else {
-                // The check before the first request sees no restarts yet.
                 let restarts = if nth == 0 { 0 } else { 1 };
-                (
+                MockResponse::Reply(
                     200,
                     closed_body(pod_json("web", "u1", restarts).to_string()),
                 )
@@ -178,9 +179,9 @@ async fn followed_logs_stop_when_the_pod_is_deleted() {
         &mut app,
         Arc::new(|path, _query, nth| {
             if path.ends_with("/log") {
-                (200, closed_body("2026-10-06T10:00:00Z bye\n"))
+                MockResponse::Reply(200, closed_body("2026-10-06T10:00:00Z bye\n"))
             } else if nth == 0 {
-                (200, closed_body(pod_json("web", "u1", 0).to_string()))
+                MockResponse::Reply(200, closed_body(pod_json("web", "u1", 0).to_string()))
             } else {
                 not_found()
             }
@@ -204,9 +205,9 @@ async fn refused_follow_streams_report_once_and_stop() {
         &mut app,
         Arc::new(|path, _query, _nth| {
             if !path.ends_with("/log") {
-                return (200, closed_body(pod_json("web", "u1", 0).to_string()));
+                return MockResponse::Reply(200, closed_body(pod_json("web", "u1", 0).to_string()));
             }
-            (
+            MockResponse::Reply(
                 403,
                 closed_body(
                     json!({"kind": "Status", "apiVersion": "v1", "status": "Failure",
@@ -237,29 +238,26 @@ async fn workload_logs_follow_pods_a_rollout_creates() {
         &mut app,
         Arc::new(|path, query, _nth| {
             if path.ends_with("/web-a/log") {
-                (200, open_body("2099-01-01T10:00:00Z from a\n"))
+                MockResponse::Reply(200, open_body("2099-01-01T10:00:00Z from a\n"))
             } else if path.ends_with("/web-b/log") {
-                (200, open_body("2099-01-01T10:00:05Z from b\n"))
+                MockResponse::Reply(200, open_body("2099-01-01T10:00:05Z from b\n"))
             } else if let Some(pod) = named_pod(path) {
                 pod
             } else if query.contains("watch=true") {
                 let added = json!({"type": "ADDED", "object": pod_json("web-b", "b", 0)});
-                (200, open_body(format!("{added}\n")))
+                MockResponse::Reply(200, open_body(format!("{added}\n")))
             } else {
                 assert!(query.contains("labelSelector=app%3Dweb"), "{query}");
                 let list = json!({"apiVersion": "v1", "kind": "PodList",
                     "metadata": {"resourceVersion": "1"},
                     "items": [pod_json("web-a", "a", 0)]});
-                (200, closed_body(list.to_string()))
+                MockResponse::Reply(200, closed_body(list.to_string()))
             }
         }),
     );
     app.handle_key(press(KeyCode::Char('l'))).unwrap();
     wait_for(&mut app, &mut rx, "from b").await;
 
-    // The new pod can arrive before or after the first pod's lines. Lines
-    // are dated in the future: a notice that arrives before any line sorts
-    // at the current time.
     let text = app.filtered_log_text();
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines.len(), 3, "{text}");
@@ -285,15 +283,15 @@ async fn waking_from_sleep_reconnects_followed_logs() {
         Arc::new(|path, _query, nth| {
             if path.ends_with("/log") {
                 if nth == 0 {
-                    (200, open_body("2026-10-06T10:00:00Z before\n"))
+                    MockResponse::Reply(200, open_body("2026-10-06T10:00:00Z before\n"))
                 } else {
-                    (
+                    MockResponse::Reply(
                         200,
                         open_body("2026-10-06T10:00:00Z before\n2026-10-06T10:00:09Z after\n"),
                     )
                 }
             } else {
-                (200, closed_body(pod_json("web", "u1", 0).to_string()))
+                MockResponse::Reply(200, closed_body(pod_json("web", "u1", 0).to_string()))
             }
         }),
     );
@@ -320,14 +318,14 @@ async fn a_recreated_pod_is_read_from_its_first_line() {
         Arc::new(|path, _query, nth| {
             if path.ends_with("/log") {
                 if nth == 0 {
-                    (200, closed_body("2026-10-06T10:00:05Z old\n"))
+                    MockResponse::Reply(200, closed_body("2026-10-06T10:00:05Z old\n"))
                 } else {
-                    (200, open_body("2026-10-06T10:00:01Z new\n"))
+                    MockResponse::Reply(200, open_body("2026-10-06T10:00:01Z new\n"))
                 }
             } else if nth == 0 {
-                (200, closed_body(pod_json("web", "u1", 0).to_string()))
+                MockResponse::Reply(200, closed_body(pod_json("web", "u1", 0).to_string()))
             } else {
-                (200, closed_body(pod_json("web", "u2", 0).to_string()))
+                MockResponse::Reply(200, closed_body(pod_json("web", "u2", 0).to_string()))
             }
         }),
     );
@@ -350,8 +348,10 @@ async fn a_pod_deleted_between_streams_is_reported_not_refused() {
     serve(
         &mut app,
         Arc::new(|path, _query, nth| match (path.ends_with("/log"), nth) {
-            (true, 0) => (200, closed_body("2026-10-06T10:00:00Z bye\n")),
-            (false, 0) => (200, closed_body(pod_json("web", "u1", 0).to_string())),
+            (true, 0) => MockResponse::Reply(200, closed_body("2026-10-06T10:00:00Z bye\n")),
+            (false, 0) => {
+                MockResponse::Reply(200, closed_body(pod_json("web", "u1", 0).to_string()))
+            }
             _ => not_found(),
         }),
     );
@@ -369,15 +369,14 @@ async fn waking_interrupts_a_log_request_that_never_answers() {
     serve(
         &mut app,
         Arc::new(|path, _query, nth| match (path.ends_with("/log"), nth) {
-            (true, 0) => (0, open_body("")),
-            (true, _) => (200, open_body("2026-10-06T10:00:00Z after\n")),
-            _ => (200, closed_body(pod_json("web", "u1", 0).to_string())),
+            (true, 0) => MockResponse::Hang,
+            (true, _) => MockResponse::Reply(200, open_body("2026-10-06T10:00:00Z after\n")),
+            _ => MockResponse::Reply(200, closed_body(pod_json("web", "u1", 0).to_string())),
         }),
     );
     app.handle_key(press(KeyCode::Char('l'))).unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
     super::resume::tick_after_sleep(&mut app, Duration::from_secs(8 * 60 * 60));
-    // Well inside the 30-second open timeout.
     wait_for(&mut app, &mut rx, "after").await;
 }
 
@@ -394,10 +393,10 @@ fn selector_logs_app() -> (App, Receiver<Msg>) {
     (app, rx)
 }
 
-fn pod_list(pod: serde_json::Value) -> (u16, TestBody) {
+fn pod_list(pod: serde_json::Value) -> MockResponse {
     let list = json!({"apiVersion": "v1", "kind": "PodList",
         "metadata": {"resourceVersion": "1"}, "items": [pod]});
-    (200, closed_body(list.to_string()))
+    MockResponse::Reply(200, closed_body(list.to_string()))
 }
 
 #[tokio::test]
@@ -411,11 +410,11 @@ async fn a_pod_that_leaves_the_selector_stops_streaming() {
         &mut app,
         Arc::new(move |path, query, _nth| {
             if path.ends_with("/log") {
-                (200, take_body(&logs))
+                MockResponse::Reply(200, take_body(&logs))
             } else if let Some(pod) = named_pod(path) {
                 pod
             } else if query.contains("watch=true") {
-                (200, take_body(&watch))
+                MockResponse::Reply(200, take_body(&watch))
             } else {
                 pod_list(pod_json("web-a", "a", 0))
             }
@@ -457,11 +456,11 @@ async fn a_refused_pod_watch_keeps_existing_streams_and_stops_asking() {
         &mut app,
         Arc::new(|path, query, _nth| {
             if path.ends_with("/log") {
-                (200, open_body("2026-10-06T10:00:00Z still here\n"))
+                MockResponse::Reply(200, open_body("2026-10-06T10:00:00Z still here\n"))
             } else if let Some(pod) = named_pod(path) {
                 pod
             } else if query.contains("watch=true") {
-                (
+                MockResponse::Reply(
                     403,
                     closed_body(
                         json!({"kind": "Status", "apiVersion": "v1", "status": "Failure",
@@ -495,9 +494,9 @@ async fn a_marked_pod_replaced_before_its_stream_opens_is_never_streamed() {
         &mut app,
         Arc::new(|path, _query, _nth| {
             if path.ends_with("/log") {
-                (200, open_body("2026-10-06T10:00:00Z unmarked\n"))
+                MockResponse::Reply(200, open_body("2026-10-06T10:00:00Z unmarked\n"))
             } else {
-                (200, closed_body(pod_json("web", "u2", 0).to_string()))
+                MockResponse::Reply(200, closed_body(pod_json("web", "u2", 0).to_string()))
             }
         }),
     );
@@ -519,17 +518,15 @@ async fn a_pod_replaced_before_its_stream_opens_is_read_once_from_its_start() {
         &mut app,
         Arc::new(|path, _query, _nth| {
             if path.ends_with("/log") {
-                (200, open_body("2026-10-06T10:00:05Z first\n"))
+                MockResponse::Reply(200, open_body("2026-10-06T10:00:05Z first\n"))
             } else {
-                (200, closed_body(pod_json("web", "u2", 0).to_string()))
+                MockResponse::Reply(200, closed_body(pod_json("web", "u2", 0).to_string()))
             }
         }),
     );
     app.handle_key(press(KeyCode::Char('l'))).unwrap();
     wait_for(&mut app, &mut rx, "first").await;
 
-    // The notice has no timestamp of its own, so its place among the lines
-    // depends on the clock; only membership is fixed.
     let text = app.filtered_log_text();
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines.len(), 2, "{text}");
@@ -548,15 +545,16 @@ async fn waking_interrupts_a_pod_check_that_never_answers() {
     serve(
         &mut app,
         Arc::new(|path, _query, nth| match (path.ends_with("/log"), nth) {
-            (false, 0) => (0, open_body("")),
-            (false, _) => (200, closed_body(pod_json("web", "u1", 0).to_string())),
-            (true, _) => (200, open_body("2026-10-06T10:00:00Z back\n")),
+            (false, 0) => MockResponse::Hang,
+            (false, _) => {
+                MockResponse::Reply(200, closed_body(pod_json("web", "u1", 0).to_string()))
+            }
+            (true, _) => MockResponse::Reply(200, open_body("2026-10-06T10:00:00Z back\n")),
         }),
     );
     app.handle_key(press(KeyCode::Char('l'))).unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
     super::resume::tick_after_sleep(&mut app, Duration::from_secs(8 * 60 * 60));
-    // Well inside the 10-second pod check timeout.
     tokio::time::timeout(Duration::from_secs(5), async {
         while !app.filtered_log_text().contains("back") {
             app.handle_msg(rx.recv().await.unwrap());
@@ -574,9 +572,9 @@ async fn a_marked_pod_is_not_streamed_until_its_identity_is_confirmed() {
         &mut app,
         Arc::new(|path, _query, nth| {
             if path.ends_with("/log") {
-                (200, open_body("2026-10-06T10:00:00Z unmarked\n"))
+                MockResponse::Reply(200, open_body("2026-10-06T10:00:00Z unmarked\n"))
             } else if nth == 0 {
-                (
+                MockResponse::Reply(
                     500,
                     closed_body(
                         json!({"kind": "Status", "apiVersion": "v1", "status": "Failure",
@@ -585,7 +583,7 @@ async fn a_marked_pod_is_not_streamed_until_its_identity_is_confirmed() {
                     ),
                 )
             } else {
-                (200, closed_body(pod_json("web", "u2", 0).to_string()))
+                MockResponse::Reply(200, closed_body(pod_json("web", "u2", 0).to_string()))
             }
         }),
     );
@@ -605,7 +603,7 @@ async fn a_pod_that_fails_while_its_container_waits_ends_the_stream() {
         &mut app,
         Arc::new(|path, _query, nth| {
             if path.ends_with("/log") {
-                (
+                MockResponse::Reply(
                     400,
                     closed_body(
                         json!({"kind": "Status", "apiVersion": "v1", "status": "Failure",
@@ -619,7 +617,7 @@ async fn a_pod_that_fails_while_its_container_waits_ends_the_stream() {
                 if nth > 0 {
                     pod["status"]["phase"] = json!("Failed");
                 }
-                (200, closed_body(pod.to_string()))
+                MockResponse::Reply(200, closed_body(pod.to_string()))
             }
         }),
     );
@@ -628,8 +626,8 @@ async fn a_pod_that_fails_while_its_container_waits_ends_the_stream() {
     assert_eq!(app.filtered_log_text(), "[sofka] pod failed; stream ended");
 }
 
-fn forbidden() -> (u16, TestBody) {
-    (
+fn forbidden() -> MockResponse {
+    MockResponse::Reply(
         403,
         closed_body(
             json!({"kind": "Status", "apiVersion": "v1", "status": "Failure",
@@ -647,7 +645,7 @@ async fn a_marked_pod_is_confirmed_by_listing_when_get_is_refused() {
         &mut app,
         Arc::new(|path, query, _nth| {
             if path.ends_with("/log") {
-                (200, open_body("2026-10-06T10:00:00Z unmarked\n"))
+                MockResponse::Reply(200, open_body("2026-10-06T10:00:00Z unmarked\n"))
             } else if path.ends_with("/pods/web") {
                 forbidden()
             } else {
@@ -672,7 +670,7 @@ async fn a_marked_pod_that_cannot_be_read_is_not_streamed() {
         &mut app,
         Arc::new(|path, _query, _nth| {
             if path.ends_with("/log") {
-                (200, open_body("2026-10-06T10:00:00Z unchecked\n"))
+                MockResponse::Reply(200, open_body("2026-10-06T10:00:00Z unchecked\n"))
             } else {
                 forbidden()
             }

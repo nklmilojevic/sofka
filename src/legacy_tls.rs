@@ -1,5 +1,3 @@
-//! Kubernetes TLS compatibility and the shared HTTP transport.
-
 use std::{fmt, future::Future, pin::Pin, sync::Arc, task::Poll, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -37,9 +35,6 @@ use x509_parser::prelude::*;
 
 type Builder = ClientBuilder<BoxService<Request<Body>, Response<Box<DynBody>>, BoxError>>;
 
-/// Request extension opting an individual request out of kube's default
-/// server retry policy (used by legacy per-group discovery probes so a broken
-/// 503 aggregated API server fails fast instead of stalling for minutes).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct NoRetry;
 
@@ -71,14 +66,9 @@ where
     }
 }
 
-/// Bound non-interactive exec auth plugin invocations so a stuck plugin cannot
-/// hang connection startup or token refresh indefinitely.
 const EXEC_PLUGIN_TIMEOUT: Duration = Duration::from_secs(30);
-/// Refresh exec bearer tokens this far ahead of their advertised expiry,
-/// matching kube-rs.
 const EXEC_TOKEN_REFRESH_MARGIN: SignedDuration = SignedDuration::from_secs(60);
 
-/// Error returned by the asynchronous detached exec auth plugin runner.
 #[derive(Debug)]
 pub(crate) enum ExecAuthError {
     MissingCommand,
@@ -402,8 +392,6 @@ pub(crate) async fn client_builder(
         .map(|(builder, _)| builder)
 }
 
-/// The client builder, plus the DER leaf of the certificate an exec plugin
-/// issued for it, if any.
 pub(crate) async fn client_builder_with_certificate(
     config: Config,
     allow_v1: bool,
@@ -414,7 +402,7 @@ pub(crate) async fn client_builder_with_certificate(
     if rustls::crypto::CryptoProvider::get_default().is_none() {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     }
-    let roots = crate::server_tls::configured_roots(&config);
+    let roots = crate::server_tls::pinned_server_roots(&config);
 
     let mut auth: Option<AuthLayer> = None;
     let mut exec_token: Option<ExecTokenLayer> = None;
@@ -535,15 +523,10 @@ fn v1_config(config: &Config, allow_v1: bool, original_error: kube::Error) -> Re
     legacy_config(config, chain)
 }
 
-/// Idle time before the kernel probes a connection, matching client-go's dialer.
 const KEEPALIVE_IDLE: Duration = Duration::from_secs(30);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 const KEEPALIVE_RETRIES: u32 = 3;
 
-/// The client sets no read timeout, so a request sent on a socket whose peer
-/// vanished (a laptop asleep on battery, a NAT that dropped the flow) would
-/// wait forever. Keepalive probes fail such a socket within about a minute
-/// without cutting off quiet watch, log, or port-forward streams.
 fn http_connector() -> HttpConnector {
     let mut connector = HttpConnector::new();
     connector.enforce_http(false);
@@ -557,9 +540,6 @@ fn https_proxy_connector(
     connector: HttpConnector,
     no_tls_resumption: bool,
 ) -> Result<HttpsConnector<HttpConnector>> {
-    // Verify HTTPS proxies exclusively against the OS/platform trust store:
-    // never inherit cluster `accept_invalid_certs`, private cluster CAs,
-    // `tls_server_name`, or client certificates onto the proxy hop.
     let mut proxy_tls = ClientConfig::builder()
         .with_native_roots()
         .context("loading system TLS roots for HTTPS proxy")?
@@ -684,7 +664,6 @@ fn legacy_config(config: &Config, chain: Vec<CertificateDer<'static>>) -> Result
     );
     let key = PrivateKeyDer::from_pem_slice(pem.expose_secret())
         .context("reading client private key PEM")?;
-    // Retain kube-rs server verification, native roots and CA file reloads.
     let mut tls = without_identity(config).rustls_client_config()?;
     let key = tls
         .crypto_provider()
@@ -706,7 +685,6 @@ fn proxy_auth<C>(proxy: &Uri, connector: Tunnel<C>) -> Result<Tunnel<C>> {
     if let Some(authority) = proxy.authority()
         && let Some((userinfo, _)) = authority.as_str().split_once('@')
     {
-        // URI userinfo is percent-encoded; Basic auth carries the raw bytes.
         let credentials = percent_decode_str(userinfo).collect::<Vec<u8>>();
         let header = format!("Basic {}", STANDARD.encode(credentials)).parse()?;
         return Ok(connector.with_auth(header));
@@ -865,7 +843,6 @@ mod tests {
             value
         }
 
-        /// The client's own socket, found by the local port the server saw.
         fn socket_bound_to(port: u16) -> RawFd {
             (0..4096)
                 .find(|&fd| {
@@ -1005,8 +982,6 @@ mod tests {
         assert!(client_builder(config, true, false).await.is_ok());
     }
 
-    // The test server trusts only the exact test certificates. It checks the
-    // handshake signature with their public keys, including the v1 key.
     #[derive(Debug)]
     struct PinnedClient;
 
@@ -1188,7 +1163,6 @@ mod tests {
                                 request.push(stream.read_u8().await.unwrap());
                                 assert!(request.len() < 16384);
                             }
-                            // Model an endpoint that loses the client identity on resumption.
                             let (status, body) = if reused {
                                 (
                                     "401 Unauthorized",
@@ -1377,7 +1351,6 @@ mod tests {
                 let client = crate::k8s::build_client(config, false, false)
                     .await
                     .unwrap();
-                // Token expiry is managed by the auth layer, not the TLS identity.
                 assert!(client.valid_until().is_none());
                 tokio::time::timeout(
                     std::time::Duration::from_secs(5),
@@ -1472,7 +1445,6 @@ printf '%s' "$SOFKA_TEST_EXEC_CREDENTIAL"
             let built = result.unwrap();
             assert!(built.has_certificate());
             let client = built.client;
-            // Single-shot async runner invokes the exec plugin exactly once.
             assert_eq!(count.trim(), "1");
             assert_eq!(client.valid_until().unwrap().to_string(), expected_expiry);
             tokio::time::timeout(
@@ -1564,7 +1536,6 @@ printf '%s' '{"apiVersion":"client.authentication.k8s.io/v1","kind":"ExecCredent
             let built = crate::k8s::build_exec_client(config, client_pem == CLIENT, false)
                 .await
                 .unwrap();
-            // Static client certificate must not be misidentified as an exec-issued cert.
             assert!(built.client.valid_until().is_none());
             assert!(!built.has_certificate());
             tokio::time::timeout(Duration::from_secs(5), built.client.apiserver_version())
@@ -2048,30 +2019,25 @@ printf '%s' '{"apiVersion":"client.authentication.k8s.io/v1","kind":"ExecCredent
             server_task.await.unwrap().unwrap();
         }
 
-        // Uppercase SOCKS5H:// with credentials.
         run_case(
             "127.0.0.1:0",
             |p| format!("SOCKS5H://alice:secret@127.0.0.1:{p}"),
             Some(("alice", "secret")),
         )
         .await;
-        // Empty password without colon (`user@host:port`).
         run_case(
             "127.0.0.1:0",
             |p| format!("socks5://user@127.0.0.1:{p}"),
             Some(("user", "")),
         )
         .await;
-        // Empty password with colon (`user:@host:port`).
         run_case(
             "127.0.0.1:0",
             |p| format!("socks5://user:@127.0.0.1:{p}"),
             Some(("user", "")),
         )
         .await;
-        // No-auth (`socks5://host:port`).
         run_case("127.0.0.1:0", |p| format!("socks5://127.0.0.1:{p}"), None).await;
-        // IPv6 proxy host with credentials (`socks5://user:pass@[::1]:port`).
         run_case(
             "[::1]:0",
             |p| format!("socks5://user:pass@[::1]:{p}"),

@@ -1,8 +1,5 @@
 use super::*;
 
-/// The kinds `:find` sweeps. A curated set rather than the whole discovery
-/// catalog: listing every CRD across all namespaces on each keypress would
-/// hammer the API server for kinds nobody names things in.
 const FIND_KINDS: &[&str] = &[
     "pods",
     "deployments",
@@ -21,13 +18,9 @@ const FIND_KINDS: &[&str] = &[
     "helmreleases",
 ];
 
-/// Bound on how many hits are kept (best scores first).
 const FIND_MAX_RESULTS: usize = 200;
 
 impl App {
-    /// `:find <text>` — fuzzy-search object names across the common kinds,
-    /// all namespaces, concurrently. Results open in a picker; `⏎` jumps to
-    /// the object as a name-filtered view of its kind.
     pub(super) fn start_find(&mut self, query: &str) {
         let query = query.trim().to_string();
         if query.is_empty() {
@@ -67,8 +60,6 @@ impl App {
             }))
             .await;
 
-            // Score after gathering: the matcher isn't Send, so it must not
-            // live across the await above.
             let matcher = crate::fuzzy::Fuzzy::new();
             let mut failed = 0usize;
             let mut scored: Vec<(i64, crate::store::FindItem)> = Vec::new();
@@ -92,13 +83,11 @@ impl App {
                     Err(_) => failed += 1,
                 }
             }
-            // Stable on purpose: `FindItem::ns` is not in the tie-break, so
-            // two hits that differ only by namespace compare equal here and an
-            // unstable sort would order them arbitrarily between runs.
             scored.sort_by(|a, b| {
                 b.0.cmp(&a.0)
                     .then_with(|| a.1.name.cmp(&b.1.name))
                     .then_with(|| a.1.plural.cmp(&b.1.plural))
+                    .then_with(|| a.1.ns.cmp(&b.1.ns))
             });
             let items: Vec<crate::store::FindItem> = scored
                 .into_iter()

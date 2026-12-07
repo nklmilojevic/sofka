@@ -5,8 +5,6 @@ pub(super) struct LogLineMeta {
     sort_time: Option<i128>,
     pub(super) pretty: Option<String>,
     record: Option<String>,
-    /// Styled parts of the record row, relative to where its body starts:
-    /// the source and `--timestamps` prefixes come before it.
     record_parts: Vec<RecordSpan>,
     record_body_len: usize,
     record_severity: Option<crate::logfilter::Severity>,
@@ -41,10 +39,6 @@ pub(super) fn truncate_log_line(mut line: String, max_bytes: usize) -> String {
     line
 }
 
-/// Byte offset immediately after a strict `[source] ` prefix produced by sofka
-/// (`[container] `, `[pod] `, `[pod:container] `, `[ns/pod:container] `).
-/// Shared between timestamp extraction and JSON formatting so both agree on
-/// where the prefix ends.
 fn source_prefix_end(line: &str) -> usize {
     line.strip_prefix('[')
         .and_then(|rest| {
@@ -134,9 +128,6 @@ impl LogLineMeta {
             self.json_charge += charge;
             Some(format!("{}{}", &line[..time_end], text))
         };
-        // The input and parser depth limits also bound the temporary output.
-        // Each view is charged on its own, so an indented form that does not
-        // fit cannot keep a short record row raw.
         let record = serde_json::from_str(payload)
             .ok()
             .and_then(|ordered| render_record(&ordered, time));
@@ -157,8 +148,6 @@ impl LogLineMeta {
         self.pretty = pretty;
     }
 
-    /// Drop the cached JSON forms so the next [`Self::format_json`] renders
-    /// the line again. Returns the budget they held.
     fn clear_json(&mut self) -> usize {
         let charge = self.json_charge;
         self.pretty = None;
@@ -180,20 +169,15 @@ impl LogLineMeta {
     }
 }
 
-/// How the log view shows JSON records. `J` cycles through the variants.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum JsonView {
     #[default]
     Raw,
-    /// One row per structured log record: time, level, message, fields.
     Record,
-    /// Indented JSON.
     Pretty,
 }
 
 impl JsonView {
-    /// The view a `[logs] json_view` value names; `Raw` for anything else,
-    /// which `config::logs_warnings` reports.
     pub fn from_config(name: &str) -> Self {
         match name {
             "record" => Self::Record,
@@ -219,9 +203,6 @@ impl JsonView {
     }
 }
 
-/// How record view shows times that are RFC 3339 strings or epoch numbers:
-/// `[logs] record_time_format` in `record_time_zone`. Without a format, epoch
-/// numbers become RFC 3339 and strings stay as the application wrote them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RecordTime {
     format: Option<String>,
@@ -229,8 +210,6 @@ pub struct RecordTime {
 }
 
 impl RecordTime {
-    /// An invalid format or zone falls back to the default, which
-    /// `config::logs_warnings` reports.
     pub fn from_config(cfg: &crate::config::LogsConfig) -> Self {
         Self {
             format: cfg
@@ -256,13 +235,10 @@ impl RecordTime {
 const RECORD_TIME_KEYS: &[&str] = &["time", "ts", "timestamp", "@timestamp"];
 const RECORD_LEVEL_KEYS: &[&str] = &["level", "lvl", "severity"];
 const RECORD_MESSAGE_KEYS: &[&str] = &["msg", "message"];
-/// Only `logger` (zap, logr): `name` is the reconciled object in
-/// controller-runtime logs, and `component` is often a plain field.
+// Only `logger` (zap, logr): `name` is the reconciled object in
+// controller-runtime logs, and `component` is often a plain field.
 const RECORD_LOGGER_KEYS: &[&str] = &["logger"];
 
-/// What a part of a record row shows. The theme maps each kind to a style;
-/// the cached row text stays plain, so search and the severity filter read it
-/// as before.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecordPart {
     Time,
@@ -270,24 +246,17 @@ pub enum RecordPart {
     Logger,
     Message,
     Separator,
-    /// A field key and its `=`.
     Key,
-    /// A bare string value.
     Text,
-    /// A string value that needs quotes.
     Quoted,
     Number,
     Bool,
     Null,
-    /// An array or object as compact JSON.
     Json,
 }
 
-/// The byte range of a styled part of a record row, and its kind.
 pub type RecordSpan = (std::ops::Range<usize>, RecordPart);
 
-/// A rendered record row: its plain text, the byte range of each styled part
-/// within it, and the severity of its level.
 struct RecordRow {
     text: String,
     parts: Vec<RecordSpan>,
@@ -304,10 +273,6 @@ impl RecordRow {
         self.parts.push((start..self.text.len(), kind));
     }
 
-    /// `key=value` for each field, with nested objects flattened into dotted
-    /// keys (`object.kind=Lease`) in their original order. A key segment
-    /// that contains a dot is quoted when its path would read the same as
-    /// another field's (`"a.b"=1 a.b=2`); otherwise `http.method` stays bare.
     fn push_fields<'a>(&mut self, fields: impl Iterator<Item = &'a (String, Ordered)>) {
         let mut leaves = Vec::new();
         let mut left = RECORD_FLATTEN_FIELDS;
@@ -350,10 +315,6 @@ impl RecordRow {
     }
 }
 
-/// The fields a record row shows for `value` at `path`: a nested object
-/// becomes one field per leaf. Objects deeper than [`RECORD_FLATTEN_DEPTH`],
-/// or past the [`RECORD_FLATTEN_FIELDS`] a record may flatten, stay one
-/// compact JSON field; so do empty objects and arrays.
 fn record_leaves<'a>(
     path: Vec<&'a str>,
     value: &'a Ordered,
@@ -377,22 +338,13 @@ fn record_leaves<'a>(
     out.push((path, value));
 }
 
-/// How many levels of nested objects record view flattens into dotted keys.
 const RECORD_FLATTEN_DEPTH: usize = 4;
-/// How many fields of nested objects one record row flattens; the rest stay
-/// compact JSON so a large object cannot crowd out the other fields.
 const RECORD_FLATTEN_FIELDS: usize = 64;
 
-/// One-line rendering of a structured log record (zap, slog, logrus, pino):
-/// `time LEVEL logger: message › key=value ...`, with the severity of its
-/// level if it has one. `None` when the value is not an object with a level or
-/// message field.
 fn render_record(value: &Ordered, format: &RecordTime) -> Option<RecordRow> {
     let Ordered::Object(fields) = value else {
         return None;
     };
-    // A repeated key keeps its last value in the header, as before; the
-    // earlier entries stay visible as fields.
     let find = |keys: &[&'static str]| {
         keys.iter().find_map(|&key| {
             fields
@@ -433,13 +385,11 @@ fn render_record(value: &Ordered, format: &RecordTime) -> Option<RecordRow> {
     if let Some(name) = &level_name {
         let name = record_text(name);
         row.push(&name, RecordPart::Level);
-        // The padding keeps messages aligned but is not part of the level.
         row.text.extend(std::iter::repeat_n(
             ' ',
             5usize.saturating_sub(name.chars().count()),
         ));
     }
-    // A logger without a message stays a field, so it is not shown as one.
     let logger = message
         .and(find(RECORD_LOGGER_KEYS))
         .filter(|(_, logger)| logger.as_str().is_some_and(|name| !name.is_empty()));
@@ -474,7 +424,6 @@ fn render_record(value: &Ordered, format: &RecordTime) -> Option<RecordRow> {
     Some(row)
 }
 
-/// Keys that would read as several tokens, or break `key=value`, are quoted.
 fn record_key(key: &str) -> std::borrow::Cow<'_, str> {
     if key.contains(|c: char| c.is_whitespace() || matches!(c, '=' | '"')) {
         serde_json::Value::from(key).to_string().into()
@@ -483,8 +432,6 @@ fn record_key(key: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-/// Text with control characters (a multi-line stack trace, terminal escapes)
-/// as an escaped JSON string, so it stays on the record's row.
 fn record_text(text: &str) -> std::borrow::Cow<'_, str> {
     if text.contains(char::is_control) {
         serde_json::Value::from(text).to_string().into()
@@ -493,9 +440,9 @@ fn record_text(text: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-/// Epoch numbers (zap seconds, pino milliseconds) become RFC 3339; strings
-/// are kept as the application wrote them. With a configured format, both
-/// use it when they hold a valid time.
+// Epoch numbers (zap seconds, pino milliseconds) become RFC 3339; strings
+// are kept as the application wrote them. With a configured format, both
+// use it when they hold a valid time.
 fn record_time(time: &Ordered, format: &RecordTime) -> String {
     let Some(number) = time.as_f64() else {
         let Some(text) = time.as_str() else {
@@ -521,7 +468,7 @@ fn record_time(time: &Ordered, format: &RecordTime) -> String {
     )
 }
 
-/// Level names in upper case; pino's numeric levels mapped to their names.
+// Level names in upper case; pino's numeric levels mapped to their names.
 fn record_level(level: &Ordered) -> String {
     match level.as_u64() {
         Some(10) => "TRACE".into(),
@@ -536,9 +483,6 @@ fn record_level(level: &Ordered) -> String {
     }
 }
 
-/// Bare strings stay bare. Strings that would be ambiguous in `key=value`
-/// form or read as another JSON type (`"true"`, `"3"`, `"{}"`), and every
-/// other JSON value, use compact JSON.
 fn record_value(value: &Ordered) -> (String, RecordPart) {
     let kind = match value {
         Ordered::Object(_) | Ordered::Array(_) => RecordPart::Json,
@@ -562,9 +506,9 @@ fn record_value(value: &Ordered) -> (String, RecordPart) {
     }
 }
 
-/// A JSON value that keeps object fields in the order the application wrote
-/// them. `serde_json::Value` sorts them, and `preserve_order` would change key
-/// order everywhere sofka handles JSON.
+// A JSON value that keeps object fields in the order the application wrote
+// them. `serde_json::Value` sorts them, and `preserve_order` would change key
+// order everywhere sofka handles JSON.
 enum Ordered {
     Object(Vec<(String, Ordered)>),
     Array(Vec<Ordered>),
@@ -592,7 +536,6 @@ impl Ordered {
     }
 }
 
-/// Compact JSON.
 impl std::fmt::Display for Ordered {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&serde_json::to_string(self).map_err(|_| std::fmt::Error)?)
@@ -689,8 +632,6 @@ fn pod_logs_title(pod: &str, container: Option<&str>) -> String {
     }
 }
 
-/// Rewrite the trailing `<backend> (<lookback>)` suffix of a provider logs
-/// view title when the backend kind resolves on discovery or lookback changes.
 fn rewrite_provider_title(title: &mut String, kind: &str, lookback: &str) {
     for prefix in [" — victorialogs (", " — loki ("] {
         if let Some(idx) = title.rfind(prefix) {
@@ -708,7 +649,6 @@ fn rewrite_provider_title(title: &mut String, kind: &str, lookback: &str) {
     }
 }
 
-/// Logs for one pod: its annotated default container, else every container.
 pub(super) fn pod_log_source(obj: &DynamicObject) -> (LogSource, String) {
     let name = obj.metadata.name.clone().unwrap_or_default();
     let default = annotated_container(obj);
@@ -724,14 +664,11 @@ pub(super) fn pod_log_source(obj: &DynamicObject) -> (LogSource, String) {
     (source, title)
 }
 
-pub(super) fn display_height(line: &str, width: usize) -> usize {
+pub(super) fn display_height(line: &str, width: Option<std::num::NonZeroUsize>) -> usize {
     line.split('\n')
-        .map(|part| {
-            if width == 0 {
-                1
-            } else {
-                crate::ui::wrapped_height(part, width)
-            }
+        .map(|part| match width {
+            None => 1,
+            Some(width) => crate::ui::wrapped_height(part, width.get()),
         })
         .sum()
 }
@@ -744,10 +681,6 @@ impl LogsView {
             .unwrap_or(&self.view.lines[i])
     }
 
-    /// Severity of the record row shown for line `i`, when record view shows
-    /// one. Its level can sit under any supported key or be a pino number,
-    /// which the raw-line severity check does not read. A record without a
-    /// level keeps the raw line's severity (`"msg":"request error: …"`).
     pub fn record_severity(&self, i: usize) -> Option<crate::logfilter::Severity> {
         if self.json != JsonView::Record {
             return None;
@@ -760,8 +693,6 @@ impl LogsView {
         )
     }
 
-    /// Styled parts of the record row shown for line `i`, with the byte
-    /// offset in [`Self::display_line`] where the record body starts.
     pub fn record_parts(&self, i: usize) -> Option<(usize, &[RecordSpan])> {
         if self.json != JsonView::Record {
             return None;
@@ -785,8 +716,6 @@ impl LogsView {
         self.rerender(|logs| logs.json = view);
     }
 
-    /// Render buffered records again with a new time format, keeping the
-    /// line in view.
     pub(super) fn set_record_time(&mut self, time: RecordTime) {
         if self.record_time == time {
             return;
@@ -882,8 +811,6 @@ impl LogsView {
         }
     }
 
-    /// Insert a batch of lines in chronological order, refreshing the paused
-    /// scroll anchor at most once for the whole batch instead of per line.
     pub(super) fn push_lines<I>(&mut self, lines: I)
     where
         I: IntoIterator<Item = String>,
@@ -905,8 +832,6 @@ impl LogsView {
             if self.json != JsonView::Raw {
                 meta.format_json(&line, &mut self.json_budget, &self.record_time);
             }
-            // Equal timestamps keep their arrival order. Missing timestamps use
-            // the newest known time, or the arrival time if no time is known.
             let index = if self
                 .line_meta
                 .back()
@@ -1053,9 +978,6 @@ enum PausedAnchor {
 }
 
 impl App {
-    /// Take a new `[logs]` config. The JSON view follows `json_view` only
-    /// when the configured value changes, at startup or on a context switch,
-    /// so `J` keeps the session's choice across views otherwise.
     pub fn apply_logs_config(&mut self, cfg: crate::config::LogsConfig) {
         if cfg.json_view != self.logs_cfg.json_view {
             self.logs.set_json(JsonView::from_config(&cfg.json_view));
@@ -1064,13 +986,10 @@ impl App {
         self.logs_cfg = cfg;
     }
 
-    // ----- selection -----------------------------------------------------
-
     pub(super) fn push_log_lines<I>(&mut self, lines: I)
     where
         I: IntoIterator<Item = String>,
     {
-        // Remove carriage returns and replace tabs with spaces for display.
         self.logs.push_lines(lines.into_iter().map(|line| {
             if line.contains('\r') || line.contains('\t') {
                 line.chars()
@@ -1115,9 +1034,6 @@ impl App {
         self.logs.drain_front(drop_count);
     }
 
-    /// Logs for marked pods or the current selection. A pod streams its
-    /// annotated default container, else every container. For
-    /// workloads/services: list matching pods and aggregate all their logs.
     pub(super) fn open_logs(&mut self) {
         if self.kind_plural == "pods" && !self.marked.is_empty() {
             let pods: Vec<_> = self
@@ -1170,10 +1086,6 @@ impl App {
         }
     }
 
-    /// Provider (`[providers.logs]`) logs for the current selection: pods,
-    /// workloads and services (via their selector), and whole namespaces.
-    /// Mirrors [`App::open_logs`], but the backend answers instead of the
-    /// kubelet — so it also covers restarted and deleted pods.
     pub(super) fn open_provider_logs(&mut self) {
         if self.log_provider_invalid() {
             return;
@@ -1239,30 +1151,24 @@ impl App {
         }
     }
 
-    /// The link provider `L` uses: the configured one, else Cloud Logging for
-    /// a GKE cluster without a `[providers.logs]` section. A section that
-    /// failed to compile still counts, so a broken config never falls back
-    /// to a backend the user did not pick.
     fn active_log_link(&self) -> Option<crate::providers::LogLink> {
-        if self.log_provider_configured {
-            return self.log_link.clone();
+        match &self.log_backend {
+            LogBackendState::Link(link) => Some(link.clone()),
+            LogBackendState::Unconfigured => {
+                crate::providers::LogLink::detect(&self.cluster.cluster_name)
+            }
+            LogBackendState::Stream(_) | LogBackendState::Invalid => None,
         }
-        crate::providers::LogLink::detect(&self.cluster.cluster_name)
     }
 
-    /// Warn when `[providers.logs]` is present but did not compile, instead
-    /// of falling back to a backend the user did not pick.
     fn log_provider_invalid(&mut self) -> bool {
-        let invalid =
-            self.log_provider_configured && self.log_link.is_none() && self.log_provider.is_none();
+        let invalid = matches!(self.log_backend, LogBackendState::Invalid);
         if invalid {
             self.flash_warn("[providers.logs] is invalid, see :config");
         }
         invalid
     }
 
-    /// Open the log UI link for the selected row, or for one container of a
-    /// pod from the container picker.
     fn open_log_link(
         &mut self,
         link: &crate::providers::LogLink,
@@ -1284,7 +1190,6 @@ impl App {
             };
             target.resource = self.kind_plural.clone();
             target.name = obj.metadata.name.clone().unwrap_or_default();
-            // A namespace row is its own namespace.
             target.namespace = if self.kind_plural == "namespaces" {
                 target.name.clone()
             } else {
@@ -1299,8 +1204,6 @@ impl App {
         }
     }
 
-    /// Open `url` in the browser. Without one (over SSH, or no opener), copy
-    /// it to the clipboard, and show it when that fails too.
     fn open_url(&mut self, url: String) {
         let Some(safe_url) = prepare_browser_url(&url) else {
             self.flash_warn("refusing to open invalid log link URL");
@@ -1346,33 +1249,21 @@ impl App {
         }
     }
 
-    /// The backend label shown in provider-view titles (`"victorialogs"` or
-    /// `"loki"`).
     pub(super) fn provider_kind_label(&self) -> &'static str {
-        self.log_provider
-            .as_ref()
+        self.log_provider()
             .map_or("victorialogs", crate::providers::LogProvider::kind_label)
     }
 
-    /// Update the active provider logs title suffix after discovery or a
-    /// lookback change.
     pub(super) fn retitle_provider_logs(&mut self, kind: &str, lookback: &str) {
         rewrite_provider_title(&mut self.logs.view.title, kind, lookback);
     }
 
-    /// The lookback window shown in provider-view titles: the configured (or
-    /// previously discovered) provider's, else the default an autodiscovered
-    /// one will use.
     pub(super) fn provider_lookback_label(&self) -> String {
-        self.log_provider
-            .as_ref()
+        self.log_provider()
             .map(|p| p.lookback_label.clone())
             .unwrap_or_else(|| crate::providers::DEFAULT_LOOKBACK.into())
     }
 
-    /// Apply a new lookback period typed into the `T` prompt: validate it,
-    /// remember it on the session provider (so later `L` presses keep it),
-    /// retitle the view, and re-run the backfill + tail.
     pub(super) fn apply_provider_lookback(&mut self, input: &str) {
         let secs = match crate::providers::parse_lookback(input) {
             Ok(secs) => secs,
@@ -1383,9 +1274,14 @@ impl App {
         };
         let label = input.trim().to_string();
         let kind = self.provider_kind_label();
-        self.log_provider
-            .get_or_insert_default()
-            .set_lookback(secs, label.clone());
+        match &mut self.log_backend {
+            LogBackendState::Stream(provider) => provider.set_lookback(secs, label.clone()),
+            state => {
+                let mut provider = crate::providers::LogProvider::default();
+                provider.set_lookback(secs, label.clone());
+                *state = LogBackendState::Stream(Box::new(provider));
+            }
+        }
 
         self.retitle_provider_logs(kind, &label);
         self.flash = format!("lookback: {label}");
@@ -1395,7 +1291,6 @@ impl App {
         }
     }
 
-    /// Provider logs for one container, from the container picker.
     pub(super) fn launch_provider_container_logs(
         &mut self,
         ns: String,
@@ -1427,22 +1322,15 @@ impl App {
         );
     }
 
-    /// Begin a fresh logs view from a source (resets filter/follow).
     pub(super) fn launch_logs(&mut self, source: LogSource, title: String) {
         self.set_return_mode();
         self.logs.source = Some(source);
         self.logs.since_anchor = None;
-        // Note: we deliberately do NOT touch the view generation here — the
-        // underlying table/xray watch keeps running so returning is instant and
-        // the selection is preserved. Log streams have their own lifecycle.
         self.logs.view = Scrollable {
             title,
             lines: VecDeque::new(),
             ..Default::default()
         };
-        // A new Scrollable starts at revision 0, which can match the previous
-        // buffer's revision. Do not let refresh_index mistake the replacement
-        // for an append and retain stale line positions or wrapped heights.
         self.logs.clear_lines();
         self.logs.follow = true;
         self.logs.set_filter(String::new());
@@ -1452,7 +1340,6 @@ impl App {
         self.restart_log_stream();
     }
 
-    /// Restart the current source and keep the title, filter, and follow state.
     pub(super) fn retail_logs(&mut self) {
         if self.logs.source.is_none() {
             return;
@@ -1462,9 +1349,6 @@ impl App {
         self.restart_log_stream();
     }
 
-    /// `a`: switch a pod's log view between its annotated default container
-    /// and every container, keeping filter and follow state. A stopped
-    /// stream picks up the switch when it resumes.
     pub(super) fn toggle_all_containers(&mut self) {
         let Some(LogSource::Pod {
             name,
@@ -1489,15 +1373,11 @@ impl App {
         }
     }
 
-    /// Bump the log generation, abort old log tasks, and spawn fresh ones for
-    /// the current source. Independent of the view watch.
     pub(super) fn restart_log_stream(&mut self) {
         self.stop_log_stream();
         self.start_logs();
     }
 
-    /// Invalidate and abort the current log streams (the view watch is left
-    /// running).
     pub(super) fn stop_log_stream(&mut self) {
         self.log_gen += 1;
         self.log_flag.store(self.log_gen, Ordering::SeqCst);
@@ -1506,7 +1386,6 @@ impl App {
         }
     }
 
-    /// Spawn the streaming task(s) for the current `log_source`.
     pub(super) fn start_logs(&mut self) {
         match self.logs.source.clone() {
             Some(LogSource::Pods(pods)) => {
@@ -1517,7 +1396,6 @@ impl App {
                     containers,
                 } in pods
                 {
-                    // The marked set is fixed, so a replacement is not followed.
                     let instance = || match &uid {
                         Some(uid) => log_follow::Instance::Only(uid.clone()),
                         None => log_follow::Instance::Named(None),
@@ -1553,7 +1431,6 @@ impl App {
                     _ => containers,
                 };
                 if containers.is_empty() {
-                    // Unknown container set (e.g. from xray) — stream the default.
                     let instance = log_follow::Instance::Named(uid);
                     self.spawn_one_log(ns, name, instance, None, String::new(), false);
                 } else {
@@ -1594,11 +1471,8 @@ impl App {
         }
     }
 
-    /// Start the provider history query and live stream for `request`.
-    /// Use the log generation for stream restarts and view exits. If no
-    /// provider is configured, discover and cache a VictoriaLogs or Loki service.
     pub(super) fn spawn_provider_logs(&mut self, request: crate::providers::LogRequest) {
-        let provider = self.log_provider.clone().unwrap_or_default();
+        let provider = self.log_provider().cloned().unwrap_or_default();
         let client = self.cluster.client.clone();
         let tx = self.tx.clone();
         let genr = self.log_gen;
@@ -1628,10 +1502,6 @@ impl App {
                 }
             }
 
-            // Shippers disagree on the namespace/pod/container field names;
-            // without explicit config, ask the backend which convention it
-            // ingested. Detection failures fall back to the defaults and are
-            // retried on the next launch (nothing is pinned).
             if provider.needs_field_detection() {
                 match provider.detect_fields().await {
                     Ok(Some(p)) => {
@@ -1702,7 +1572,6 @@ impl App {
                 follow: !previous,
                 previous,
                 container,
-                // Keep timestamps for sorting, even when their text is hidden.
                 timestamps: true,
                 tail_lines,
                 since_seconds,
@@ -1717,14 +1586,11 @@ impl App {
         self.log_tasks.push(tokio::spawn(stream.run()));
     }
 
-    /// The configured initial `tail` line count and optional `since` lookback
-    /// in seconds, parsed from `[logs]`. An unparseable `since` is ignored.
-    /// A custom lookback or time anchor overrides the config for this view.
     pub(super) fn log_tail_and_since(&self) -> (i64, Option<i64>) {
         let tail = self.logs_cfg.tail.max(1);
         let since = match self.logs.since_anchor {
-            Some(0) => None, // `0`: forced plain tail
-            Some(secs) => Some(secs),
+            Some(LogLookback::Tail) => None,
+            Some(LogLookback::Since(secs)) => Some(secs),
             None => self
                 .logs_cfg
                 .since
@@ -1740,35 +1606,32 @@ impl App {
             return;
         }
         let input = input.trim();
-        let secs = if input == "tail" {
-            0
+        let lookback = if input == "tail" {
+            LogLookback::Tail
         } else {
             match crate::providers::parse_lookback(input) {
-                Ok(secs) => secs,
+                Ok(secs) => LogLookback::Since(secs),
                 Err(error) => {
                     self.flash_warn(&format!("lookback: {error}; use s/m/h/d/w or tail"));
                     return;
                 }
             }
         };
-        self.set_log_lookback(secs, input);
+        self.set_log_lookback(lookback, input);
     }
 
-    /// Apply a `0`–`5` time anchor (k9s): `0` re-tails, `1`–`5` re-stream the
-    /// last 1m/5m/15m/30m/1h. On a provider view the digit sets the provider
-    /// lookback instead (`0` = the default window).
     pub(super) fn apply_log_anchor(&mut self, key: char) {
-        let (secs, label) = match key {
-            '0' => (0, "tail"),
-            '1' => (60, "1m"),
-            '2' => (300, "5m"),
-            '3' => (900, "15m"),
-            '4' => (1800, "30m"),
-            '5' => (3600, "1h"),
+        let (lookback, label) = match key {
+            '0' => (LogLookback::Tail, "tail"),
+            '1' => (LogLookback::Since(60), "1m"),
+            '2' => (LogLookback::Since(300), "5m"),
+            '3' => (LogLookback::Since(900), "15m"),
+            '4' => (LogLookback::Since(1800), "30m"),
+            '5' => (LogLookback::Since(3600), "1h"),
             _ => return,
         };
         if self.provider_logs_active() {
-            let label = if key == '0' {
+            let label = if lookback == LogLookback::Tail {
                 crate::providers::DEFAULT_LOOKBACK
             } else {
                 label
@@ -1776,15 +1639,14 @@ impl App {
             self.apply_provider_lookback(label);
             return;
         }
-        self.set_log_lookback(secs, label);
+        self.set_log_lookback(lookback, label);
     }
 
-    fn set_log_lookback(&mut self, secs: i64, label: &str) {
-        self.logs.since_anchor = Some(secs);
-        self.flash = if secs == 0 {
-            format!("showing tail ({} lines)", self.logs_cfg.tail.max(1))
-        } else {
-            format!("showing last {label}")
+    fn set_log_lookback(&mut self, lookback: LogLookback, label: &str) {
+        self.logs.since_anchor = Some(lookback);
+        self.flash = match lookback {
+            LogLookback::Tail => format!("showing tail ({} lines)", self.logs_cfg.tail.max(1)),
+            LogLookback::Since(_) => format!("showing last {label}"),
         };
         self.flash_err = false;
         if !self.logs.stopped {
@@ -1798,8 +1660,6 @@ impl App {
         let genr = self.log_gen;
         let flag = self.log_flag.clone();
         let (tail, since) = self.log_tail_and_since();
-        // Bound the per-pod tail so an aggregate over many pods stays sane; the
-        // follow buffer trims the total anyway.
         let follow = log_follow::SelectorLogs {
             client,
             ns,
@@ -1815,10 +1675,6 @@ impl App {
     }
 }
 
-/// Run one provider-logs session: resolve the request to a concrete scope,
-/// backfill the lookback window, then follow the live tail. Errors land in
-/// the log buffer as `[error]` lines (matching the kubelet streams), so a
-/// misconfigured or unreachable backend degrades visibly, never fatally.
 async fn provider_log_task(
     provider: crate::providers::LogProvider,
     request: crate::providers::LogRequest,
@@ -1876,8 +1732,6 @@ async fn provider_log_task(
         return;
     }
 
-    // Backfill the lookback window. Remember the newest timestamp so the
-    // seam with the tail (which may replay a little history) de-duplicates.
     let mut backfill_max: i128 = i128::MIN;
     match provider.query(&scope).await {
         Ok(entries) => {
@@ -1916,8 +1770,6 @@ async fn provider_log_task(
         }
     };
 
-    // Same batching cadence as the kubelet streams: coalesce bursts, flush
-    // quickly when quiet.
     use tokio::time::MissedTickBehavior;
     let mut batch: Vec<String> = Vec::with_capacity(LOG_BATCH_LINES);
     let mut flush = tokio::time::interval(Duration::from_millis(LOG_BATCH_MS));
@@ -1929,8 +1781,6 @@ async fn provider_log_task(
         tokio::select! {
             next = tail.next_entry() => match next {
                 Ok(Some(e)) => {
-                    // Skip anything the backfill already showed (the tail may
-                    // replay a little history at the seam).
                     if e.nanos.is_none_or(|n| n > backfill_max) {
                         batch.extend(e.lines(prefix, true));
                     }

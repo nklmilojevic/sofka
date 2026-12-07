@@ -11,10 +11,7 @@ use kube::core::discovery::v2::{ACCEPT_AGGREGATED_DISCOVERY_V2, APIGroupDiscover
 
 use super::{ApiResource, Kind};
 
-/// Maximum number of per-group legacy discovery requests in flight at once.
 const LEGACY_DISCOVERY_CONCURRENCY: usize = 8;
-/// Per-group timeout for legacy discovery probes so a dead or 503-stalled
-/// aggregated API server cannot stall startup for minutes.
 const LEGACY_GROUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(super) struct Resource {
@@ -32,10 +29,7 @@ pub(super) struct Discovered {
 
 enum AggregatedOutcome {
     Resources(Vec<Resource>),
-    /// Server does not support aggregated discovery (HTTP 406 or legacy kind).
     Unsupported,
-    /// Server returned an aggregated discovery document that failed schema
-    /// parsing or validation; fall back to legacy discovery and record why.
     SchemaMismatch(String),
 }
 
@@ -297,8 +291,6 @@ async fn legacy_with_timeout(
     Ok(resources)
 }
 
-/// Fetch one legacy `/apis/{group}/{version}` resource list bypassing kube's
-/// default 503 retry policy and bounded by `timeout`.
 async fn fetch_legacy_group(
     client: &Client,
     gv: &str,
@@ -366,7 +358,6 @@ fn append_legacy(out: &mut Vec<Resource>, list: APIResourceList) -> Result<()> {
 
 #[cfg(test)]
 impl super::Discovery {
-    /// The discovery of a cluster that serves these legacy `APIResourceList`s.
     pub fn from_legacy(lists: Vec<serde_json::Value>) -> Self {
         let mut resources = Vec::new();
         for list in lists {
@@ -375,8 +366,6 @@ impl super::Discovery {
         Self(select(resources, Vec::new(), None))
     }
 
-    /// The discovery of a cluster that serves this aggregated
-    /// `APIGroupDiscoveryList`.
     pub fn from_aggregated(document: serde_json::Value) -> Self {
         let mut resources = Vec::new();
         append_aggregated(&mut resources, parse_aggregated(document).unwrap()).unwrap();
@@ -658,7 +647,6 @@ mod tests {
             );
         }
 
-        // HTTP 406 cleanly falls back to legacy discovery without fallback warning.
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_svc = calls.clone();
         let service = tower::service_fn(move |req: http::Request<kube::client::Body>| {

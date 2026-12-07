@@ -336,12 +336,10 @@ async fn cancelling_plugin_confirmation_keeps_running_plugin_and_redacts_credent
 
     app.plugins = vec![background, confirmed];
 
-    // Start the background plugin via the command palette (`handle_key`).
     plugin_command(&mut app, "bg-plugin");
     assert!(app.plugin_task.is_some(), "background plugin should start");
     let run_before = app.plugin_run;
 
-    // Trigger a confirmed plugin carrying a credential-named input via `handle_key`.
     plugin_command(
         &mut app,
         "confirm-plugin api_token=super-secret-value port=9090",
@@ -369,7 +367,6 @@ async fn cancelling_plugin_confirmation_keeps_running_plugin_and_redacts_credent
         app.confirm_label
     );
 
-    // Cancelling the confirmation dialog leaves the background plugin running.
     app.handle_key(press(KeyCode::Char('n'))).unwrap();
     assert_eq!(app.mode, Mode::Table);
     assert!(

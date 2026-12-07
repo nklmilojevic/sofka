@@ -1,7 +1,7 @@
 use super::*;
 
-/// Fallback delay if the watcher backoff ever runs out of steps. `DefaultBackoff`
-/// is unbounded in attempts, so this is belt and braces rather than a real path.
+// Fallback delay if the watcher backoff ever runs out of steps. `DefaultBackoff`
+// is unbounded in attempts, so this is belt and braces rather than a real path.
 const NODE_PODS_BACKOFF_CEILING: Duration = Duration::from_secs(30);
 
 enum MessageSelection {
@@ -21,19 +21,13 @@ fn node_pods_watch_forbidden(error: &watcher::Error) -> bool {
 }
 
 impl App {
-    // ----- navigation ----------------------------------------------------
-
     pub(super) fn apply_resource_query(&mut self, query: crate::filter::ResourceQuery) {
         if let Some(context) = &query.context
             && (context != &self.cluster.context || !self.cluster.connected)
         {
             let context = context.clone();
             self.switch_context(context);
-            self.pending_bookmark = None;
-            self.pending_workspace = None;
-            self.pending_argocd_target = None;
-            self.pending_argocd_return = None;
-            self.pending_resource_query = Some(query);
+            self.pending_switch = Some(PendingSwitchDestination::ResourceQuery(query));
             return;
         }
         let Some(kind) = self.cluster.resolve(&query.resource) else {
@@ -84,14 +78,10 @@ impl App {
         }
     }
 
-    /// Switch the active resource kind by user input. Pushes the current view
-    /// so `esc` can return.
     pub fn switch_kind(&mut self, input: &str) {
         self.switch_kind_ns(input, None);
     }
 
-    /// Switch kind and (optionally) namespace in one move (`:deploy social`).
-    /// `all`/`*` as the namespace selects all namespaces.
     pub fn switch_kind_ns(&mut self, input: &str, ns: Option<&str>) {
         if let (resource, Some(layout)) = crate::views::split_layout(input) {
             self.apply_resource_query(crate::filter::ResourceQuery {
@@ -175,11 +165,6 @@ impl App {
         }
     }
 
-    /// Install `kind` as a fresh root view (not a drill-down): clear the
-    /// breadcrumb so `esc` doesn't replay command history, drop drill
-    /// selectors, and reset filter/sort/cursor. A stale selection from the
-    /// previous kind (e.g. row 5 on pods) would otherwise carry over — the new
-    /// view always starts with its first row selected.
     pub(super) fn set_root_view(&mut self, kind: Kind) {
         self.stack.clear();
         self.workloads = None;
@@ -195,10 +180,6 @@ impl App {
         self.table_state.select(Some(0));
     }
 
-    /// Open the Helm release list (`:helm`): one row per release at its
-    /// latest revision, like `helm list`. Backed by the `secrets` kind
-    /// scoped to Helm's own storage labels/type — see `crate::helm` and the
-    /// `"helm"` dedup case in `rows::ensure_rows_cache`.
     pub(super) fn open_helm_releases(&mut self) {
         let Some(secrets) = self.cluster.resolve("secrets") else {
             self.flash_warn("secrets kind unavailable");
@@ -217,12 +198,6 @@ impl App {
         self.table_state.select(Some(0));
         self.flash = "Viewing Helm releases".into();
         self.flash_err = false;
-        // Deliberately not recorded in the `[`/`]` root-view history: that
-        // history replays entries via `cluster.resolve(kind_plural)` +
-        // `set_root_view`, neither of which know about the synthetic "helm"
-        // plural (resolve would fail, and set_root_view would reset it back
-        // to "secrets" even if it didn't) — recording it would produce a
-        // history entry that can't be replayed correctly.
         self.start_watch();
     }
 
@@ -247,9 +222,6 @@ impl App {
         }
     }
 
-    /// Display name for synthetic views (Helm releases/history), which are
-    /// backed by a real kind (`secrets`) that has nothing to do with what's
-    /// on screen. `None` for ordinary kind-backed views.
     fn synthetic_title(&self) -> Option<&'static str> {
         match self.kind_plural.as_str() {
             "helm" => Some("helm"),
@@ -259,9 +231,6 @@ impl App {
         }
     }
 
-    /// The "Resource:" label shown in the header. Usually just `self.kind`'s
-    /// title, but naming synthetic views after `kind_plural` instead keeps
-    /// the header honest about what's actually being browsed.
     pub fn resource_title(&self) -> String {
         match self.synthetic_title() {
             Some(t) => t.to_string(),
@@ -273,9 +242,6 @@ impl App {
         }
     }
 
-    /// The list panel's border title (k9s-style bare plural), with the same
-    /// synthetic-view exception as `resource_title` so the Helm views don't
-    /// leak their backing `secrets` kind.
     pub fn list_title(&self) -> String {
         match self.synthetic_title() {
             Some(t) => t.to_string(),
@@ -286,8 +252,6 @@ impl App {
                 .unwrap_or_else(|| "resources".into()),
         }
     }
-
-    // ----- view history (`[` / `]`) ---------------------------------------
 
     pub(super) fn save_history_filter(&mut self) {
         let view = self.view_plural().to_string();
@@ -302,9 +266,6 @@ impl App {
         }
     }
 
-    /// Record the current root view (kind + namespace). Called after every
-    /// root switch; navigating with `[`/`]` bypasses this so hopping through
-    /// history doesn't rewrite it. A new entry truncates the forward tail.
     pub(super) fn record_history(&mut self) {
         let Some(kind) = self.kind.as_ref() else {
             return;
@@ -491,18 +452,12 @@ impl App {
         }
     }
 
-    /// Fold one watched object into the store. `partition` names the watch
-    /// it came from when the view runs several.
     pub(super) fn apply_watched(
         &mut self,
         partition: Option<&str>,
         key: String,
         obj: DynamicObject,
     ) {
-        // Record state changes against the previous version before it's
-        // overwritten (session-local timeline), and keep that version
-        // for the session diff (`:diff` on objects with no
-        // last-applied annotation).
         let prev = self.store.latest_in(partition, &key);
         let kind = self.watched_plural(&key).to_string();
         self.timeline
@@ -510,8 +465,6 @@ impl App {
         if let Some(prev) = prev
             && prev.metadata.resource_version != obj.metadata.resource_version
         {
-            // An `Arc` bump, not a deep copy of the object's whole
-            // JSON body — this runs on every changed watch event.
             self.prev_revisions
                 .insert(&self.kind_plural, &key, Arc::clone(prev));
         }
@@ -534,10 +487,6 @@ impl App {
         }
     }
 
-    /// (Re)start the watch for the current kind/namespace/selectors. `-l`/
-    /// `-f` selectors from the filter are merged with any drill-down
-    /// selectors and sent to the API, so those filter terms are evaluated
-    /// server-side; the generation bump drops the superseded stream.
     pub fn start_watch(&mut self) {
         if self.namespace_is_pattern() && !self.namespace_patterns.contains_key(&self.namespace) {
             self.bump_generation();
@@ -557,14 +506,8 @@ impl App {
                 parsed.fields().map(str::to_string),
             )
         };
-        // This watch replaces any pending context connection. Its result
-        // becomes stale when the generation changes below.
         if self.context_switch_target.take().is_some() {
-            self.pending_resource_query = None;
-            self.pending_bookmark = None;
-            self.pending_workspace = None;
-            self.pending_argocd_target = None;
-            self.pending_argocd_return = None;
+            self.pending_switch = None;
         }
         self.applied_filter_labels = filter_labels;
         self.applied_filter_fields = filter_fields;
@@ -583,9 +526,6 @@ impl App {
         }
         self.server_table = crate::server_table::State::default();
         self.server_table_started = false;
-        // Stash the outgoing view's rows, then show the incoming view's
-        // cached snapshot (if it was visited recently) so navigation renders
-        // instantly — the fresh watch relists behind it and swaps in on sync.
         self.stash_view_snapshot();
         let watch_labels = join_selectors(&self.labels, &self.applied_filter_labels);
         let watch_fields = join_selectors(&self.fields, &self.applied_filter_fields);
@@ -615,8 +555,6 @@ impl App {
             self.table_state.select(Some(0));
         }
         self.refresh_view_spec();
-        // The remembered per-kind sort wins over a view's configured initial
-        // sort: the memory *is* the user's last explicit choice for this kind.
         self.apply_remembered_sort();
         self.apply_view_sort();
         self.maybe_fetch_printer_columns(&kind);
@@ -637,7 +575,6 @@ impl App {
             self.spawn_node_pods_poll();
         }
 
-        // Refresh RBAC allow-list when the namespace changes.
         if self.last_rbac_ns.as_deref() != Some(self.namespace.as_str()) {
             self.last_rbac_ns = Some(self.namespace.clone());
             self.rbac_allowed = None;
@@ -646,10 +583,6 @@ impl App {
         self.sync_preview();
     }
 
-    /// Stash the current store contents in the view cache under the running
-    /// watch's key, so navigating back to this view renders it instantly.
-    /// Only a fully-synced set is kept — a partial initial list would read as
-    /// "resources disappeared" when redisplayed later.
     pub(super) fn stash_view_snapshot(&mut self) {
         let Some(key) = self.watch_key.take() else {
             return;
@@ -663,16 +596,6 @@ impl App {
         self.evict_view_cache();
     }
 
-    /// Drop least-recently-used snapshots until the cache is under both of its
-    /// bounds.
-    ///
-    /// The view count alone is not a memory bound: eight snapshots of a
-    /// 2,000-pod view cost ~143 MiB where one costs ~18 MiB (see
-    /// `examples/memprobe.rs`), because the cap counts *views*, not objects.
-    /// So a second bound caps the total retained objects. The most recent
-    /// entry is always kept even if it alone exceeds the object bound —
-    /// dropping it would defeat the one case the cache exists for, which is
-    /// stepping straight back into the view you just left.
     fn evict_view_cache(&mut self) {
         let too_many_objects = |cache: &HashMap<ViewKey, crate::store::Items>| {
             cache.values().map(HashMap::len).sum::<usize>() > VIEW_CACHE_MAX_OBJECTS
@@ -689,8 +612,6 @@ impl App {
         }
     }
 
-    /// Drop every cached view snapshot (context switch: another cluster's
-    /// resources, and possibly different RBAC, must never be redisplayed).
     pub(super) fn clear_view_cache(&mut self) {
         self.watch_key = None;
         self.namespace_patterns.clear();
@@ -699,7 +620,6 @@ impl App {
         self.view_cache_order.clear();
     }
 
-    /// Read CRD columns first, then try server Tables if no columns are available.
     pub(super) fn maybe_fetch_printer_columns(&mut self, kind: &Kind) {
         if !self.uses_printer_columns(kind) {
             return;
@@ -737,9 +657,6 @@ impl App {
         self.tasks.push(handle);
     }
 
-    /// Whether `kind`'s columns come from its CRD printer columns, or the
-    /// server Table when it has none: an uncurated custom resource whose
-    /// active view declares no columns.
     fn uses_printer_columns(&self, kind: &Kind) -> bool {
         !kind.ar.group.is_empty()
             && kind.ar.plural.to_lowercase() == self.kind_plural
@@ -747,8 +664,6 @@ impl App {
             && self.active_user_view().is_none_or(|v| v.columns.is_empty())
     }
 
-    /// The current kind's CRD printer-column lookup has not answered yet, so
-    /// its columns are still the provisional NAME/AGE.
     pub(super) fn printer_columns_pending(&self) -> bool {
         self.kind.as_ref().is_some_and(|kind| {
             self.uses_printer_columns(kind) && !self.crd_views.contains_key(&kind.resource_key())
@@ -781,10 +696,6 @@ impl App {
         ));
     }
 
-    /// Restart the watch when the filter's `-l`/`-f` selectors no longer
-    /// match what it was started with — applying them server-side, or
-    /// dropping them once cleared. No-op otherwise, so local-only filter
-    /// edits never cost a rewatch.
     pub(super) fn sync_filter_selectors(&mut self) {
         if !self.filter_selectors_pending() {
             return;
@@ -805,8 +716,6 @@ impl App {
         self.flash_err = false;
     }
 
-    /// Query SelfSubjectRulesReview for the active namespace to learn which
-    /// resources the user can list, so the palette can hide the rest.
     pub(super) fn refresh_rbac(&self) {
         if self.namespace_is_pattern() {
             return;
@@ -835,7 +744,7 @@ impl App {
             };
             let api: Api<SelfSubjectRulesReview> = Api::all(client);
             let Ok(resp) = api.create(&kube::api::PostParams::default(), &review).await else {
-                return; // can't review → leave palette unfiltered
+                return;
             };
             let Some(status) = resp.status else { return };
             // On clusters that delegate authorization (e.g. GKE → Google IAM),
@@ -845,7 +754,8 @@ impl App {
             if status.incomplete {
                 return;
             }
-            let mut allowed = HashSet::new();
+            let mut all = false;
+            let mut plurals = HashSet::new();
             for rule in status.resource_rules {
                 let can_list = rule.verbs.iter().any(|v| v == "list" || v == "*");
                 if !can_list {
@@ -853,40 +763,40 @@ impl App {
                 }
                 for res in rule.resources.unwrap_or_default() {
                     if res == "*" {
-                        allowed.insert("*".to_string());
+                        all = true;
                     } else {
-                        // strip subresources like "pods/log"
-                        allowed.insert(res.split('/').next().unwrap_or(&res).to_string());
+                        plurals.insert(res.split('/').next().unwrap_or(&res).to_string());
                     }
                 }
             }
-            // Parsed nothing usable → don't hide the whole palette.
-            if allowed.is_empty() {
+            let scope = if all {
+                RbacScope::All
+            } else if plurals.is_empty() {
                 return;
-            }
+            } else {
+                RbacScope::Plurals(plurals)
+            };
             let _ = tx
                 .send(Msg::Rbac {
                     generation: genr,
                     ns: current_ns,
-                    allowed,
+                    scope,
                 })
                 .await;
         });
     }
 
-    /// Whether a resource plural is visible under the current RBAC allow-list.
     pub(super) fn rbac_visible(&self, plural: &str) -> bool {
         match &self.rbac_allowed {
             None => true,
-            Some(set) => set.contains("*") || set.contains(plural),
+            Some(set) => set.contains(plural),
         }
     }
 
-    /// Poll the metrics API every few seconds for the current pods/nodes view.
     pub(super) fn spawn_metrics_poll(&mut self) {
         let base = self.kind_plural.clone();
         let Some(mkind) = self.cluster.resolve(&format!("{base}.metrics.k8s.io")) else {
-            return; // metrics-server not installed
+            return;
         };
         let client = self.cluster.client.clone();
         let tx = self.tx.clone();
@@ -931,11 +841,24 @@ impl App {
                             None => name,
                         };
                         if !is_node {
-                            for (container, usage) in container_usage_of(&item) {
-                                containers.insert(format!("{key}/{container}"), usage);
+                            for (container, (cpu_milli, mem_bytes)) in container_usage_of(&item) {
+                                containers.insert(
+                                    format!("{key}/{container}"),
+                                    ResourceUsage {
+                                        cpu_milli,
+                                        mem_bytes,
+                                    },
+                                );
                             }
                         }
-                        data.insert(key, usage_of(&item, is_node));
+                        let (cpu_milli, mem_bytes) = usage_of(&item, is_node);
+                        data.insert(
+                            key,
+                            ResourceUsage {
+                                cpu_milli,
+                                mem_bytes,
+                            },
+                        );
                     }
                     Msg::Metrics {
                         generation: genr,
@@ -960,15 +883,6 @@ impl App {
         self.tasks.push(handle);
     }
 
-    /// Watch the pods API for the nodes view: pod count and committed
-    /// requests and limits per node. Counts non-terminated pods — Succeeded/Failed pods hold no
-    /// node resources — mirroring `kubectl describe node`. Replaces a full
-    /// cluster-wide pod re-list every 10s with one watch, kept incrementally
-    /// up to date and coalesced to at most one `Msg::NodePods` per second.
-    ///
-    /// RBAC granting `list` but not `watch` still works: a refused watch falls
-    /// back to the old 10-second list poll. Other transient watcher failures
-    /// use client-go's backoff while the stream heals itself.
     pub(super) fn spawn_node_pods_poll(&mut self) {
         let Some(pkind) = self.cluster.resolve("pods") else {
             return;
@@ -999,14 +913,8 @@ impl App {
             // somewhere: see `established` below.
             let mut stream = watcher(api.clone(), cfg).boxed();
             let mut backoff = watcher::DefaultBackoff::default();
-            // Kept incrementally so per-node totals never need a full rescan
-            // of the cluster's pods.
             let mut loads = crate::columns::NodeLoads::default();
             let mut dirty = false;
-            // The initial list arrives as a stream of `InitApply`s, so the
-            // counts are incomplete until `InitDone`. Publishing mid-init
-            // would walk the PODS column up from zero on every (re)sync —
-            // the old full-list poll only ever emitted complete counts.
             let mut synced = false;
             let mut ticker = tokio::time::interval(Duration::from_secs(1));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1055,11 +963,6 @@ impl App {
                                 poll_fallback = true;
                                 break;
                             }
-                            // Everything else is transient and the stream heals
-                            // itself, so pace the next attempt and stay on the
-                            // watch. Sleeping here also stops publishing while
-                            // the counts are going nowhere; `dirty` survives, so
-                            // the next tick after recovery still emits.
                             Err(_) => {
                                 let delay =
                                     backoff.next().unwrap_or(NODE_PODS_BACKOFF_CEILING);
@@ -1126,18 +1029,16 @@ impl App {
         self.watch_error_flash = Some(self.flash.clone());
     }
 
-    /// Drop what a failed context switch was going to open.
     pub(super) fn abandon_switch_destination(&mut self) {
-        self.pending_resource_query = None;
-        self.pending_bookmark = None;
-        self.pending_workspace = None;
-        // A jump that never landed reopens the view it left; a
-        // return that never landed leaves its way back on the table.
-        if let Some(jump) = self.pending_argocd_target.take() {
-            self.reopen_argocd(jump.back);
-        }
-        if let Some(back) = self.pending_argocd_return.take() {
-            self.argocd_return = Some(back);
+        match self.pending_switch.take() {
+            Some(PendingSwitchDestination::ArgocdTarget(jump)) => self.reopen_argocd(jump.back),
+            Some(PendingSwitchDestination::ArgocdReturn(back)) => self.argocd_return = Some(*back),
+            Some(
+                PendingSwitchDestination::ResourceQuery(_)
+                | PendingSwitchDestination::Bookmark(_)
+                | PendingSwitchDestination::Workspace(_),
+            )
+            | None => {}
         }
     }
 
@@ -1184,11 +1085,6 @@ impl App {
         self.server_table_started = false;
     }
 
-    /// Fold one background message into the app, then tidy up after any view
-    /// it displaced. The key path has the same sweep in `handle_key`; a
-    /// message that opens a document view (a finished describe, a plugin
-    /// report, a bundle) can displace the PVC browser without a keystroke
-    /// being involved at all.
     pub fn handle_msg(&mut self, msg: Msg) {
         let faults_active = self.faults_filter_active();
         let saved = self.faults_selection();
@@ -1198,7 +1094,6 @@ impl App {
         self.sync_preview();
     }
 
-    /// Apply a batch of messages and restore the faults filter selection once.
     pub fn handle_msgs(&mut self, msgs: impl IntoIterator<Item = Msg>) {
         let faults_active = self.faults_filter_active();
         let mut saved = self.faults_selection();
@@ -1208,7 +1103,6 @@ impl App {
             match self.handle_msg_unrestored(msg) {
                 MessageSelection::Restore => restore = true,
                 MessageSelection::FilterReselected => {
-                    // Later messages must preserve the completed selection.
                     saved = self.faults_selection();
                     restore = false;
                 }
@@ -1324,7 +1218,6 @@ impl App {
                 event @ (Msg::WatchRecovered { .. } | Msg::WatchPolling { .. }) => {
                     self.watch_polling |= matches!(event, Msg::WatchPolling { .. });
                     self.namespace_errors.remove(&namespace);
-                    // Credentials that work for every namespace again are fine.
                     if self.namespace_errors.is_empty() {
                         self.note_watch_recovered();
                     }
@@ -1348,15 +1241,9 @@ impl App {
                 event => self.handle_msg(event),
             },
             Msg::Reset { generation } if generation == self.generation => {
-                // A reset after the view already synced is the watcher healing
-                // a desync by re-listing — the one place a reconnect is
-                // observable from here.
                 if self.store.synced {
                     self.watch_reconnects = self.watch_reconnects.saturating_add(1);
                 }
-                // With rows on screen (cached snapshot or established watch)
-                // the store buffers the relist and keeps showing them; only a
-                // genuine clear invalidates what's rendered.
                 if self.store.begin_reset() {
                     self.clear_rows_cache();
                 }
@@ -1462,8 +1349,6 @@ impl App {
                     None => text,
                 };
                 self.borrow_status(format!("🔔 {text}"), false);
-                // Delivery happens once per frame in the run loop (see
-                // `take_notification`), so a batch of these coalesces.
                 self.pending_notify.push(text);
             }
             Msg::LogLines { generation, lines } if generation == self.log_gen => {
@@ -1473,17 +1358,15 @@ impl App {
                 generation,
                 provider,
             } if generation == self.generation => {
-                // Cache the resolution (discovered transport and/or detected
-                // field names) for later `L` presses. A fully-configured
-                // provider stays authoritative and is never replaced.
-                if self
-                    .log_provider
-                    .as_ref()
-                    .is_none_or(|p| p.needs_discovery() || p.needs_field_detection())
-                {
+                let should_update = match &self.log_backend {
+                    LogBackendState::Unconfigured => true,
+                    LogBackendState::Stream(p) => p.needs_discovery() || p.needs_field_detection(),
+                    LogBackendState::Invalid | LogBackendState::Link(_) => false,
+                };
+                if should_update {
                     let kind = provider.kind_label();
                     let lookback = provider.lookback_label.clone();
-                    self.log_provider = Some(*provider);
+                    self.log_backend = LogBackendState::Stream(provider);
                     if self.provider_logs_active() {
                         self.retitle_provider_logs(kind, &lookback);
                     }
@@ -1505,8 +1388,14 @@ impl App {
                     self.metrics_seen = true;
                 }
                 self.metrics_error = None;
-                self.metrics = data;
-                self.container_metrics = containers;
+                self.metrics = data
+                    .into_iter()
+                    .map(|(k, u)| (k, (u.cpu_milli, u.mem_bytes)))
+                    .collect();
+                self.container_metrics = containers
+                    .into_iter()
+                    .map(|(k, u)| (k, (u.cpu_milli, u.mem_bytes)))
+                    .collect();
                 self.record_container_history(false);
                 self.record_node_history();
                 if sort_uses_metrics
@@ -1548,8 +1437,6 @@ impl App {
                 self.crd_views.insert(resource, *view);
                 if for_current {
                     self.refresh_view_spec();
-                    // A remembered sort on a printer column only becomes
-                    // resolvable now that the CRD's columns are known.
                     self.apply_remembered_sort();
                     self.apply_view_sort();
                     self.maybe_start_server_table();
@@ -1567,13 +1454,13 @@ impl App {
                     .as_ref()
                     .is_some_and(|k| k.resource_key() == resource) =>
             {
-                let (layout_changed, changed) = self.server_table.apply(update);
-                if layout_changed {
+                let delta = self.server_table.apply(update);
+                if delta.layout_changed {
                     self.refresh_view_spec();
                     self.apply_remembered_sort();
                     self.apply_view_sort();
                 } else {
-                    for key in changed {
+                    for key in delta.changed_keys {
                         self.invalidate_row_contents(&key);
                     }
                 }
@@ -1650,9 +1537,12 @@ impl App {
             Msg::Rbac {
                 generation,
                 ns,
-                allowed,
+                scope,
             } if generation == self.generation && ns == self.namespace => {
-                self.rbac_allowed = Some(allowed);
+                self.rbac_allowed = match scope {
+                    RbacScope::All => None,
+                    RbacScope::Plurals(plurals) => Some(plurals),
+                };
             }
             Msg::XrayData {
                 generation,
@@ -1691,7 +1581,6 @@ impl App {
                 self.explain_selection_lost = false;
                 self.explain_items = findings;
                 self.explain_title = title;
-                // Land the cursor on the first navigable finding, else the top.
                 let first = self
                     .explain_items
                     .iter()
@@ -1699,8 +1588,6 @@ impl App {
                     .unwrap_or(0);
                 self.explain_state
                     .select((!self.explain_items.is_empty()).then_some(first));
-                // As in the `Msg::Gitops` arm below: the "explaining X…"
-                // progress flash has done its job now the findings are up.
                 self.clear_claimed_status(claim);
             }
             Msg::AdjacentSource {
@@ -2099,8 +1986,6 @@ impl App {
                 self.mode = Mode::Detail;
                 match warn {
                     Some(w) => self.set_claimed_status(claim, w, true),
-                    // The "describing X…" progress flash has served its
-                    // purpose once the document arrives.
                     None => self.clear_claimed_status(claim),
                 }
             }
@@ -2129,8 +2014,6 @@ impl App {
                     None => self.clear_claimed_status(claim),
                 }
             }
-            // A newer preview, a rollback confirmation, or another view took
-            // over while this one was reading the workload.
             Msg::Diff { claim, .. } => self.clear_claimed_status(claim),
             Msg::CrossDiff {
                 epoch,
@@ -2191,25 +2074,17 @@ impl App {
                 claim,
                 result,
             } => {
-                // The bar is dropped whatever the generation: a copy that
-                // started before a context switch still has a row registered
-                // against it, and this is the only message that ends one.
                 self.end_transfer(claim);
                 if generation == self.generation {
                     match result {
                         Ok(summary) => {
                             self.set_claimed_status(claim, summary, false);
-                            // A copy made in the PVC browser changed one of
-                            // the two panes; show the file where it landed.
                             self.refresh_pvc_panes();
                         }
                         Err(e) => self.set_claimed_status(claim, format!("cp failed: {e}"), true),
                     }
                 }
             }
-            // Deliberately not generation-guarded: a helper pod may already
-            // exist by the time this lands, and the stale branch is the only
-            // thing that can clean it up.
             Msg::PvcTarget {
                 generation,
                 run,
@@ -2244,10 +2119,6 @@ impl App {
                 if generation == self.generation {
                     self.handle_pvc_listing(run, path, result);
                 } else if run == self.pvc.run {
-                    // A watch restart under an in-flight listing. The result
-                    // belongs to a generation that is over, but the pane is
-                    // still waiting on it — without this it says "loading…"
-                    // until the user presses `r`.
                     self.pvc.loading = false;
                 }
             }
@@ -2352,16 +2223,12 @@ impl App {
                 result,
             } if generation == self.generation => match result {
                 Ok(()) => {
-                    // Patch the cached lists in place — kubectl already
-                    // rewrote the kubeconfig, so a re-read would say the same.
                     for list in [&mut self.ctx_list, &mut self.all_contexts] {
                         if let Some(c) = list.iter_mut().find(|c| **c == old) {
                             *c = new.clone();
                         }
                         list.sort();
                     }
-                    // Keep the row's badge until the new name's overrides
-                    // are resolved, which also drops any result in flight.
                     if let Some(badge) = self.ctx_badges.remove(&old) {
                         self.ctx_badges.insert(new.clone(), badge);
                     }
@@ -2370,7 +2237,6 @@ impl App {
                         let idx = self.filtered_contexts().iter().position(|c| *c == new);
                         self.ctx_state.select(Some(idx.unwrap_or(0)));
                     }
-                    // The live connection is unaffected; only the name moves.
                     if self.cluster.context == old {
                         self.cluster.context = new.clone();
                         self.cluster.rename_cli_context(&old, &new);
@@ -2391,17 +2257,12 @@ impl App {
                 match result {
                     Ok(cluster) => self.apply_context_switch(name, cluster),
                     Err(e) => {
-                        // Never connected anywhere yet — put the picker back up
-                        // instead of stranding the user on an empty table.
                         if !self.cluster.connected {
                             self.open_contexts();
                         }
-                        // Whatever the switch was for waits on the answer: an
-                        // authenticated retry still lands there.
                         if !(e.needs_input && self.offer_authentication(name, true)) {
                             self.abandon_switch_destination();
                         }
-                        // Last, so a view the abandoned jump reopens keeps it.
                         self.flash_warn(&format!("context switch failed: {e}"));
                     }
                 }
@@ -2428,7 +2289,7 @@ impl App {
             } => {
                 self.receive_preview(epoch, generation, request, mode, content);
             }
-            _ => {} // stale generation, drop
+            _ => {}
         }
         if self.finish_filter_reselect() {
             if self.filter_reselect.is_none() {

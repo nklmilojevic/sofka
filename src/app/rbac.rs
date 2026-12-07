@@ -51,8 +51,6 @@ pub struct State {
     pub document: Scrollable,
     pub warnings: Vec<String>,
     pub sections: Vec<Section>,
-    /// Rules as the per-rule list instead of the resource and verb matrix.
-    /// Kept across views for the session.
     pub rule_list: bool,
     pub pending: bool,
     history: Vec<(Query, Option<Subject>)>,

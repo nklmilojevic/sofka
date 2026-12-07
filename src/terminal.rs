@@ -6,7 +6,6 @@ use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 
-/// Receive termination signals before the TUI starts to read input.
 pub struct Termination {
     requested: bool,
     #[cfg(unix)]
@@ -46,9 +45,6 @@ impl Termination {
         self.requested
     }
 
-    /// Wait for any external termination signal while the TUI owns the
-    /// terminal in raw mode (including external `SIGINT` on Unix and `Ctrl-C`
-    /// console control events on Windows).
     pub async fn wait(&mut self) {
         if self.requested {
             return;
@@ -70,9 +66,6 @@ impl Termination {
         self.requested = true;
     }
 
-    /// Wait for termination while the TUI is suspended for a foreground child
-    /// or job-control stop. Keyboard `Ctrl-C` belongs to the foreground child
-    /// or shell there, so only unconditional termination signals apply.
     pub async fn wait_suspended(&mut self) {
         if self.requested {
             return;
@@ -92,8 +85,8 @@ impl Termination {
         self.requested = true;
     }
 
-    /// Discard any `CTRL_C_EVENT` that arrived while a suspended child owned
-    /// the Windows console so it does not terminate the TUI upon return.
+    // Discard any `CTRL_C_EVENT` that arrived while a suspended child owned
+    // the Windows console so it does not terminate the TUI upon return.
     #[cfg(windows)]
     fn drain_ctrl_c(&mut self) {
         let waker = std::task::Waker::noop();
@@ -102,8 +95,6 @@ impl Termination {
     }
 }
 
-/// Suspend the TUI for an interactive command, then restore its terminal modes.
-/// Call this only from the main loop, with the current mouse capture state.
 pub async fn suspend_and_run(
     terminal: &mut ratatui::DefaultTerminal,
     argv: &[String],
@@ -119,8 +110,6 @@ pub async fn suspend_and_run(
     .await?
 }
 
-/// Run `context`'s exec auth plugin with the TUI suspended so it can prompt,
-/// then hand the outcome to the app, which retries the connection.
 pub async fn authenticate(
     terminal: &mut ratatui::DefaultTerminal,
     app: &mut crate::app::App,
@@ -142,16 +131,12 @@ pub async fn authenticate(
     }
 }
 
-/// Suspend the TUI, give the terminal to whatever `run` executes, then restore
-/// the terminal modes unless termination was requested. Use the same rules as
-/// [`suspend_and_run`].
 pub async fn suspend_and_await<T>(
     terminal: &mut ratatui::DefaultTerminal,
     captured: bool,
     termination: &mut Termination,
     run: impl AsyncFnOnce(&mut Termination) -> T,
 ) -> io::Result<T> {
-    // Protect the parent before normal terminal input can generate signals.
     #[cfg(unix)]
     let _signals = SignalGuard::new()?;
     release(captured);
@@ -164,20 +149,17 @@ pub async fn suspend_and_await<T>(
     Ok(result)
 }
 
-/// How long [`stop`] waits for a stop that `kill` did not apply before it
-/// returned. An orphaned process group discards `SIGTSTP`, and the TUI must
-/// come back then too.
+// How long [`stop`] waits for a stop that `kill` did not apply before it
+// returned. An orphaned process group discards `SIGTSTP`, and the TUI must
+// come back then too.
 #[cfg(unix)]
 const STOP_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// How often a job resumed in the background checks whether it has the
-/// terminal again. bash's `fg` sends no `SIGCONT` to a job that is running.
+// How often a job resumed in the background checks whether it has the
+// terminal again. bash's `fg` sends no `SIGCONT` to a job that is running.
 #[cfg(unix)]
 const FOREGROUND_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 
-/// Drop the active `EventStream` and synchronize with crossterm's internal
-/// event reader mutex so its background reader thread has exited `poll_internal`
-/// before the terminal is handed to a child process or job-control shell.
 pub fn stop_event_stream(reader: &mut Option<crossterm::event::EventStream>) {
     if reader.take().is_some() {
         // `EventStream::drop` signals the waker without joining its thread.
@@ -188,25 +170,13 @@ pub fn stop_event_stream(reader: &mut Option<crossterm::event::EventStream>) {
     }
 }
 
-/// Outcome of [`stop`].
 #[cfg(unix)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StopOutcome {
-    /// The job returned to the foreground and the TUI restored the terminal.
     Resumed,
-    /// Termination arrived while the job was stopped or backgrounded; the
-    /// terminal was already released before stopping and must not be written to
-    /// again during teardown.
     TerminatedReleased,
 }
 
-/// Release the terminal and stop with `SIGTSTP`, as the terminal's suspend key
-/// would, then take the terminal back once the process runs in the foreground
-/// again. Use the same rules as [`suspend_and_run`].
-///
-/// The signal goes to the whole process group, like the one the terminal
-/// sends: native port-forward streams pause cleanly and resume on `fg`, and a
-/// wrapper such as `cargo run` stops with sofka, so the shell sees the job stop.
 #[cfg(unix)]
 pub async fn stop(
     terminal: &mut ratatui::DefaultTerminal,
@@ -263,8 +233,6 @@ pub async fn stop(
     sent.map(|()| outcome)
 }
 
-/// Hand the terminal back to the shell: no mouse capture, cooked input, the
-/// main screen, and a visible cursor.
 fn release(captured: bool) {
     if captured {
         let _ = crossterm::execute!(io::stdout(), DisableMouseCapture);
@@ -273,8 +241,6 @@ fn release(captured: bool) {
     let _ = crossterm::execute!(io::stdout(), LeaveAlternateScreen, crossterm::cursor::Show);
 }
 
-/// Take the terminal back after [`release`] and repaint all of it on the next
-/// draw.
 fn restore(terminal: &mut ratatui::DefaultTerminal, captured: bool) {
     // Set the modes directly. ratatui::init would install another panic hook.
     let _ = enable_raw_mode();
@@ -285,7 +251,6 @@ fn restore(terminal: &mut ratatui::DefaultTerminal, captured: bool) {
     let _ = reset_screen(terminal);
 }
 
-/// Invalidate the fullscreen viewport without querying the terminal cursor.
 pub(crate) fn reset_screen<B: ratatui::backend::Backend>(
     terminal: &mut ratatui::Terminal<B>,
 ) -> Result<(), B::Error> {
@@ -363,7 +328,6 @@ async fn drain_stderr(
 ) {
     use tokio::io::AsyncReadExt;
     let mut buffer = [0; 4096];
-    // Also bound descendants that keep writing after the command exits.
     let mut remaining: usize = 1024 * 1024;
     while remaining > 0 {
         let capacity = remaining.min(buffer.len());
@@ -387,14 +351,10 @@ async fn drain_stderr(
     }
 }
 
-/// Whether this process group owns the terminal `tty`. A terminal that
-/// reports no foreground group cannot be waited for, so that also counts.
 #[cfg(unix)]
 fn foreground(tty: &std::fs::File) -> bool {
     use std::os::fd::AsRawFd;
 
-    // SAFETY: tcgetpgrp takes a valid open descriptor; getpgrp has no
-    // preconditions.
     let group = unsafe { libc::tcgetpgrp(tty.as_raw_fd()) };
     group == -1 || group == unsafe { libc::getpgrp() }
 }
@@ -449,7 +409,6 @@ impl SignalGuard {
 impl Drop for SignalGuard {
     fn drop(&mut self) {
         for (signal, previous) in self.saved.iter().rev() {
-            // SAFETY: Restore the valid action saved for this signal.
             unsafe {
                 libc::sigaction(*signal, previous, std::ptr::null_mut());
             }

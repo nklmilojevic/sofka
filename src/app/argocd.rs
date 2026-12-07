@@ -6,8 +6,6 @@ use crate::argocd::{self, Destination, Evidence};
 use crate::explain::{Finding, Level, Target};
 use crate::store::ArgocdReport;
 
-/// Lowercased `(kind, group)` -> lowercased plural, resolved up front because
-/// the spawned gather has no access to the cluster registry.
 type KindPlurals = HashMap<(String, String), String>;
 
 fn plural_of(plurals: &KindPlurals, kind: &str, group: &str) -> Option<String> {
@@ -16,25 +14,23 @@ fn plural_of(plurals: &KindPlurals, kind: &str, group: &str) -> Option<String> {
         .cloned()
 }
 
-/// How often the Argo CD view re-reads an Application while it syncs.
 const FOLLOW_INTERVAL: Duration = Duration::from_secs(2);
 
-/// Kubernetes caps a label value here, which is where Argo truncates a long
-/// Application name.
+// Kubernetes caps a label value here, which is where Argo truncates a long
+// Application name.
 const LABEL_VALUE_MAX: usize = 63;
 
-/// Page size and page cap for the truncated-label fallback scan.
 const PREFIX_SCAN_PAGE: u32 = 500;
 const PREFIX_SCAN_PAGES: usize = 20;
 
-pub(super) struct RemoteJump {
+#[derive(Clone)]
+pub(crate) struct RemoteJump {
     pub resource: argocd::ManagedResource,
     pub back: ArgocdReturn,
 }
 
-/// What `esc` reopens after a jump: the Argo CD view, its table, and the row.
 #[derive(Clone)]
-pub(super) struct ArgocdReturn {
+pub(crate) struct ArgocdReturn {
     pub context: String,
     pub server: String,
     pub source: DynamicObject,
@@ -42,15 +38,10 @@ pub(super) struct ArgocdReturn {
     pub namespace: String,
     pub filter: String,
     pub row: usize,
-    /// What `esc` out of the reopened view returns to (Xray, Explain, …).
     pub return_mode: Mode,
 }
 
 impl App {
-    /// Open the Argo CD view for the selection: sync and health state, source,
-    /// the objects it manages, and what blocks a sync. Works on an Application
-    /// directly, or on anything Argo manages, whose tracking metadata names the
-    /// Application to look up. Findings arrive as [`Msg::Argocd`].
     pub fn open_argocd(&mut self) {
         if self.kind.is_none() {
             self.flash_warn("select a resource first");
@@ -81,8 +72,6 @@ impl App {
         self.argocd_title = format!("{name} — Argo CD");
         self.argocd_items.clear();
         self.argocd_state.select(None);
-        // `⏎` during the load must not report the previous Application's
-        // cluster.
         self.argocd_destination = Destination::Current;
         self.argocd_subject = None;
         self.argocd_marked.clear();
@@ -94,7 +83,6 @@ impl App {
         self.spawn_argocd(false);
     }
 
-    /// The kubeconfig as seen now, for resolving destinations.
     fn context_index(&self) -> crate::k8s::ContextIndex {
         #[cfg(test)]
         if let Some(index) = &self.context_index_override {
@@ -103,23 +91,18 @@ impl App {
         crate::k8s::ContextIndex::read()
     }
 
-    /// `r` in the Argo CD view: re-gather for the same selection.
     pub(super) fn refresh_argocd(&mut self) {
         if self.argocd_source.is_some() {
             self.spawn_argocd(false);
         }
     }
 
-    /// Quiet re-gather triggered after a child Application action lands, so
-    /// the cursor stays on its row and the updated sync state appears in place.
     pub(super) fn refresh_argocd_quiet(&mut self) {
         if self.argocd_source.is_some() {
             self.spawn_argocd(true);
         }
     }
 
-    /// Called every second: while the Application in the open Argo CD view is
-    /// syncing, re-read it so the Sync operation section follows along.
     pub fn follow_argocd_operation(&mut self) {
         self.follow_argocd_operation_at(std::time::Instant::now());
     }
@@ -128,8 +111,6 @@ impl App {
         let due = self
             .argocd_gathered_at
             .is_some_and(|at| now.saturating_duration_since(at) >= FOLLOW_INTERVAL);
-        // A re-gather rebuilds every row, which would fold away what the user
-        // expanded, so following waits until nothing is.
         if self.mode == Mode::Argocd
             && self.argocd_following
             && !self.argocd_pending
@@ -141,8 +122,6 @@ impl App {
         }
     }
 
-    /// `quiet` is the follow-up read while a sync runs: no progress message,
-    /// and the cursor stays on its row.
     fn spawn_argocd(&mut self, quiet: bool) {
         let Some(obj) = self.argocd_source.clone() else {
             return;
@@ -159,9 +138,6 @@ impl App {
         let title = self.argocd_title.clone();
         let self_is_app = Self::is_argocd_app_kind(&kind);
         let self_is_appset = Self::is_argocd_kind(&kind) && !self_is_app;
-        // Resolved here: the spawned task has no cluster registry. An
-        // ApplicationSet report never fetches an Application, so it does not
-        // need the CRD.
         let app_kind = self.cluster.resolve_in_group("Application", ARGOCD_GROUP);
         if app_kind.is_none() && !self_is_appset {
             return;
@@ -169,15 +145,12 @@ impl App {
 
         let plurals: KindPlurals = self.cluster.kind_plurals();
         let current_server = self.cluster.cluster_url.clone();
-        // Read here, not in the gather: parsing the kubeconfig is blocking file
-        // I/O and has no business on a tokio worker.
         let contexts = self.context_index();
         let client = self.cluster.client.clone();
         let tx = self.tx.clone();
         let genr = self.generation;
         let claim = (!quiet).then(|| self.claim_status(format!("Argo CD: {}…", subject)));
 
-        // A re-gather rebuilds every finding, so nothing stays expanded.
         self.argocd_expanded.clear();
         self.cancel_argocd_children();
         if let Some(stale) = self.argocd_cause_claim.take() {
@@ -192,13 +165,8 @@ impl App {
         let request = self.argocd_request;
         tokio::spawn(async move {
             let gathered: Result<_, String> = async {
-                // Re-read so the report reflects the cluster now, not whatever
-                // the watch last delivered.
                 let selection = report_source(&client, &kind.ar, kind.namespaced, &obj).await?;
 
-                // An ApplicationSet has no owning Application and nothing
-                // `describe` expects — it names generators and produced
-                // Applications, not a sync/health rollup.
                 if self_is_appset {
                     let mut resources = argocd::managed_resources(&selection);
                     for r in &mut resources {
@@ -215,7 +183,7 @@ impl App {
                     let findings =
                         argocd::describe_applicationset(&selection, &subject, &resources);
                     let argocd_subject = Some(argocd::ArgocdSubject {
-                        is_app: false,
+                        kind: argocd::ArgocdSubjectKind::ApplicationSet,
                         name: selection.metadata.name.clone().unwrap_or_default(),
                         namespace: selection.metadata.namespace.clone().unwrap_or_default(),
                     });
@@ -232,8 +200,6 @@ impl App {
                     return Err("this cluster has no Argo CD Application CRD".to_string());
                 };
 
-                // Either the selection is the Application, or its tracking
-                // metadata names one to fetch.
                 let (via, owner, app) = if self_is_app {
                     (None, None, Some(selection.clone()))
                 } else {
@@ -254,7 +220,7 @@ impl App {
                 };
 
                 let argocd_subject = app.as_ref().map(|a| argocd::ArgocdSubject {
-                    is_app: true,
+                    kind: argocd::ArgocdSubjectKind::Application,
                     name: a.metadata.name.clone().unwrap_or_default(),
                     namespace: a.metadata.namespace.clone().unwrap_or_default(),
                 });
@@ -285,8 +251,6 @@ impl App {
                     false
                 };
                 let mut sync_results = app.as_ref().map(argocd::sync_results).unwrap_or_default();
-                // These rows open through the plural alone, and kind names
-                // collide across groups, so the group goes with it.
                 for r in &mut sync_results {
                     if let Some(plural) = plural_of(&plurals, &r.kind, &r.group) {
                         r.plural = if r.group.is_empty() {
@@ -322,8 +286,6 @@ impl App {
                 ))
             }
             .await;
-            // Not `report_result`: the destination travels with the findings so
-            // the view can explain an absent jump target.
             let (source, subject, findings, destination, resources, following) = match gathered {
                 Ok((source, subject, findings, destination, resources, following)) => (
                     Some(Box::new(source)),
@@ -373,8 +335,6 @@ impl App {
         if let Some(claim) = self.argocd_claim.take() {
             self.clear_claimed_status(claim);
         }
-        // The cause search outlives the report it belongs to, and its result is
-        // dropped by the request guard, so nothing else would take the status back.
         if let Some(claim) = self.argocd_cause_claim.take() {
             self.clear_claimed_status(claim);
         }
@@ -382,8 +342,6 @@ impl App {
     }
 
     fn cancel_argocd_children(&mut self) {
-        // The expanded set is cleared by the next gather, not here: leaving the
-        // view to open a managed resource must not forget what was open.
         for claim in std::mem::take(&mut self.argocd_children_claims) {
             self.clear_claimed_status(claim);
         }
@@ -435,8 +393,6 @@ impl App {
                     .selected()
                     .and_then(|i| self.argocd_items.get(i));
                 match selected.and_then(|f| f.target.clone()) {
-                    // A managed row opens the same way here as in another
-                    // cluster, so `esc` comes back to this view either way.
                     Some(_) if self.managed_jump_here().is_some() => {
                         let jump = self.managed_jump_here().unwrap();
                         let context = self.cluster.context.clone();
@@ -453,8 +409,6 @@ impl App {
         }
     }
 
-    /// `space` in the Argo CD view: mark or unmark a direct managed resource
-    /// row (leaving the cursor in place, like the table view).
     fn toggle_argocd_mark(&mut self) {
         let Some(reference) = self
             .argocd_state
@@ -471,7 +425,6 @@ impl App {
         }
     }
 
-    /// Whether row `index` in `:argocd` is currently marked with `space`.
     pub fn argocd_row_marked(&self, index: usize) -> bool {
         if self.argocd_marked.is_empty() {
             return false;
@@ -481,7 +434,6 @@ impl App {
             .is_some_and(|r| self.argocd_marked.contains(&r.resource_ref()))
     }
 
-    /// Marked managed resources in display order, capped at the listed rows.
     fn argocd_marked_resources(&self) -> Vec<argocd::ManagedResource> {
         self.argocd_resources
             .iter()
@@ -518,9 +470,6 @@ impl App {
         }
     }
 
-    /// `t` in the Argo CD view: act on marked local child Applications or
-    /// ApplicationSets, on the current Application/ApplicationSet when row 0
-    /// is selected, or on the selected local child Application/ApplicationSet.
     fn request_argocd_action_menu(&mut self) {
         if self.deny_readonly() {
             return;
@@ -543,7 +492,11 @@ impl App {
                     });
                     if all_argo {
                         self.flash_warn("cannot mix marked Applications and ApplicationSets for t");
-                    } else if self.argocd_subject.as_ref().is_some_and(|s| s.is_app) {
+                    } else if self
+                        .argocd_subject
+                        .as_ref()
+                        .is_some_and(|s| s.kind == argocd::ArgocdSubjectKind::Application)
+                    {
                         self.flash_warn(
                             "t only applies to Application or ApplicationSet rows (use s to sync marked resources in the current Application)",
                         );
@@ -592,10 +545,9 @@ impl App {
                 self.flash_warn(&format!("{} has no namespace", subj.name));
                 return;
             }
-            let kind_name = if subj.is_app {
-                "Application"
-            } else {
-                "ApplicationSet"
+            let kind_name = match subj.kind {
+                argocd::ArgocdSubjectKind::Application => "Application",
+                argocd::ArgocdSubjectKind::ApplicationSet => "ApplicationSet",
             };
             let Some(kind) = self.cluster.resolve_in_group(kind_name, ARGOCD_GROUP) else {
                 self.flash_warn(&format!("this cluster has no Argo CD {kind_name} CRD"));
@@ -620,7 +572,11 @@ impl App {
         let Some(resource) = selected_managed.as_ref().filter(|r| {
             r.group == ARGOCD_GROUP && matches!(r.kind.as_str(), "Application" | "ApplicationSet")
         }) else {
-            if selected_managed.is_some() && self.argocd_subject.as_ref().is_some_and(|s| s.is_app)
+            if selected_managed.is_some()
+                && self
+                    .argocd_subject
+                    .as_ref()
+                    .is_some_and(|s| s.kind == argocd::ArgocdSubjectKind::Application)
             {
                 self.flash_warn(
                     "select the root Application or a child Application/ApplicationSet row for t (use s to sync this resource)",
@@ -655,9 +611,6 @@ impl App {
         self.mode = Mode::FluxMenu;
     }
 
-    /// `s` in the Argo CD view: selectively sync the marked managed resources
-    /// (or the selected managed resource) in the current Application via
-    /// `operation.sync.resources`.
     fn request_argocd_selective_sync_menu(&mut self) {
         if self.deny_readonly() {
             return;
@@ -666,7 +619,7 @@ impl App {
             self.flash_warn("no Argo CD Application to sync");
             return;
         };
-        if !subj.is_app {
+        if subj.kind != argocd::ArgocdSubjectKind::Application {
             self.flash_warn("selective sync applies to Applications, not ApplicationSets");
             return;
         }
@@ -714,8 +667,6 @@ impl App {
         self.mode = Mode::FluxMenu;
     }
 
-    /// Whether the open Argo CD view lists any local child Application or
-    /// ApplicationSet that `t` can act on.
     pub fn argocd_has_child_actions(&self) -> bool {
         self.argocd_destination == Destination::Current
             && self
@@ -729,8 +680,6 @@ impl App {
                 })
     }
 
-    /// Whether the open Argo CD view has an Application or ApplicationSet
-    /// target that `t` can act on (row 0 or a local child).
     pub fn argocd_can_act(&self) -> bool {
         self.argocd_subject
             .as_ref()
@@ -738,23 +687,16 @@ impl App {
             || self.argocd_has_child_actions()
     }
 
-    /// Whether the open Argo CD view has managed resources that `s` can
-    /// selectively sync in the current Application.
     pub fn argocd_can_selective_sync(&self) -> bool {
-        self.argocd_subject
-            .as_ref()
-            .is_some_and(|s| s.is_app && !s.namespace.is_empty())
-            && !self.argocd_resources.is_empty()
+        self.argocd_subject.as_ref().is_some_and(|s| {
+            s.kind == argocd::ArgocdSubjectKind::Application && !s.namespace.is_empty()
+        }) && !self.argocd_resources.is_empty()
     }
 
-    /// Whether the open Argo CD view lists any managed resources that `space`
-    /// can mark.
     pub fn argocd_has_managed_resources(&self) -> bool {
         !self.argocd_resources.is_empty()
     }
 
-    /// Switch to the destination context and open the selected managed
-    /// resource there once the connection lands.
     fn jump_to_remote_managed_resource(&mut self) {
         let Destination::Context(context) = self.argocd_destination.clone() else {
             self.flash_warn(&self.no_jump_reason());
@@ -765,14 +707,8 @@ impl App {
             return;
         };
         self.mode = Mode::Table;
-        // Reload rather than switch: the destination may carry the connected
-        // context's name while the kubeconfig now points it at another server.
         self.switch_context_inner(context, true);
-        self.pending_resource_query = None;
-        self.pending_bookmark = None;
-        self.pending_workspace = None;
-        self.pending_argocd_return = None;
-        self.pending_argocd_target = Some(jump);
+        self.pending_switch = Some(PendingSwitchDestination::ArgocdTarget(Box::new(jump)));
     }
 
     fn managed_jump_here(&self) -> Option<RemoteJump> {
@@ -795,8 +731,6 @@ impl App {
         })
     }
 
-    /// `esc` at the root of a view a jump opened: switch back if needed and
-    /// reopen the Argo CD view.
     pub(super) fn return_to_argocd(&mut self, back: ArgocdReturn) {
         if back.context == self.cluster.context
             && back.server == self.cluster.cluster_url
@@ -806,11 +740,7 @@ impl App {
             return;
         }
         self.switch_context_inner(back.context.clone(), true);
-        self.pending_resource_query = None;
-        self.pending_bookmark = None;
-        self.pending_workspace = None;
-        self.pending_argocd_target = None;
-        self.pending_argocd_return = Some(back);
+        self.pending_switch = Some(PendingSwitchDestination::ArgocdReturn(Box::new(back)));
     }
 
     pub(super) fn reopen_argocd(&mut self, back: ArgocdReturn) {
@@ -833,8 +763,6 @@ impl App {
         self.argocd_reselect = Some(row);
     }
 
-    /// Open a managed resource as a root view scoped to its name, in the
-    /// cluster now connected. A kind it does not know falls back to pods.
     pub(super) fn open_remote_managed_resource(&mut self, jump: RemoteJump, context: &str) {
         let RemoteJump { resource, back } = jump;
         self.mode = Mode::Table;
@@ -867,7 +795,6 @@ impl App {
         ));
     }
 
-    /// Whether `⏎` on row `index` goes somewhere, here or in another cluster.
     pub fn argocd_row_jumps(&self, index: usize) -> bool {
         self.argocd_items
             .get(index)
@@ -876,8 +803,6 @@ impl App {
                 && self.managed_row_ordinal(index).is_some())
     }
 
-    /// Why `⏎` did nothing. A remote destination is a different answer from a
-    /// line that never named a resource.
     fn no_jump_reason(&self) -> String {
         match &self.argocd_destination {
             Destination::Context(ctx) => {
@@ -891,16 +816,16 @@ impl App {
     }
 }
 
-/// Fetch the Application a managed object's tracking metadata named.
-///
-/// Usually only a name is known, since Argo records the namespace only for
-/// Applications outside its own. A cluster can hold thousands of Applications,
-/// each several KiB, so the search is a `metadata.name` field selector rather
-/// than a full list.
-///
-/// `Ok(None)` means it genuinely is not there; a read failure stays an error so
-/// a denied read never renders as "not found". `subject` breaks ties between
-/// same-named Applications in different Argo instances.
+// Fetch the Application a managed object's tracking metadata named.
+//
+// Usually only a name is known, since Argo records the namespace only for
+// Applications outside its own. A cluster can hold thousands of Applications,
+// each several KiB, so the search is a `metadata.name` field selector rather
+// than a full list.
+//
+// `Ok(None)` means it genuinely is not there; a read failure stays an error so
+// a denied read never renders as "not found". `subject` breaks ties between
+// same-named Applications in different Argo instances.
 async fn fetch_application(
     client: &Client,
     ar: &ApiResource,
@@ -931,7 +856,7 @@ async fn fetch_application(
     // Nothing claims the object. An exact annotation is Argo's own word that
     // this Application owns it, so trust it over a possibly stale status. A bare
     // instance label is not evidence, since Helm writes it too.
-    if owner.exact {
+    if owner.is_annotation() {
         return Ok(items.into_iter().next());
     }
     // A label value stops at 63 characters, so a name of exactly that length may
@@ -942,10 +867,6 @@ async fn fetch_application(
     Ok(None)
 }
 
-/// The Application whose name starts with `prefix` and that claims the subject.
-///
-/// Only for the truncated-label case, so it pages and stops at the first match
-/// rather than materialising a collection that runs to thousands of objects.
 async fn claimed_by_prefix(
     client: &Client,
     ar: &ApiResource,
@@ -978,17 +899,12 @@ async fn claimed_by_prefix(
             return Ok(None);
         }
     }
-    // Ran out of pages with more to read. Saying "not managed by Argo CD" here
-    // would report giving up as an answer.
     Err(format!(
         "looking up Application {prefix}…: more than {} pages",
         PREFIX_SCAN_PAGES
     ))
 }
 
-/// Normalize a cluster URL for comparison, stripping a scheme's default port
-/// (`:443` on `https://`, `:80` on `http://`) in addition to trailing slashes
-/// and letter case.
 pub(super) fn canonical_server_url(server: &str) -> String {
     let normalized = crate::k8s::normalize_server(server);
     for (scheme, default_port) in [("https://", ":443"), ("http://", ":80")] {
@@ -1008,7 +924,6 @@ pub(super) fn canonical_server_url(server: &str) -> String {
     normalized
 }
 
-/// Match `spec.destination` against the connected cluster, then the kubeconfig.
 fn resolve_destination(
     app: &DynamicObject,
     current_server: &str,
@@ -1039,8 +954,6 @@ fn resolve_destination(
     )
 }
 
-/// The destination decision, with the kubeconfig lookups injected so it can be
-/// tested without one.
 pub(super) fn classify_destination(
     server: &str,
     name: &str,
@@ -1049,7 +962,6 @@ pub(super) fn classify_destination(
     context_for_server: impl Fn(&str) -> Option<String>,
     context_for_name: impl Fn(&str) -> Option<String>,
 ) -> Destination {
-    // Local means the same server, not the same context name.
     let here = canonical_server_url(current_server);
     let resolved = |ctx: String| {
         if server_for_context(&ctx).is_some_and(|s| canonical_server_url(&s) == here) {
@@ -1090,16 +1002,12 @@ pub(super) fn classify_destination(
     Destination::Unresolved(name.to_string())
 }
 
-/// Child kinds per parent plural, resolved up front because the spawned gather
-/// has no cluster registry. Comes from `adjacent`, so `[views."…"].children`
-/// applies here too.
 type ChildPlan = HashMap<String, Vec<crate::k8s::Kind>>;
 
-/// Two levels covers Deployment to ReplicaSet to Pod and CronJob to Job to Pod.
-/// Kubernetes workloads do not nest deeper.
+// Two levels covers Deployment to ReplicaSet to Pod and CronJob to Job to Pod.
+// Kubernetes workloads do not nest deeper.
 const MAX_DEPTH: u8 = 2;
 
-/// One object found by walking `ownerReferences` down from a managed resource.
 struct Descendant {
     obj: DynamicObject,
     kind: String,
@@ -1111,10 +1019,6 @@ fn is_argocd_resource_heading(text: &str) -> bool {
     text.starts_with("Managed resources") || text.starts_with("Applications (")
 }
 
-/// Read the live `Application` objects for listed child Applications in this
-/// cluster so their rows show `Syncing` and their own sync/health state. Any
-/// unreadable child falls back to the parent's `status.resources[]` entry.
-/// Returns `true` when at least one child has an operation in flight.
 async fn enrich_child_applications(
     client: &Client,
     app_ar: &ApiResource,
@@ -1159,13 +1063,6 @@ async fn enrich_child_applications(
 }
 
 impl App {
-    /// A managed-resource row's identity, stable across re-gathers.
-    /// Which entry of `status.resources[]` the row at `index` is, by position
-    /// in the managed-resource block (or the ApplicationSet `Applications` block).
-    ///
-    /// Position rather than name: two managed resources can share a kind,
-    /// namespace and name when their API groups differ, so no string built from
-    /// the row identifies it.
     pub(super) fn managed_row_ordinal(&self, index: usize) -> Option<usize> {
         let item = self.argocd_items.get(index)?;
         if item.indent != 1 {
@@ -1181,11 +1078,9 @@ impl App {
             .iter()
             .filter(|f| f.indent == 1)
             .count();
-        // "none reported" and "… and N more" are indent-1 rows naming nothing.
         (ordinal < argocd::MAX_LISTED && ordinal < self.argocd_resources.len()).then_some(ordinal)
     }
 
-    /// The row showing the `ordinal`th managed resource, if it is still there.
     pub(super) fn managed_row_at(&self, ordinal: usize) -> Option<usize> {
         let heading = self
             .argocd_items
@@ -1199,8 +1094,6 @@ impl App {
             .map(|(offset, _)| heading + 1 + offset)
     }
 
-    /// `c` in the Argo CD view: show or hide the selected resource's
-    /// `ownerReferences` descendants.
     pub(super) fn toggle_argocd_children(&mut self) {
         let Some(index) = self.argocd_state.selected() else {
             return;
@@ -1208,8 +1101,6 @@ impl App {
         let Some(finding) = self.argocd_items.get(index) else {
             return;
         };
-        // Only a row naming a resource in this cluster can be walked; remote
-        // destinations and headings carry no target.
         if finding.target.is_none() {
             self.flash_warn(&self.no_jump_reason());
             return;
@@ -1225,7 +1116,6 @@ impl App {
         self.spawn_argocd_children(index, ordinal);
     }
 
-    /// Drop the run of deeper-indented findings that follows `index`.
     fn collapse_argocd_children(&mut self, index: usize) {
         let base = self.argocd_items[index].indent;
         let end = self.argocd_items[index + 1..]
@@ -1265,12 +1155,7 @@ impl App {
         let tx = self.tx.clone();
         let genr = self.generation;
         let claim = self.claim_status(format!("Argo CD: children of {}…", target.name));
-        // Claims are per request, not per view: two rows can be gathering at
-        // once and each clears its own when it lands.
         self.argocd_children_claims.push(claim);
-        // The counter identifies a request, it does not cancel other rows. Rows
-        // expand independently, so the guard is per key: a result is taken only
-        // if its row still expects that exact request.
         self.argocd_children_request = self.argocd_children_request.wrapping_add(1);
         let request = self.argocd_children_request;
         self.argocd_expanded.insert(ordinal, request);
@@ -1290,8 +1175,6 @@ impl App {
         });
     }
 
-    /// Child kinds for the parent and for everything it can own, down to
-    /// [`MAX_DEPTH`]. Resolved here because the spawned gather has no registry.
     fn children_plan(&self, parent: &crate::k8s::Kind, namespace: &str) -> ChildPlan {
         let mut plan = ChildPlan::new();
         let mut queue = vec![parent.clone()];
@@ -1315,15 +1198,12 @@ impl App {
         plan
     }
 
-    /// Insert descendants under the row that asked, if it is still expanded.
     pub(super) fn apply_argocd_children(
         &mut self,
         ordinal: usize,
         request: u64,
         findings: Vec<Finding>,
     ) {
-        // Only the request this row is currently waiting on: a collapse or a
-        // second expansion of the same row supersedes an earlier result.
         if self.argocd_expanded.get(&ordinal) != Some(&request) {
             return;
         }
@@ -1336,9 +1216,6 @@ impl App {
         for (offset, finding) in findings.into_iter().enumerate() {
             self.argocd_items.insert(index + 1 + offset, finding);
         }
-        // Rows landing above the cursor would otherwise slide the selection onto
-        // a different line, which matters because these arrive while the user is
-        // still moving around.
         let shift = self.argocd_items.len() as isize - before as isize;
         if let Some(selected) = self.argocd_state.selected()
             && selected > index
@@ -1351,11 +1228,6 @@ impl App {
     }
 }
 
-/// Walk `ownerReferences` down from one managed resource.
-///
-/// Child kinds come from `adjacent`, which already knows Deployment to
-/// ReplicaSet to Pod and honours `[views."…"].children`. Each kind is listed
-/// once per namespace and reused at every depth.
 async fn gather_children(
     client: &Client,
     parent: crate::k8s::Kind,
@@ -1407,7 +1279,6 @@ async fn gather_children(
     out
 }
 
-/// One level of the walk, depth first so each child is followed by its own.
 #[allow(clippy::too_many_arguments)]
 fn walk<'a>(
     client: &'a Client,
@@ -1416,8 +1287,6 @@ fn walk<'a>(
     parent_uid: &'a str,
     depth: u8,
     plan: &'a ChildPlan,
-    // Listings already fetched, keyed by namespace and plural so one cache can
-    // serve parents in different namespaces.
     lists: &'a mut HashMap<(String, String), Vec<DynamicObject>>,
     warn: &'a mut Option<String>,
     out: &'a mut Vec<Descendant>,
@@ -1435,8 +1304,6 @@ fn walk<'a>(
             if !lists.contains_key(&key) {
                 let api: Api<DynamicObject> =
                     Api::namespaced_with(client.clone(), namespace, &kind.ar);
-                // A failed listing is reported, not swallowed: an empty tree
-                // and an unreadable one must not look the same.
                 let items = match api.list(&ListParams::default()).await {
                     Ok(list) => list.items,
                     Err(e) => {
@@ -1487,7 +1354,6 @@ fn walk<'a>(
     })
 }
 
-/// One descendant row, indented under its parent and independently navigable.
 fn child_finding(
     obj: &DynamicObject,
     kind: &str,
@@ -1504,14 +1370,10 @@ fn child_finding(
     };
     let level = match state.as_ref() {
         "Running" | "Succeeded" | "Complete" => Level::Good,
-        // The states `theme::status_color` paints yellow: on their way up, not
-        // broken. A pod that is still creating is not a blocker.
         "Pending" | "ContainerCreating" | "PodInitializing" | "SchedulingGated" | "Completing"
         | "Progressing" => Level::Warn,
         "" => Level::Info,
         s if s.ends_with(" ready") => Level::Info,
-        // Failed, Unknown, and the waiting reasons that mean something is wrong
-        // (CrashLoopBackOff, ImagePullBackOff, …).
         _ => Level::Critical,
     };
     child_finding_text(depth + 1, level, text).with_target(Target {
@@ -1530,26 +1392,20 @@ fn child_finding_text(indent: u8, level: Level, text: impl Into<String>) -> Find
     }
 }
 
-/// How many causes to name before stopping.
 const MAX_CAUSES: usize = 5;
 
 impl App {
-    /// Search the cluster for what is making an Application unhealthy when its
-    /// own status does not say.
-    ///
-    /// Only worth doing when [`argocd::health_unexplained`] holds, which with
-    /// Argo CD's default `controller.resource.health.persist` is every unhealthy
-    /// Application: `status.resources[]` carries no health at all, so the only
-    /// place the reason exists is the objects themselves.
+    // Search the cluster for what is making an Application unhealthy when its
+    // own status does not say.
+    //
+    // Only worth doing when [`argocd::health_unexplained`] holds, which with
+    // Argo CD's default `controller.resource.health.persist` is every unhealthy
+    // Application: `status.resources[]` carries no health at all, so the only
+    // place the reason exists is the objects themselves.
     pub(super) fn spawn_argocd_cause(&mut self) {
-        // Objects of another cluster are not here, and a plural resolved against
-        // this one would open something else of the same name.
         if self.argocd_destination != Destination::Current {
             return;
         }
-        // Only resources that can own something, so a ConfigMap costs nothing.
-        // Each keeps its own namespace: one Application can span several, and a
-        // parent fetched from the wrong one is either missing or somebody else's.
         let parents: Vec<(crate::k8s::Kind, String, String, ChildPlan)> = self
             .argocd_resources
             .iter()
@@ -1575,8 +1431,6 @@ impl App {
         self.argocd_cause_claim = Some(claim);
         tokio::spawn(async move {
             let mut findings = Vec::new();
-            // Shared across parents: several workloads in one namespace would
-            // otherwise re-list that namespace's pods once each.
             let mut lists: HashMap<(String, String), Vec<DynamicObject>> = HashMap::new();
             for (kind, namespace, name, plan) in parents {
                 if findings.len() >= MAX_CAUSES {
@@ -1602,15 +1456,12 @@ impl App {
         });
     }
 
-    /// Put the causes under the line that said none were known.
     pub(super) fn apply_argocd_cause(&mut self, findings: Vec<Finding>) {
         self.argocd_cause_claim = None;
         self.argocd_causes = Some(findings.clone());
         let Some(at) = self.insert_argocd_causes(findings) else {
             return;
         };
-        // Drift lines sit below this point, so a cursor parked on one would
-        // otherwise slide onto a different row when the search lands.
         let shift = self.argocd_causes.as_ref().map_or(0, Vec::len) as isize;
         if let Some(selected) = self.argocd_state.selected()
             && selected > at
@@ -1622,8 +1473,6 @@ impl App {
         }
     }
 
-    /// Put cause findings under the line that said none was known. Returns
-    /// that line's index, or `None` when nothing was inserted.
     fn insert_argocd_causes(&mut self, findings: Vec<Finding>) -> Option<usize> {
         if findings.is_empty() {
             return None;
@@ -1638,9 +1487,6 @@ impl App {
         Some(at)
     }
 
-    /// Show a gathered report. A quiet one, read while a sync runs, keeps the
-    /// cursor on its row and the causes already found, and leaves the view as
-    /// it was when the read failed or the user expanded a row meanwhile.
     pub(super) fn apply_argocd_report(&mut self, report: ArgocdReport) {
         let ArgocdReport {
             claim,
@@ -1657,7 +1503,6 @@ impl App {
         self.argocd_gathered_at = Some(std::time::Instant::now());
         let quiet = claim.is_none();
         if quiet && source.is_none() {
-            // Keep following: one failed read says nothing about the sync.
             if let Some(error) = findings.first() {
                 self.flash_warn(&error.text);
             }
@@ -1692,10 +1537,6 @@ impl App {
         self.argocd_title = title;
         self.argocd_destination = destination;
 
-        // Nothing in the Application's own status says why it is unhealthy,
-        // so go and look. Costs nothing for the rest. A running sync is
-        // re-read every few seconds, and searching each time would make the
-        // cause rows come and go, so those reads reuse what was found.
         let unexplained = self
             .argocd_source
             .as_ref()
@@ -1716,9 +1557,6 @@ impl App {
             .unwrap_or(0);
         let selected = match previous.filter(|_| quiet) {
             Some((index, identity)) => {
-                // Keep managed rows pinned by ResourceRef even when status text
-                // changes or a Sync operation section appears above them (e.g.
-                // on a remote destination where findings carry no Target).
                 let managed_match = previous_managed.and_then(|ref_id| {
                     self.argocd_resources
                         .iter()
@@ -1726,8 +1564,6 @@ impl App {
                         .position(|r| r.resource_ref() == ref_id)
                         .and_then(|ordinal| self.managed_row_at(ordinal))
                 });
-                // The same object can be listed twice, failed in the sync and
-                // again as a managed resource, so its section is matched too.
                 let found = |section: bool| {
                     (0..self.argocd_items.len()).find(|&i| {
                         row_identity(&self.argocd_items, i).is_some_and(|other| {
@@ -1758,12 +1594,15 @@ impl App {
     }
 }
 
-/// What a row of the Argo CD view shows, for finding it again in a re-read.
+#[derive(PartialEq, Eq)]
+enum RowIdentityKind {
+    Target(Target),
+    Text(String),
+}
+
 struct RowIdentity {
-    /// The heading the row sits under, without its count.
     section: String,
-    /// The object a row opens, or its text when it opens nothing.
-    row: Result<Target, String>,
+    row: RowIdentityKind,
 }
 
 fn row_identity(items: &[Finding], index: usize) -> Option<RowIdentity> {
@@ -1772,13 +1611,16 @@ fn row_identity(items: &[Finding], index: usize) -> Option<RowIdentity> {
         .iter()
         .rfind(|f| f.level == Level::Heading)
         .map_or("", |h| h.text.split(" (").next().unwrap_or_default());
+    let row = match &finding.target {
+        Some(target) => RowIdentityKind::Target(target.clone()),
+        None => RowIdentityKind::Text(finding.text.clone()),
+    };
     Some(RowIdentity {
         section: section.to_string(),
-        row: finding.target.clone().ok_or_else(|| finding.text.clone()),
+        row,
     })
 }
 
-/// Walk one managed resource and report only the descendants in a bad state.
 async fn unhealthy_descendants(
     client: &Client,
     parent: crate::k8s::Kind,

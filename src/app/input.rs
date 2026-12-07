@@ -14,8 +14,6 @@ impl App {
         false
     }
 
-    // ----- key handling --------------------------------------------------
-
     pub fn handle_key(&mut self, key: KeyEvent) -> Result<()> {
         let action = self.keymap.action(self.key_scope(), &key);
         if action == Some(Action::Suspend) {
@@ -37,8 +35,6 @@ impl App {
         self.handle_input(KeyInput::new(action, key))
     }
 
-    /// Queue a job-control stop for the run loop. Suspending leaves every view
-    /// and overlay as it was, so it works the same from any mode.
     fn request_stop(&mut self) {
         if self.job_control {
             self.pending = Some(Suspend::Stop);
@@ -47,7 +43,6 @@ impl App {
         }
     }
 
-    /// Report a job-control stop that could not be sent.
     pub fn stop_failed(&mut self, error: &std::io::Error) {
         self.flash_warn(&format!("suspend failed: {error}"));
     }
@@ -246,7 +241,6 @@ impl App {
         self.scope_for(self.mode)
     }
 
-    /// The keymap scope a view uses, which also names its `Keys:` help section.
     pub(crate) fn scope_for(&self, mode: Mode) -> &'static str {
         match mode {
             Mode::Contexts if self.ctx_filtering => "context_filter",
@@ -363,8 +357,6 @@ impl App {
         if self.ns_resources_blocks(&key) || self.api_resources_blocks(&key) {
             return;
         }
-        // A kind-specific built-in leaves its key to user bindings on other
-        // kinds; with none bound it still runs and says where it applies.
         if key
             .action
             .is_some_and(|action| action.kinds().is_some() && !self.action_applies(action))
@@ -414,8 +406,6 @@ impl App {
                 } else if !self.filter.is_empty() {
                     let selected = self.filter_anchor();
                     self.filter.clear();
-                    // Dropping the filter also drops its server-side
-                    // selectors, so the watch must widen back out.
                     self.sync_filter_selectors();
                     self.save_history_filter();
                     self.reselect_after_filter(selected);
@@ -440,38 +430,28 @@ impl App {
             (Some(Action::PageUp), _) => self.move_page(-1),
             (Some(Action::HalfPageDown), _) => self.move_half_page(1),
             (Some(Action::HalfPageUp), _) => self.move_half_page(-1),
-            // Move the viewport; keep NAMESPACE/NAME in place.
             (Some(Action::Right), _) => self.scroll_columns(1),
             (Some(Action::Left), _) => self.scroll_columns(-1),
-            // k9s: SPACE marks/unmarks the current row for bulk actions and
-            // leaves the cursor in place.
             (Some(Action::Mark), _) => self.toggle_mark(),
             (Some(Action::MarkRange), _) => self.mark_range(),
             (Some(Action::Open), _) => self.drill(),
             (Some(Action::Yaml), _) => self.open_detail(),
             (Some(Action::Describe), _) => self.describe(),
-            // k9s: `x` shows a secret's data base64-decoded. Elsewhere `x`
-            // stays free for user plugins (the fallthrough arm below).
             (Some(Action::Inspect), _) if self.kind_plural == "secrets" => {
                 self.open_decoded_secret()
             }
-            // `x` on a PVC opens the split-pane volume browser.
             (Some(Action::Inspect), _) if self.kind_plural == "persistentvolumeclaims" => {
                 self.open_pvc_explore()
             }
             (Some(Action::Events), _) => self.open_events(),
             (Some(Action::Logs), _) => self.open_logs(),
-            // Logs from the configured external provider ([providers.logs]).
             (Some(Action::ProviderLogs), _) => self.open_provider_logs(),
             (Some(Action::PreviousLogs), _) => self.open_previous_logs(),
             (Some(Action::Edit), _) => self.request_edit(),
-            // k9s: `s` = shell on pods, scale on scalable workloads.
             (Some(Action::ShellOrScale), _) => {
                 if self.kind_plural == "pods" {
                     self.request_exec();
                 } else if self.kind_plural == "persistentvolumeclaims" {
-                    // A PVC can't scale; `s` shells into the volume instead,
-                    // through whatever pod mounts it.
                     self.request_pvc_shell();
                 } else {
                     self.request_scale();
@@ -481,21 +461,18 @@ impl App {
             (Some(Action::SetImage), _) => self.request_set_image(),
             (Some(Action::Node), _) => self.show_node(),
             (Some(Action::CopyName), _) => self.copy_name(),
-            // Copy any displayed cell of the row via a field picker (`c`
-            // above copies just the name).
             (Some(Action::CopyCell), _) => self.open_copy_picker(),
             (Some(Action::Owner), _) => self.jump_owner(),
-            // `X` — explain why the selection is unhealthy (evidence-backed).
             (Some(Action::Explain), _) => self.open_explain(),
-            // `T` — session-local state-change timeline for the selection.
             (Some(Action::Timeline), _) => self.open_timeline(),
-            // `u` — the objects directly connected to the selection.
             (Some(Action::Adjacent), _) => self.open_adjacent(),
             (Some(Action::Cordon), _) => self.request_cordon(true),
             (Some(Action::Uncordon), _) => self.request_cordon(false),
             (Some(Action::Drain), _) => self.request_drain(),
             (Some(Action::Taint), _) => self.request_taint(None),
-            (Some(Action::RolloutPause), _) => self.request_rollout_pause(None),
+            (Some(Action::RolloutPause), _) => {
+                self.request_rollout_pause(mutations::PauseIntent::Toggle)
+            }
             (Some(Action::Label), _) => {
                 self.request_metadata_patch(mutations::MetadataField::Labels, None);
             }
@@ -504,13 +481,10 @@ impl App {
             }
             (Some(Action::Approve), _) => self.request_csr_decision(true),
             (Some(Action::Deny), _) => self.request_csr_decision(false),
-            // Sorting: S opens the column picker, I inverts the direction.
             (Some(Action::Sort), _) => self.open_sort_picker(),
             (Some(Action::SortAge), _) => self.sort_by_age(),
             (Some(Action::InvertSort), _) => self.toggle_sort_dir(),
-            // Wide mode: show wide-only columns (kubectl `-o wide`).
             (Some(Action::Wide), _) => self.toggle_wide(),
-            // Live preview split pane (`alt-p`, `alt-m`, `alt-up`/`alt-down`).
             (Some(Action::PreviewToggle), _) => self.toggle_preview(),
             (Some(Action::PreviewCycle), _) => self.cycle_preview_mode(),
             (Some(Action::PreviewScrollDown), _) => {
@@ -519,22 +493,18 @@ impl App {
             (Some(Action::PreviewScrollUp), _) => {
                 self.scroll_preview(-preview::PREVIEW_SCROLL_STEP)
             }
-            // `f`/Shift-F = port-forward.
             (Some(Action::PortForward), _) => self.request_port_forward(),
             (Some(Action::Namespaces), _) => self.open_namespaces(),
             (Some(Action::Contexts), _) => self.open_contexts(),
             (Some(Action::NamespaceSelected), _) => self.select_resource_namespace(),
-            // Browser-style view history: [ back, ] forward.
             (Some(Action::HistoryBack), _) => self.history_back(),
             (Some(Action::HistoryForward), _) => self.history_forward(),
-            // Cycle workspace views, or the default resources in this namespace.
             (Some(Action::NextView), _) => {
                 self.cycle_views(true);
             }
             (Some(Action::PreviousView), _) => {
                 self.cycle_views(false);
             }
-            // k9s: 0 = all namespaces.
             (Some(Action::AllNamespaces), _) => {
                 self.save_history_filter();
                 self.namespace.clear();
@@ -546,9 +516,6 @@ impl App {
                 self.record_history();
                 self.start_watch();
             }
-            // k9s: `r` = rollout restart on workloads, force-sync on external
-            // secrets, rollback on a Helm release's revision history, else
-            // refresh the watch.
             (Some(Action::RestartOrRefresh), _) => {
                 if matches!(
                     self.kind_plural.as_str(),
@@ -567,10 +534,6 @@ impl App {
                     self.refresh_namespace_selection();
                 }
             }
-            // Action menu on the marked rows, or current: Flux
-            // suspend/resume/reconcile, ArgoCD Application suspend/resume/sync,
-            // ArgoCD ApplicationSet suspend/resume, CronJob trigger/suspend/resume.
-            // On pods, `t` is the file-transfer menu (kubectl cp) instead.
             (Some(Action::ActionMenu), _) => {
                 if self.kind_plural == "pods" {
                     self.request_transfer();
@@ -578,11 +541,6 @@ impl App {
                     self.request_flux_menu();
                 }
             }
-            // User-defined bindings fall through here (built-ins take
-            // priority): bookmarks first, then plugins. Any unhandled key — a
-            // bare char, a function key — is offered to them. Ctrl/alt combos
-            // are routed earlier, in `handle_key`, before the plain-key
-            // bindings above can claim them.
             _ => {
                 if !self.try_bookmark_key(key.event()) && !self.try_workspace_key(key.event()) {
                     self.try_plugin_key(key.event());
@@ -647,13 +605,9 @@ impl App {
             && argument.trim_start().starts_with('@')
         {
             self.command = format!("{head} @{}", suggestion.label);
-            // Keep the matching list so the next key can select another context.
         }
     }
 
-    /// Write the highlighted suggestion into the word it completes so typing
-    /// can continue: the first word for commands and resources, the argument
-    /// for namespaces and contexts. Words after it are kept.
     fn palette_complete(&mut self) {
         let Some(suggestion) = self.cmd_suggestions.get(self.cmd_sel).cloned() else {
             return;
@@ -690,7 +644,6 @@ impl App {
         self.update_suggestions();
     }
 
-    /// Run the highlighted palette suggestion (or the raw typed text).
     fn palette_accept(&mut self) {
         let raw = self.command.clone();
         let mut typed = raw.trim().to_string();
@@ -698,9 +651,6 @@ impl App {
         let navigated = std::mem::take(&mut self.cmd_navigated) && picked.is_some();
         self.mode = Mode::Table;
         self.command.clear();
-        // Dispatch leaves the view the palette was opened from behind,
-        // so run the cleanup its own esc path would have done. Help can sit
-        // between the palette and that view, so unwrap its return destination.
         let mut source = self.palette_return;
         for _ in 0..4 {
             match source {
@@ -769,16 +719,11 @@ impl App {
             }
             return;
         }
-        // `:kind namespace` switches both at once (`:deploy social`,
-        // `:cephclusters all`); only the first word selects the kind.
         let (head, ns_arg) = match typed.split_once(char::is_whitespace) {
             Some((h, rest)) => (h.to_string(), rest.split_whitespace().next()),
             None => (typed.clone(), None),
         };
         match picked.as_ref().map(|s| s.kind) {
-            // Argument completions act on the highlighted suggestion:
-            // apply the completed namespace/context, not the partial
-            // text still in the buffer.
             Some(SuggestKind::Namespace) => {
                 if let Some(s) = picked {
                     self.switch_kind_ns(&head, Some(s.label.as_str()));
@@ -812,9 +757,6 @@ impl App {
                     self.set_layout(&s.label);
                 }
             }
-            // A highlighted word replaces the one being typed. With nothing
-            // typed in its place, the line runs as it is, so `:config ` and
-            // `:config edit ` keep their bare meaning.
             Some(SuggestKind::ConfigArg) => {
                 let slot = config_edit::config_word(&raw);
                 let mut words: Vec<&str> = raw.split_whitespace().collect();
@@ -837,31 +779,19 @@ impl App {
                 }
                 self.run_palette_command(&words.join(" "));
             }
-            // A name owned by a CRD resolves to the CRD even when a
-            // built-in command shares it — the cluster's vocabulary
-            // outranks ours, and the suggestion list already ranks the
-            // resource first. After that an exact typed built-in wins
-            // (stable muscle memory), then the highlighted suggestion,
-            // then the raw text as a resource. A highlight the user moved
-            // to outranks both exact-name rules.
             _ => {
                 let crd_owned = self.cluster.resolve(&head).is_some_and(|k| k.is_custom());
                 if crd_owned && !navigated {
                     self.switch_kind_ns(&head, ns_arg);
                 } else if !navigated && self.run_palette_command(&typed) {
-                    // handled
                 } else if let Some(s) = picked {
                     match s.kind {
                         SuggestKind::Command => {
-                            // The highlight is back on the command that was
-                            // typed, so run it with its arguments; one that
-                            // takes none falls back to its bare name.
                             let typed_command = head == s.label
                                 || PALETTE_COMMANDS.iter().any(|c| {
                                     c.names[0] == s.label && c.names.contains(&head.as_str())
                                 });
                             if typed_command && self.run_palette_command(&typed) {
-                                // handled
                             } else if self
                                 .plugins
                                 .iter()
@@ -877,7 +807,6 @@ impl App {
                             }
                         }
                         SuggestKind::Resource => self.switch_kind_ns(&s.label, ns_arg),
-                        // Handled by the outer match arms above.
                         SuggestKind::Namespace
                         | SuggestKind::Context
                         | SuggestKind::Bookmark
@@ -893,9 +822,6 @@ impl App {
         }
     }
 
-    /// Open the `:` command palette. Bound in the table and the document
-    /// views (detail/diff/events/logs); `palette_return` remembers where it
-    /// was opened so esc goes back there.
     pub(super) fn open_palette(&mut self) {
         if self.mode != Mode::Command {
             self.palette_return = self.mode;
@@ -906,8 +832,6 @@ impl App {
         self.update_suggestions();
     }
 
-    /// Point a row action at the selected row's kind in the workloads view.
-    /// Returns `false` when the view has no row to act on.
     fn focus_action_row(&mut self, action: PaletteAction) -> bool {
         if action.acts_on_row() && self.ns_resources_active() {
             self.flash_warn("ns-resources lists kinds: ⏎ opens one, r counts again");
@@ -923,7 +847,6 @@ impl App {
         true
     }
 
-    /// Run a built-in palette action.
     pub(super) fn run_action(&mut self, action: PaletteAction) {
         if matches!(action, PaletteAction::PluginActivity) {
             self.open_plugin_activity();
@@ -973,8 +896,12 @@ impl App {
             PaletteAction::Find => self.flash_warn("usage: :find <text>"),
             PaletteAction::Diff => self.open_diff(),
             PaletteAction::RolloutHistory => self.open_rollout_history(),
-            PaletteAction::RolloutPause => self.request_rollout_pause(Some(true)),
-            PaletteAction::RolloutResume => self.request_rollout_pause(Some(false)),
+            PaletteAction::RolloutPause => {
+                self.request_rollout_pause(mutations::PauseIntent::Pause)
+            }
+            PaletteAction::RolloutResume => {
+                self.request_rollout_pause(mutations::PauseIntent::Resume)
+            }
             PaletteAction::Taint => self.request_taint(None),
             PaletteAction::Label => {
                 self.request_metadata_patch(mutations::MetadataField::Labels, None);
@@ -998,8 +925,6 @@ impl App {
         }
     }
 
-    /// Run a built-in command by any of its names/aliases. Returns `false` for
-    /// empty or unknown input (so the caller can fall back to a resource kind).
     pub(super) fn run_palette_command(&mut self, cmd: &str) -> bool {
         let cmd = cmd.trim();
         if cmd.is_empty() {
@@ -1017,8 +942,6 @@ impl App {
             }
             return true;
         }
-        // `:layout [name]` switches the current kind's layout; bare `:layout`
-        // lists them.
         let mut parts = cmd.split_whitespace();
         if parts.next() == Some("layout")
             && let Some(name) = parts.next()
@@ -1026,8 +949,6 @@ impl App {
             self.set_layout(name);
             return true;
         }
-        // `:snapshot [format]` captures the current view; the optional arg is
-        // the output format (text/json/yaml).
         let mut parts = cmd.split_whitespace();
         if let Some(first) = parts.next()
             && matches!(
@@ -1039,8 +960,6 @@ impl App {
             self.take_snapshot(&rest);
             return true;
         }
-        // `:notify [note]` toggles a watch notification; the optional note is
-        // prepended to its messages.
         if let Some(first) = cmd.split_whitespace().next()
             && matches!(first.to_ascii_lowercase().as_str(), "notify" | "bell")
         {
@@ -1049,14 +968,12 @@ impl App {
             }
             return true;
         }
-        // `:dir [path]` browses local manifests; the path may contain spaces.
         if let Some(first) = cmd.split_whitespace().next()
             && first == "dir"
         {
             self.open_dir(&cmd[first.len()..]);
             return true;
         }
-        // `:find <text>` sweeps object names across the common kinds.
         let mut parts = cmd.split_whitespace();
         if let Some(first) = parts.next()
             && matches!(first.to_ascii_lowercase().as_str(), "find" | "fd")
@@ -1069,8 +986,6 @@ impl App {
             }
             return true;
         }
-        // `:workloads [ns]` opens the mixed workloads table, `:ns-resources
-        // [ns]` the populated kinds.
         let mut parts = cmd.split_whitespace();
         if let Some(first) = parts.next()
             && (workloads::NAMES.contains(&first.to_ascii_lowercase().as_str())
@@ -1080,8 +995,6 @@ impl App {
             self.switch_kind_ns(first, parts.next());
             return true;
         }
-        // `:diff @<context> [namespace]` compares the selection against
-        // another kubeconfig context; bare `:diff` falls through below.
         if let Some((first, args)) = cmd.split_once(char::is_whitespace)
             && is_diff_command(first)
             && self.cluster.resolve(first).is_none()
@@ -1092,15 +1005,12 @@ impl App {
             }
             return true;
         }
-        // `:preview [on|off|toggle|yaml|describe|events|explain|right|bottom]`
         if let Some((first, args)) = cmd.split_once(char::is_whitespace)
             && first.eq_ignore_ascii_case("preview")
         {
             self.run_preview_command(args);
             return true;
         }
-        // `:config edit [level]` opens a config file; bare `:config` shows
-        // the sources.
         if let Some((first, args)) = cmd.split_once(char::is_whitespace)
             && matches!(first, "config" | "cfg")
         {
@@ -1111,8 +1021,6 @@ impl App {
             self.open_policy(args.trim());
             return true;
         }
-        // `:can-i <verb> <resource> [ns]` checks one action; bare `:can-i`
-        // opens the overview.
         let mut parts = cmd.split_whitespace();
         if let Some(first) = parts.next()
             && matches!(
@@ -1200,17 +1108,8 @@ impl App {
         }
     }
 
-    /// Recompute the command-palette suggestions: built-in commands and resource
-    /// kinds, fuzzy-matched together. An empty query lists the resource catalog
-    /// only (the browse default), so pressing `:`⏎ never fires a command.
-    /// Only the first word is matched — anything after it is the namespace
-    /// argument of `:kind namespace` and must not perturb the kind match.
     pub(super) fn update_suggestions(&mut self) {
         self.cmd_navigated = false;
-        // Once a second word begins (`:<head> <arg>`), complete the argument:
-        // context names after `:ctx`, namespaces after a resource kind. Fall
-        // through to first-word matching when the head isn't completable, so a
-        // half-typed head still lists commands/resources.
         if let Some((head, arg)) = self.command.split_once(char::is_whitespace).map(|(h, r)| {
             (
                 h.trim().to_string(),
@@ -1290,8 +1189,6 @@ impl App {
                 }
                 return;
             }
-            // `:workloads [ns]` and `:ns-resources [ns]` take their namespace
-            // as the bare second word.
             if workloads::NAMES.contains(&head.to_ascii_lowercase().as_str())
                 || ns_resources::NAMES.contains(&head.to_ascii_lowercase().as_str())
             {
@@ -1308,8 +1205,6 @@ impl App {
         let q = self.command.split_whitespace().next().unwrap_or("");
         let mut scored: Vec<(i64, Suggestion)> = Vec::new();
 
-        // Built-in commands: fuzzy over all names, display the canonical one.
-        // Skipped for an empty query so they don't pre-empt the resource list.
         if !q.is_empty() {
             for c in PALETTE_COMMANDS {
                 let best = c
@@ -1354,9 +1249,6 @@ impl App {
             }
         }
 
-        // Saved bookmarks, matched by name. They rank above resources so a
-        // curated jump wins over an incidental catalog match, and they show on
-        // an empty `:` so they're discoverable.
         for b in &self.bookmarks {
             let score = if q.is_empty() {
                 Some(i64::MAX)
@@ -1374,7 +1266,6 @@ impl App {
             }
         }
 
-        // Saved workspaces, matched by name, ranked alongside bookmarks.
         for w in &self.workspaces {
             let score = if q.is_empty() {
                 Some(i64::MAX)
@@ -1392,10 +1283,6 @@ impl App {
             }
         }
 
-        // An exact alias/kind/plural hit (e.g. `hr` → helmreleases) outranks
-        // every fuzzy match, so a shorthand lands on its target instead of an
-        // alphabetically-earlier lookalike (hr → horizontalpodautoscalers).
-        // Compared by resolved identity so any of a kind's names hits.
         let alias_target = if q.is_empty() {
             None
         } else {
@@ -1467,9 +1354,6 @@ impl App {
         self.cmd_sel = 0;
     }
 
-    /// Palette completions for `:layout <name>` and `-o <name>`: `default`
-    /// pinned first, then the kind's layouts. A partial argument fuzzy-matches
-    /// `default` and the layouts together, with an exact name first.
     fn suggest_layouts(&mut self, layouts: Vec<String>, arg: &str) {
         let names: Vec<String> = if arg.is_empty() {
             std::iter::once("default".to_string())
@@ -1500,11 +1384,6 @@ impl App {
         self.cmd_sel = 0;
     }
 
-    /// Palette completions for `:<kind> <ns>`: cached namespaces fuzzy-matched
-    /// against the partial argument, with a literal `all` for all-namespaces.
-    /// An empty argument lists everything. Falls back gracefully to just `all`
-    /// when the namespace cache is empty (e.g. listing is RBAC-restricted) —
-    /// the raw typed namespace is still accepted verbatim on Enter.
     fn suggest_namespaces(&mut self, arg: &str) {
         let mut names: Vec<String> = vec!["all".to_string()];
         names.extend(
@@ -1536,8 +1415,6 @@ impl App {
         self.cmd_sel = 0;
     }
 
-    /// Palette completions for `:ctx <name>`: cached kubeconfig contexts
-    /// fuzzy-matched against the partial argument (empty lists all).
     fn suggest_contexts(&mut self, arg: &str) {
         let mut scored: Vec<(i64, String)> = Vec::new();
         for c in &self.all_contexts {
@@ -1562,9 +1439,6 @@ impl App {
         self.cmd_sel = 0;
     }
 
-    /// Type the row filter. Local terms (fuzzy/inverse/column comparisons)
-    /// apply live per keystroke; `-l`/`-f` selectors are sent to the API on
-    /// ⏎, since that restarts the watch (see `sync_filter_selectors`).
     pub(super) fn key_filter(&mut self, key: KeyInput) {
         let selected = self.filter_anchor();
         if edit_action(key.action, &mut self.filter) {
@@ -1618,15 +1492,10 @@ impl App {
             &mut self.logs.view
         };
         match (key.action, key.code) {
-            // Esc backs out of an active search first (like the table view);
-            // `q` always leaves.
             (Some(Action::Back), _) if detail && !target.filter.is_empty() => {
                 target.filter.clear();
             }
             (Some(Action::Back), _) | (Some(Action::Close), _) => {
-                // The underlying view (table/xray) watch kept running, so there
-                // is nothing to restart — just stop the log streams and return,
-                // landing back on the same row.
                 if !detail {
                     self.stop_log_stream();
                 } else if self.mode == Mode::Events {
@@ -1640,15 +1509,10 @@ impl App {
                     self.restore_selection();
                 }
             }
-            // Search within the document (k9s `/` in YAML/describe views):
-            // matches are highlighted in place while the full document stays
-            // rendered, vim-style, and `n`/`N` step between them.
             (Some(Action::Filter), _) if detail => {
                 self.doc_filter_return = self.mode;
                 self.mode = Mode::DocFilter;
             }
-            // Jump to the next / previous search match (vim `n`/`N`). No-op
-            // when no search is active.
             (Some(Action::NextMatch), _) if detail => target.step_match(true),
             (Some(Action::PreviousMatch), _) if detail => target.step_match(false),
             (Some(Action::Faults), _) if self.mode == Mode::Events => {
@@ -1671,14 +1535,10 @@ impl App {
             {
                 self.dir_request_apply();
             }
-            // Copy the document to the clipboard (k9s `c`), same as the logs
-            // view: an active search copies only the matching lines.
             (Some(Action::Copy), _) if detail => {
                 self.copy_doc();
             }
             (Some(Action::Save), _) if detail => self.save_doc(),
-            // `x` decodes the secret's data from inside its describe/YAML
-            // view too — no need to back out to the table first.
             (Some(Action::DecodeSecret), _)
                 if self.mode == Mode::Detail
                     && self.document_source.as_ref().is_some_and(|source| {
@@ -1702,8 +1562,6 @@ impl App {
                 target.hscroll = 0;
             }
             (Some(Action::Last), _) => target.scroll_to_bottom(),
-            // k9s: `w` toggles line wrap; folding long lines is the other way to
-            // read content that runs past the right edge.
             (Some(Action::Wrap), _) => {
                 let on = target.toggle_wrap();
                 self.flash = format!("wrap: {}", if on { "on" } else { "off" });
@@ -1730,7 +1588,6 @@ impl App {
             self.apply_log_anchor(anchor);
             return;
         }
-        // Ctrl-S saves the buffer to a file (k9s).
         if key.action == Some(Action::Save) {
             self.save_logs();
             return;
@@ -1740,7 +1597,6 @@ impl App {
             return;
         }
         match (key.action, key.code) {
-            // k9s: `s` toggles autoscroll/follow (we also accept `f`).
             (Some(Action::Follow), _) => {
                 if self.logs.follow {
                     self.logs.follow = false;
@@ -1754,7 +1610,6 @@ impl App {
                 self.flash_err = false;
                 return;
             }
-            // k9s: `w` toggles line wrap.
             (Some(Action::Wrap), _) => {
                 self.logs.wrap = !self.logs.wrap;
                 self.logs.view.hscroll = 0;
@@ -1762,8 +1617,6 @@ impl App {
                 self.flash_err = false;
                 return;
             }
-            // Fullscreen: whole frame, no borders, so terminal text selection
-            // copies clean lines (k9s binds `f`, taken here by follow).
             (Some(Action::Fullscreen), _) => {
                 self.logs.fullscreen = !self.logs.fullscreen;
                 self.flash = format!(
@@ -1800,7 +1653,6 @@ impl App {
                 self.flash_err = false;
                 return;
             }
-            // Show or hide timestamps in the current buffer.
             (Some(Action::Timestamps), _) => {
                 self.logs.toggle_timestamps();
                 self.flash = format!(
@@ -1810,7 +1662,6 @@ impl App {
                 self.flash_err = false;
                 return;
             }
-            // Stop / resume the live stream.
             (Some(Action::Stream), _) => {
                 if self.logs.stopped {
                     self.logs.stopped = false;
@@ -1819,18 +1670,16 @@ impl App {
                     self.retail_logs();
                 } else {
                     self.logs.stopped = true;
-                    self.stop_log_stream(); // abort log tasks; view watch untouched
+                    self.stop_log_stream();
                     self.flash = "log stream stopped".into();
                     self.flash_err = false;
                 }
                 return;
             }
-            // k9s: `c` copies the (filtered) buffer to the clipboard.
             (Some(Action::Copy), _) => {
                 self.copy_logs();
                 return;
             }
-            // Clear the on-screen buffer (the live stream keeps appending).
             (Some(Action::Clear), _) => {
                 self.logs.clear_lines();
                 self.logs.view.scroll = 0;
@@ -1844,11 +1693,6 @@ impl App {
             }
             _ => {}
         }
-        // Navigation. Moving up or stopping above the bottom drops autoscroll
-        // and freezes the view; reaching the bottom (or jumping there with
-        // G/End) re-arms it, and scrolling down while already at the bottom
-        // keeps it on. Scroll is clamped in display-row units (`viewport_rows`)
-        // so a wrapped buffer doesn't jump to a stale line index when paused.
         let page = self.logs.viewport_h.max(1);
         let cur = self.logs.view.scroll;
         match (key.action, key.code) {
@@ -1860,9 +1704,6 @@ impl App {
                 }
             }
             (Some(a @ (Action::Down | Action::PageDown | Action::HalfPageDown)), _) => {
-                // Refresh from the current buffer so lines appended since the
-                // last draw extend the bottom before deciding whether follow
-                // should resume and trim.
                 let max = self.log_max_scroll();
                 if self.logs.follow {
                     self.logs.view.scroll = max;
@@ -1897,7 +1738,6 @@ impl App {
                 self.logs.view.scroll = 0;
             }
             (Some(Action::Last), _) => {
-                // Resume autoscroll; the next draw anchors to the bottom.
                 self.resume_log_follow();
             }
             _ => {}
@@ -1949,7 +1789,6 @@ impl App {
         self.help_find_section = false;
         let page = self.help_viewport_h.max(1);
         match (key.action, key.code) {
-            // Esc backs out of an active search first, then closes help.
             (Some(Action::Back), _) if !self.help_filter.is_empty() => {
                 self.help_filter.clear();
                 self.help_scroll = 0;
@@ -2002,9 +1841,6 @@ impl App {
         }
     }
 
-    /// Type the search query for a single-document view (YAML/describe, diff,
-    /// events, help). Mirrors [`Self::key_log_filter`]: enter keeps the query,
-    /// esc clears it; either returns to the view it was opened from.
     pub(super) fn key_doc_filter(&mut self, key: KeyInput) {
         if edit_action(key.action, self.doc_filter_mut()) {
             return;
@@ -2015,8 +1851,6 @@ impl App {
                 self.mode = self.doc_filter_return;
             }
             (Some(Action::Accept), _) => {
-                // Finalize: on a document view, jump to the first match so the
-                // hit is on screen; help filters in place and needs no jump.
                 if self.doc_filter_return != Mode::Help {
                     self.detail.focus_first_match();
                 }
@@ -2032,8 +1866,6 @@ impl App {
         }
     }
 
-    /// The query the doc search edits: the help view has its own buffer; every
-    /// other doc view is backed by `detail`.
     fn doc_filter_mut(&mut self) -> &mut String {
         if self.doc_filter_return == Mode::Help {
             &mut self.help_filter
@@ -2043,25 +1875,18 @@ impl App {
     }
 }
 
-/// True when `head` is one of the `:ctx` command's names, i.e. the argument
-/// after it should complete against kubeconfig contexts.
 fn is_ctx_command(head: &str) -> bool {
     PALETTE_COMMANDS
         .iter()
         .any(|c| matches!(c.action, PaletteAction::Ctx) && c.names.contains(&head))
 }
 
-/// True when `head` is the `:diff` command, whose `@context` argument
-/// completes against kubeconfig contexts.
 fn is_diff_command(head: &str) -> bool {
     PALETTE_COMMANDS
         .iter()
         .any(|c| matches!(c.action, PaletteAction::Diff) && c.names.contains(&head))
 }
 
-/// Index of the word a `:resource` query reads as its namespace, following
-/// `ResourceQuery::parse`: the value after `-n`/`--namespace`, else the first
-/// bare word. `None` unless that word is the one being typed.
 fn namespace_word(command: &str) -> Option<usize> {
     if command.contains(" /") {
         return None;
@@ -2084,8 +1909,6 @@ fn namespace_word(command: &str) -> Option<usize> {
     (slot == typing).then_some(slot)
 }
 
-/// Index of the word a `:resource` query reads as its layout: the value after
-/// `-o`. `None` unless that word is the one being typed.
 fn layout_word(command: &str) -> Option<usize> {
     if command.contains(" /") {
         return None;
@@ -2099,17 +1922,7 @@ fn layout_word(command: &str) -> Option<usize> {
     (typing > 1 && words[typing - 1] == "-o").then_some(typing)
 }
 
-/// Order scored palette completions: score descending, then label length,
-/// then alphabetical. Skim scores only the matched characters — unmatched
-/// trailing ones cost nothing — so short queries tie constantly (`serv`
-/// scores `services` and `serviceaccounts` identically; issue #164), and a
-/// purely alphabetical tie-break buried the shorter, denser match. Browse
-/// lists (empty query: everything ties at one score) skip the length
-/// tie-break so they stay alphabetical.
 fn rank_completions<T>(scored: &mut [(i64, T)], label: fn(&T) -> &str, by_len: bool) {
-    // Stable on purpose: `T` is `Suggestion` at one call site, whose `kind` is
-    // not part of the ordering, so two suggestions sharing a label compare
-    // equal and an unstable sort could swap which one the list offers first.
     scored.sort_by(|a, b| {
         b.0.cmp(&a.0)
             .then_with(|| {

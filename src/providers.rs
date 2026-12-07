@@ -1,50 +1,3 @@
-//! Optional external provider integrations.
-//!
-//! Providers are small, config-driven interfaces to observability backends
-//! that launch from the currently selected Kubernetes object. The core stays
-//! fully usable without any provider configured — a provider only adds ways
-//! to look at data Kubernetes itself doesn't keep (log history beyond a pod's
-//! lifetime, logs of deleted pods, whole-namespace searches).
-//!
-//! Log link providers (Cloud Logging, URL templates) live in [`link`]; they
-//! open a web log UI instead of querying a backend.
-//!
-//! Supported log backends are
-//! [VictoriaLogs](https://docs.victoriametrics.com/victorialogs/) (LogsQL) and
-//! [Grafana Loki](https://grafana.com/docs/loki/latest/) (LogQL), behind the
-//! same [`LogProvider`] surface.
-//!
-//! Zero configuration is the default path: with no `[providers.logs]`
-//! section, pressing `L` [`discover`]s a VictoriaLogs or Loki `Service` in the
-//! cluster by its well-known labels and reaches it through the Kubernetes
-//! API server's service proxy — the ClusterIP itself isn't routable from a
-//! workstation, and the proxy reuses the session's authentication. An
-//! explicit config takes precedence:
-//!
-//! ```toml
-//! [providers.logs]
-//! type = "victorialogs"              # or "loki"
-//! url = "https://vlogs.example.com"  # omit to autodiscover in-cluster
-//! lookback = "1h"        # how far back the initial query reaches
-//! limit = 300            # lines fetched by the initial query
-//!
-//! [providers.logs.headers]
-//! Authorization = "Bearer <token>"
-//! # X-Scope-OrgID = "tenant-1"       # multi-tenant Loki header
-//!
-//! # Field names depend on the log shipper. Without this section they are
-//! # detected from the backend's stream fields/labels (vector, fluentd,
-//! # fluent-bit, OpenTelemetry, and bare conventions are recognized).
-//! [providers.logs.fields]
-//! namespace = "kubernetes.pod_namespace"
-//! pod = "kubernetes.pod_name"
-//! container = "kubernetes.container_name"
-//! ```
-//!
-//! Like every other config section, `[providers.logs]` participates in
-//! per-cluster/per-context override files, so each cluster can point at its
-//! own backend.
-
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use k8s_openapi::api::core::v1::{Service, ServicePort};
@@ -64,22 +17,13 @@ const DEFAULT_LOKI_NAMESPACE_FIELD: &str = "namespace";
 const DEFAULT_LOKI_POD_FIELD: &str = "pod";
 const DEFAULT_LOKI_CONTAINER_FIELD: &str = "container";
 pub const DEFAULT_LOOKBACK: &str = "1h";
-/// Lines fetched by the initial (backfill) query — mirrors the 300-line tail
-/// the kubectl-API log view starts with.
 const DEFAULT_LIMIT: usize = 300;
-/// One-shot queries, discovery calls, and tail handshakes that take longer than
-/// this are almost certainly stalled or scanning too broadly.
 const QUERY_TIMEOUT_SECS: u64 = 30;
 const CONNECT_TIMEOUT_SECS: u64 = 10;
 const WRITE_TIMEOUT_SECS: u64 = 15;
-/// Cap one-shot provider HTTP responses so a misconfigured or hostile backend
-/// cannot exhaust memory.
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
-/// Error responses only display a short snippet, so bound reads tightly.
 const MAX_ERROR_BODY_BYTES: usize = 4 * 1024;
-/// Cap an unterminated line buffered on a live tail stream.
 const MAX_TAIL_LINE_BYTES: usize = 1024 * 1024;
-/// Loki live-tail polling bounds.
 const LOKI_POLL_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 const LOKI_POLL_MAX_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 const LOKI_POLL_CATCHUP_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
@@ -88,37 +32,26 @@ const LOKI_TAIL_IDLE_LOOKBACK_NS: i128 = 30_000_000_000;
 const LOKI_MAX_SEEN_ENTRIES: usize = 8_192;
 const LOKI_MAX_CONSECUTIVE_ERRORS: u32 = 5;
 
-/// Which log backend protocol [`LogProvider`] speaks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LogBackend {
-    /// Zero-config autodiscovery: tries VictoriaLogs first, then falls back to Loki.
     Auto,
     VictoriaLogs,
     Loki,
 }
 
-/// A compiled, validated log-provider configuration. Cheap to clone into
-/// background tasks.
 #[derive(Clone)]
 pub struct LogProvider {
     backend: LogBackend,
     transport: Transport,
     headers: Vec<(String, String)>,
     fields: Fields,
-    /// Whether `fields` came from explicit config. When they didn't, the
-    /// first use runs [`LogProvider::detect_fields`] against the backend,
-    /// because shippers disagree on names (vector's `kubernetes.pod_name`
-    /// vs fluent-bit's `kubernetes_pod_name`, …).
     fields_configured: bool,
     lookback_secs: i64,
-    /// The configured lookback verbatim (`"1h"`), for titles and messages.
     pub lookback_label: String,
     limit: usize,
 }
 
 impl Default for LogProvider {
-    /// The zero-config provider: everything at its default, backend, transport,
-    /// and field names to be discovered in the cluster.
     fn default() -> Self {
         Self {
             backend: LogBackend::Auto,
@@ -133,30 +66,20 @@ impl Default for LogProvider {
     }
 }
 
-/// How the backend is reached.
 #[derive(Clone)]
 enum Transport {
-    /// Straight HTTP(S) to a configured base URL (no trailing slash) — an
-    /// ingress, a load balancer, or a local port-forward.
-    Direct { url: String },
-    /// Through the Kubernetes API server's service proxy
-    /// (`/api/v1/namespaces/<ns>/services/<name>:<port>/proxy`), using the
-    /// session's already-authenticated client. How discovered in-cluster
-    /// services are reached: their ClusterIP isn't routable from a laptop.
+    Direct {
+        url: String,
+    },
     ServiceProxy {
         client: kube::Client,
         ns: String,
         service: String,
         port: i32,
     },
-    /// Not yet known — [`discover`] resolves it to [`Transport::ServiceProxy`]
-    /// on first use.
     Auto,
 }
 
-/// Log-record field names as ingested by the user's log shipper. Stream
-/// fields in VictoriaLogs terms; the defaults match the vector/Kubernetes
-/// setup documented by VictoriaLogs.
 #[derive(Clone)]
 struct Fields {
     namespace: String,
@@ -187,21 +110,14 @@ impl Fields {
     }
 }
 
-/// A provider-logs request as derived from the selected row, before any
-/// Kubernetes lookups. [`LogRequest::Selector`] still names a label selector;
-/// the streaming task resolves it to concrete pods ([`LogScope::Pods`])
-/// because a log backend only knows the fields that were ingested, and pod
-/// labels usually aren't.
 #[derive(Clone, Debug, PartialEq)]
 pub enum LogRequest {
     Pod {
         ns: String,
         pod: String,
         container: Option<String>,
-        /// Whether the pod has several containers (tags lines per container).
         multi_container: bool,
     },
-    /// Pods of one workload/service, matched by its label selector.
     Selector {
         ns: String,
         labels: String,
@@ -211,7 +127,6 @@ pub enum LogRequest {
     },
 }
 
-/// What to query the backend for: a [`LogRequest`] after selector resolution.
 #[derive(Clone, Debug, PartialEq)]
 pub enum LogScope {
     Pod {
@@ -219,7 +134,6 @@ pub enum LogScope {
         pod: String,
         container: Option<String>,
     },
-    /// Concrete pods of one workload/service (resolved from its selector).
     Pods {
         ns: String,
         pods: Vec<String>,
@@ -229,24 +143,16 @@ pub enum LogScope {
     },
 }
 
-/// How each rendered line is tagged, decided by what the scope covers.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Prefix {
-    /// Single container — no tag.
     None,
-    /// One pod, several containers — `[container]`.
     Container,
-    /// Several pods — `[pod:container]`.
     PodContainer,
 }
 
-/// One parsed log record from the backend.
 #[derive(Debug, PartialEq)]
 pub struct LogEntry {
-    /// Raw RFC3339 `_time` as returned by the backend.
     pub time: String,
-    /// `_time` in Unix nanoseconds, when it parsed. Used to de-duplicate the
-    /// seam between the backfill query and the live tail.
     pub nanos: Option<i128>,
     pub msg: String,
     pub pod: String,
@@ -254,8 +160,6 @@ pub struct LogEntry {
 }
 
 impl LogEntry {
-    /// Render the entry as display lines (a multi-line message becomes one
-    /// buffer line per physical line, like a streamed log would).
     pub fn lines(&self, prefix: Prefix, timestamps: bool) -> Vec<String> {
         let tag = match prefix {
             Prefix::None => String::new(),
@@ -279,9 +183,6 @@ impl LogEntry {
     }
 }
 
-/// Compile the raw `[providers.logs]` config into a ready-to-use provider.
-/// Follows the [`crate::views::compile`] contract: problems become warnings,
-/// never errors, and a section broken enough to be unusable yields `None`.
 pub fn compile(cfg: Option<&LogProviderConfig>) -> (Option<LogProvider>, Vec<String>) {
     let Some(cfg) = cfg else {
         return (None, Vec::new());
@@ -291,7 +192,6 @@ pub fn compile(cfg: Option<&LogProviderConfig>) -> (Option<LogProvider>, Vec<Str
     let backend = match cfg.kind.as_str() {
         "victorialogs" => LogBackend::VictoriaLogs,
         "loki" => LogBackend::Loki,
-        // Link providers are compiled by [`compile_link`].
         "gcp" | "link" => return (None, warnings),
         "" => {
             warnings.push(format!(
@@ -307,8 +207,6 @@ pub fn compile(cfg: Option<&LogProviderConfig>) -> (Option<LogProvider>, Vec<Str
         }
     };
 
-    // An omitted/empty url means "find it in the cluster": the transport is
-    // discovered on first use and reached through the API-server proxy.
     let url = cfg.url.trim().trim_end_matches('/').to_string();
     let transport = if url.is_empty() {
         Transport::Auto
@@ -368,9 +266,6 @@ pub fn compile(cfg: Option<&LogProviderConfig>) -> (Option<LogProvider>, Vec<Str
         ),
     };
 
-    // Any explicitly named field pins the whole mapping (the others fall to
-    // the backend defaults); with none named, the mapping is detected against
-    // the backend on first use.
     let fields_configured = cfg.fields.namespace.is_some()
         || cfg.fields.pod.is_some()
         || cfg.fields.container.is_some();
@@ -390,9 +285,6 @@ pub fn compile(cfg: Option<&LogProviderConfig>) -> (Option<LogProvider>, Vec<Str
 
 const LOG_TYPES: &str = "\"victorialogs\", \"loki\", \"gcp\", or \"link\"";
 
-/// Compile a `type = "gcp"` or `type = "link"` `[providers.logs]` section into
-/// a [`LogLink`]. Other types, and a missing section, yield `None` without a
-/// warning; [`compile`] reports those.
 pub fn compile_link(cfg: Option<&LogProviderConfig>) -> (Option<LogLink>, Vec<String>) {
     let Some(cfg) = cfg.filter(|cfg| matches!(cfg.kind.as_str(), "gcp" | "link")) else {
         return (None, Vec::new());
@@ -425,9 +317,6 @@ pub fn compile_link(cfg: Option<&LogProviderConfig>) -> (Option<LogLink>, Vec<St
     (Some(link), Vec::new())
 }
 
-/// Stream-field naming conventions of the common log shippers, as
-/// `(namespace, pod, container)`. Ordered: the vector convention (the
-/// VictoriaLogs-documented default) first, the bare fallback last.
 const FIELD_CONVENTIONS: &[(&str, &str, &str)] = &[
     // vector (VictoriaLogs Kubernetes docs)
     (
@@ -458,8 +347,6 @@ const FIELD_CONVENTIONS: &[(&str, &str, &str)] = &[
     ("namespace", "pod", "container"),
 ];
 
-/// Label naming conventions commonly ingested into Grafana Loki, ordered from
-/// Promtail/Alloy bare labels to Fluent Bit/Fluentd/OTel conventions.
 const LOKI_FIELD_CONVENTIONS: &[(&str, &str, &str)] = &[
     // promtail / grafana alloy / loki-stack / vector-to-loki bare labels
     (
@@ -500,8 +387,6 @@ const LOKI_FIELD_CONVENTIONS: &[(&str, &str, &str)] = &[
     ),
 ];
 
-/// Match the backend's stream-field names against `conventions`; all three
-/// fields must be present.
 fn pick_fields_from(
     names: &std::collections::HashSet<String>,
     conventions: &[(&str, &str, &str)],
@@ -518,20 +403,18 @@ fn pick_fields_from(
         })
 }
 
-/// Match VictoriaLogs stream-field names against known shipper conventions.
 fn pick_fields(names: &std::collections::HashSet<String>) -> Option<Fields> {
     pick_fields_from(names, FIELD_CONVENTIONS)
 }
 
-/// Match Loki label names against known shipper conventions.
 fn pick_loki_fields(names: &std::collections::HashSet<String>) -> Option<Fields> {
     pick_fields_from(names, LOKI_FIELD_CONVENTIONS)
 }
 
-/// Label selectors that identify a VictoriaLogs query endpoint across the
-/// common install methods: the `victoria-logs-single` Helm chart, the cluster
-/// chart (only its `vlselect` component serves queries), and the
-/// VictoriaMetrics operator's log CRDs.
+// Label selectors that identify a VictoriaLogs query endpoint across the
+// common install methods: the `victoria-logs-single` Helm chart, the cluster
+// chart (only its `vlselect` component serves queries), and the
+// VictoriaMetrics operator's log CRDs.
 const DISCOVERY_SELECTORS: &[&str] = &[
     "app.kubernetes.io/name=victoria-logs-single",
     "app.kubernetes.io/name=victoria-logs-cluster,app.kubernetes.io/component=vlselect",
@@ -540,10 +423,10 @@ const DISCOVERY_SELECTORS: &[&str] = &[
     "app.kubernetes.io/name=vlogs",
 ];
 
-/// Label selectors that identify a Grafana Loki query/gateway endpoint across
-/// common install methods: the `grafana/loki` Helm chart (gateway, distributed
-/// query-frontend/querier, simple-scalable read, and single-binary) and older
-/// `loki-stack` installs.
+// Label selectors that identify a Grafana Loki query/gateway endpoint across
+// common install methods: the `grafana/loki` Helm chart (gateway, distributed
+// query-frontend/querier, simple-scalable read, and single-binary) and older
+// `loki-stack` installs.
 const LOKI_DISCOVERY_SELECTORS: &[&str] = &[
     "app.kubernetes.io/name=loki,app.kubernetes.io/component=gateway",
     "app.kubernetes.io/name=loki,app.kubernetes.io/component=query-frontend",
@@ -588,14 +471,6 @@ fn compile_headers(
     headers
 }
 
-/// Find a log-backend `Service` in the cluster and return `base` with its
-/// transport (and backend kind, when `Auto`) resolved to the API-server proxy
-/// for that service. Scans every well-known label selector so an identically
-/// labeled Service in another namespace cannot silently hijack autodiscovery.
-///
-/// When `base` has no explicit backend (`LogBackend::Auto`), VictoriaLogs is
-/// tried first and Loki is used as a fallback if no VictoriaLogs service is
-/// found. Multi-namespace ambiguity or API errors fail closed immediately.
 pub async fn discover(client: kube::Client, base: &LogProvider) -> Result<LogProvider, String> {
     let fut = async {
         let (backend, (ns, service, port)) = match base.backend {
@@ -786,9 +661,9 @@ fn choose_log_port(ports: &[ServicePort]) -> Option<i32> {
         .map(|p| p.port)
 }
 
-/// Filter out Loki helper/headless/non-query Services (such as memberlist,
-/// write, ingester, or cache Services) so broad `app.kubernetes.io/name=loki`
-/// and `app=loki` selectors pick a query-capable HTTP endpoint.
+// Filter out Loki helper/headless/non-query Services (such as memberlist,
+// write, ingester, or cache Services) so broad `app.kubernetes.io/name=loki`
+// and `app=loki` selectors pick a query-capable HTTP endpoint.
 fn is_usable_loki_service(s: &Service) -> bool {
     if s.spec.as_ref().and_then(|spec| spec.cluster_ip.as_deref()) == Some("None") {
         return false;
@@ -822,8 +697,8 @@ fn is_usable_loki_service(s: &Service) -> bool {
     .any(|suffix| name.ends_with(suffix))
 }
 
-/// Prefer Loki's HTTP API port (`http` / `http-metrics`, or port 3100 / 80 /
-/// 8080) and ignore gRPC (9095) and memberlist (7946) ports.
+// Prefer Loki's HTTP API port (`http` / `http-metrics`, or port 3100 / 80 /
+// 8080) and ignore gRPC (9095) and memberlist (7946) ports.
 fn choose_loki_port(ports: &[ServicePort]) -> Option<i32> {
     ports
         .iter()
@@ -874,10 +749,6 @@ where
     Ok(chosen)
 }
 
-/// The first (by namespace/name) service with a usable port within a single
-/// namespace. Returns an error if matching services span multiple namespaces.
-/// Ports named `http` win, then literal 9428 (the VictoriaLogs default), then
-/// the first declared port.
 #[cfg(any(test, feature = "bench"))]
 fn pick_service(services: &[Service]) -> Result<Option<(String, String, i32)>, String> {
     pick_service_by_port(services, "VictoriaLogs", "logs", choose_log_port, |_| true)
@@ -894,18 +765,14 @@ fn pick_loki_service(services: &[Service]) -> Result<Option<(String, String, i32
     )
 }
 
-/// `"90s"` / `"15m"` / `"1h"` / `"2d"` / `"1w"`, compound (`"1h30m"`) and
-/// decimal (`"1.5h"`, rounded half-up to whole seconds). Bare numbers are
-/// seconds. Integer math throughout, so no float rounding.
 pub(crate) fn parse_lookback(s: &str) -> Result<i64, String> {
-    // shortcut: fraction digits past 18 are truncated, matters only for exact ties at 19+ digits.
     const SCALE: i128 = 1_000_000_000_000_000_000;
     let s = s.trim();
     let bad = || format!("{s:?} is not a duration like \"30m\", \"1h30m\" or \"1.5h\"");
     let too_large = || format!("{s:?} is too large");
     let digits_end = |t: &str| t.find(|c: char| !c.is_ascii_digit()).unwrap_or(t.len());
     let mut rest = s;
-    let (mut whole, mut frac) = (0i128, 0i128); // frac is in 1/SCALE seconds
+    let (mut whole, mut frac) = (0i128, 0i128);
     while !rest.is_empty() {
         let int_end = digits_end(rest);
         if int_end == 0 {
@@ -933,7 +800,6 @@ pub(crate) fn parse_lookback(s: &str) -> Result<i64, String> {
             "h" => 3600,
             "d" => 86_400,
             "w" => 604_800,
-            // bare seconds only when the number is the whole input
             "" if rest.len() == s.len() && num_end == s.len() => 1,
             "" => {
                 return Err(format!(
@@ -966,21 +832,16 @@ pub(crate) fn parse_lookback(s: &str) -> Result<i64, String> {
     Ok(secs)
 }
 
-/// LogsQL field names we emit unquoted into filters.
 fn valid_field_name(s: &str) -> bool {
     !s.is_empty()
         && s.chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'))
 }
 
-/// Quote a value for a LogsQL exact-match filter.
 fn quote(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-/// Quote a string literal for a LogQL label matcher (escaping backslashes,
-/// quotes, and control whitespace that cannot appear raw in double-quoted
-/// LogQL strings).
 fn quote_logql(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -998,8 +859,8 @@ fn quote_logql(s: &str) -> String {
     out
 }
 
-/// Format a LogQL label identifier: classic Prometheus/Loki identifiers stay
-/// unquoted; dotted/hyphenated UTF-8 label names (Loki 3+) are quoted.
+// Format a LogQL label identifier: classic Prometheus/Loki identifiers stay
+// unquoted; dotted/hyphenated UTF-8 label names (Loki 3+) are quoted.
 fn format_loki_label(name: &str) -> String {
     let mut bytes = name.bytes();
     let is_classic = bytes
@@ -1013,9 +874,6 @@ fn format_loki_label(name: &str) -> String {
     }
 }
 
-/// Error from a one-shot HTTP fetch, retaining the HTTP status code when the
-/// server returned one so Loki polling can fail fast on 4xx errors and back
-/// off on transient 5xx/429/network errors.
 enum FetchError {
     Http {
         status: http::StatusCode,
@@ -1044,9 +902,6 @@ impl FetchError {
 }
 
 impl LogProvider {
-    /// Short backend name for view titles and messages (`"victorialogs"` or
-    /// `"loki"`). Undiscovered `Auto` reports `"victorialogs"` until discovery
-    /// resolves it.
     pub fn kind_label(&self) -> &'static str {
         match self.backend {
             LogBackend::Loki => "loki",
@@ -1054,9 +909,9 @@ impl LogProvider {
         }
     }
 
-    /// The LogsQL filter expression selecting `scope`, without pipes. Stream
-    /// filters (`{...}`) keep the query on the narrow set of per-pod streams
-    /// instead of scanning the whole time range.
+    // The LogsQL filter expression selecting `scope`, without pipes. Stream
+    // filters (`{...}`) keep the query on the narrow set of per-pod streams
+    // instead of scanning the whole time range.
     fn filter_expr(&self, scope: &LogScope) -> String {
         let f = &self.fields;
         match scope {
@@ -1086,9 +941,6 @@ impl LogProvider {
         }
     }
 
-    /// The LogQL stream selector selecting `scope`. Pod lists use an escaped
-    /// alternation regex (`=~`) so literal dots or metacharacters in pod names
-    /// cannot broaden the match.
     fn loki_filter_expr(&self, scope: &LogScope) -> String {
         let f = &self.fields;
         let ns_label = format_loki_label(&f.namespace);
@@ -1147,24 +999,19 @@ impl LogProvider {
         }
     }
 
-    /// Whether the transport still has to be [`discover`]ed in the cluster.
     pub fn needs_discovery(&self) -> bool {
         matches!(self.transport, Transport::Auto)
     }
 
-    /// Change the lookback window (already validated via [`parse_lookback`]).
     pub fn set_lookback(&mut self, secs: i64, label: String) {
         self.lookback_secs = secs;
         self.lookback_label = label;
     }
 
-    /// Whether the field mapping should be [`detect_fields`](Self::detect_fields)-ed
-    /// before the first query (no explicit `[providers.logs.fields]`).
     pub fn needs_field_detection(&self) -> bool {
         !self.fields_configured
     }
 
-    /// The active `namespace/pod/container` field names, for messages.
     pub fn field_names(&self) -> String {
         format!(
             "{}/{}/{}",
@@ -1172,10 +1019,6 @@ impl LogProvider {
         )
     }
 
-    /// Ask the backend which stream fields/labels exist and match them against
-    /// the known shipper conventions. `Ok(Some)` returns a provider with the
-    /// detected mapping pinned (so it won't re-detect); `Ok(None)` means no
-    /// convention matched.
     pub async fn detect_fields(&self) -> Result<Option<LogProvider>, String> {
         let now = Timestamp::now();
         let start = Timestamp::from_second(now.as_second() - self.lookback_secs)
@@ -1234,8 +1077,6 @@ impl LogProvider {
         }
     }
 
-    /// Where requests go, for titles and messages — the configured URL or the
-    /// discovered service.
     pub fn location(&self) -> String {
         match &self.transport {
             Transport::Direct { url } => url.clone(),
@@ -1246,8 +1087,6 @@ impl LogProvider {
         }
     }
 
-    /// Fetch the most recent `limit` entries for `scope` within the lookback
-    /// window, oldest first.
     pub async fn query(&self, scope: &LogScope) -> Result<Vec<LogEntry>, String> {
         let now = Timestamp::now();
         let start = Timestamp::from_second(now.as_second() - self.lookback_secs)
@@ -1303,16 +1142,10 @@ impl LogProvider {
         }
     }
 
-    /// Open the live tail stream for `scope`. Entries arrive as the backend
-    /// flushes them (or via incremental polling for Loki); poll with
-    /// [`LogTail::next_entry`].
     pub async fn tail(&self, scope: &LogScope) -> Result<LogTail, String> {
         self.tail_from(scope, None, false).await
     }
 
-    /// Open the live tail stream starting from an optional backfill watermark
-    /// (`since_nanos`). When `delay_initial` is true (after a backfill query),
-    /// Loki polling waits one interval before the first incremental query.
     pub async fn tail_from(
         &self,
         scope: &LogScope,
@@ -1340,8 +1173,6 @@ impl LogProvider {
                 query: self.loki_filter_expr(scope),
                 limit: self.limit,
                 poll_start,
-                // Backfill already emitted everything up to `since_nanos`, so
-                // any entry at or before `since_nanos` is skipped strictly.
                 min_nanos: since_nanos.map_or(i128::MIN, |s| s.saturating_add(1)),
                 newest_emitted_nanos: since_nanos.unwrap_or(i128::MIN),
                 seen: std::collections::BTreeMap::new(),
@@ -1408,7 +1239,6 @@ impl LogProvider {
         })
     }
 
-    /// One-shot GET returning the whole response body as text.
     async fn fetch_get_text(
         &self,
         path: &str,
@@ -1458,7 +1288,6 @@ impl LogProvider {
         }
     }
 
-    /// Direct-transport GET via the shared process-wide hyper client.
     async fn get_direct(
         &self,
         base: &str,
@@ -1482,10 +1311,6 @@ impl LogProvider {
         client.request(req).await.map_err(|e| format!("{url}: {e}"))
     }
 
-    /// Build a GET request for the API-server service proxy (a path-only
-    /// URI: the kube client resolves it against the cluster's base URL and
-    /// injects authentication). Sensitive credential headers are never
-    /// forwarded to an autodiscovered in-cluster service.
     fn proxy_get_request(
         &self,
         path: &str,
@@ -1514,7 +1339,6 @@ impl LogProvider {
             .map_err(|e| format!("building request: {e}"))
     }
 
-    /// One-shot POST returning the whole response body as text.
     async fn fetch_text(&self, path: &str, params: &[(&str, &str)]) -> Result<String, String> {
         match &self.transport {
             Transport::Direct { url } => {
@@ -1551,7 +1375,6 @@ impl LogProvider {
         }
     }
 
-    /// Direct-transport POST via the shared process-wide hyper client.
     async fn post_direct(
         &self,
         base: &str,
@@ -1573,10 +1396,6 @@ impl LogProvider {
         client.request(req).await.map_err(|e| format!("{url}: {e}"))
     }
 
-    /// Build a POST request for the API-server service proxy (a path-only
-    /// URI: the kube client resolves it against the cluster's base URL and
-    /// injects authentication). Sensitive credential headers are never
-    /// forwarded to an autodiscovered in-cluster service.
     fn proxy_request(
         &self,
         path: &str,
@@ -1611,10 +1430,10 @@ type DirectHttpClient = hyper_util::client::legacy::Client<
     Full<Bytes>,
 >;
 
-/// The hyper client for direct-transport requests, built once per process.
-/// `with_native_roots()` reads and parses the system root store from disk —
-/// per request that dwarfed the request itself — and one client also pools
-/// connections across the burst of queries right-sizing sends.
+// The hyper client for direct-transport requests, built once per process.
+// `with_native_roots()` reads and parses the system root store from disk —
+// per request that dwarfed the request itself — and one client also pools
+// connections across the burst of queries right-sizing sends.
 fn direct_client() -> Result<DirectHttpClient, String> {
     static CLIENT: std::sync::OnceLock<Result<DirectHttpClient, String>> =
         std::sync::OnceLock::new();
@@ -1638,8 +1457,6 @@ fn direct_client() -> Result<DirectHttpClient, String> {
         .clone()
 }
 
-/// Read an HTTP body up to `limit` bytes, returning an error if the response
-/// exceeds the cap.
 async fn read_bounded_body<B>(mut body: B, limit: usize) -> Result<Vec<u8>, String>
 where
     B: hyper::body::Body<Data = Bytes> + Unpin,
@@ -1658,8 +1475,6 @@ where
     Ok(out)
 }
 
-/// Read at most `limit` bytes of an error body, stopping early rather than
-/// failing if the server sends a large error page.
 async fn read_error_body<B>(mut body: B, limit: usize) -> Vec<u8>
 where
     B: hyper::body::Body<Data = Bytes> + Unpin,
@@ -1677,8 +1492,8 @@ where
     out
 }
 
-/// Form-urlencode `params`. Scoped helper: the serializer holds a non-`Send`
-/// encoder, so it must never be held across an await.
+// Form-urlencode `params`. Scoped helper: the serializer holds a non-`Send`
+// encoder, so it must never be held across an await.
 fn form_body(params: &[(&str, &str)]) -> String {
     let mut form = form_urlencoded::Serializer::new(String::new());
     for (k, v) in params {
@@ -1700,8 +1515,6 @@ fn http_error(status: http::StatusCode, body: &[u8]) -> String {
     }
 }
 
-/// A live log tail stream: either VictoriaLogs' long-lived `/select/logsql/tail`
-/// HTTP body of JSON lines, or incremental `/loki/api/v1/query_range` polling.
 pub struct LogTail {
     source: TailSource,
     pending: std::collections::VecDeque<LogEntry>,
@@ -1709,18 +1522,14 @@ pub struct LogTail {
 }
 
 enum TailSource {
-    /// Direct transport: raw hyper body, split into bounded lines here.
     Http {
         body: hyper::body::Incoming,
         buf: Vec<u8>,
     },
-    /// API-server proxy transport: kube response body, split into bounded lines.
     Proxy {
         body: kube::client::Body,
         buf: Vec<u8>,
     },
-    /// Incremental `/loki/api/v1/query_range` polling (works identically over
-    /// direct URLs and the Kubernetes API-server service proxy).
     LokiPoll(Box<LokiPollState>),
 }
 
@@ -1731,16 +1540,8 @@ struct LokiPollState {
     query: String,
     limit: usize,
     poll_start: i128,
-    /// Strict lower bound for emitted entries (set to `backfill_max + 1` after
-    /// backfill, or raised if the seen cache evicts an older timestamp).
     min_nanos: i128,
-    /// Newest timestamp emitted so far; `poll_start` trails this by
-    /// [`LOKI_TAIL_OVERLAP_NS`] so late-arriving entries from slower streams
-    /// within the overlap window are still picked up.
     newest_emitted_nanos: i128,
-    /// Counts of `(nanos, pod, container, msg)` already emitted in the active
-    /// overlap window, bounded to [`LOKI_MAX_SEEN_ENTRIES`] distinct keys and
-    /// pruned whenever `poll_start` advances.
     seen: std::collections::BTreeMap<LokiDedupKey, usize>,
     poll_interval: std::time::Duration,
     next_poll: tokio::time::Instant,
@@ -1808,11 +1609,6 @@ impl LokiPollState {
         Ok(())
     }
 
-    /// Deduplicate `entries` against the bounded overlap-window cache, push
-    /// new entries onto `pending`, advance `poll_start` (trailing
-    /// `newest_emitted_nanos` by [`LOKI_TAIL_OVERLAP_NS`] so late-arriving
-    /// entries from slower streams are not dropped), and return the delay until
-    /// the next poll.
     fn filter_and_advance(
         &mut self,
         entries: Vec<LogEntry>,
@@ -1874,9 +1670,6 @@ impl LokiPollState {
                 self.poll_interval
             }
         } else if raw_count >= self.limit {
-            // Every entry in a full page was already emitted: advance past the
-            // batch's newest timestamp so polling cannot stall on saturated
-            // or already-seen history.
             if let Some(advance) = batch_max_nanos
                 .or((self.newest_emitted_nanos != i128::MIN).then_some(self.newest_emitted_nanos))
             {
@@ -1898,7 +1691,6 @@ impl LokiPollState {
     }
 }
 
-/// Parse Loki's `GET /loki/api/v1/labels` JSON response into a label set.
 fn parse_loki_labels_response(text: &str) -> Result<std::collections::HashSet<String>, String> {
     let root: Value = serde_json::from_str(text)
         .map_err(|e| format!("field detection: unexpected response: {e}"))?;
@@ -1932,12 +1724,12 @@ fn parse_loki_labels_response(text: &str) -> Result<std::collections::HashSet<St
     Ok(names)
 }
 
-/// Parse Loki's `GET /loki/api/v1/query_range` streams response into
-/// chronologically sorted (oldest-first) [`LogEntry`] records.
-///
-/// When `reverse_each_stream` is true (`direction=backward`), each stream's
-/// `values` array is read in reverse so ties at identical nanosecond
-/// timestamps keep their original chronological order under stable sort.
+// Parse Loki's `GET /loki/api/v1/query_range` streams response into
+// chronologically sorted (oldest-first) [`LogEntry`] records.
+//
+// When `reverse_each_stream` is true (`direction=backward`), each stream's
+// `values` array is read in reverse so ties at identical nanosecond
+// timestamps keep their original chronological order under stable sort.
 fn parse_loki_query_response(
     text: &str,
     fields: &Fields,
@@ -2031,9 +1823,6 @@ fn parse_loki_query_response(
 }
 
 impl LogTail {
-    /// The next entry, `Ok(None)` when the backend closes the stream.
-    /// Cancel-safe (usable in `select!`): dropping the future mid-poll only
-    /// leaves partial data buffered for the next call.
     pub async fn next_entry(&mut self) -> Result<Option<LogEntry>, String> {
         loop {
             if let Some(e) = self.pending.pop_front() {
@@ -2061,9 +1850,6 @@ impl LogTail {
     }
 }
 
-/// Read one frame from a tail response body, parsing any complete `\n`-delimited
-/// lines into `pending` while enforcing [`MAX_TAIL_LINE_BYTES`]. Returns `Ok(true)`
-/// on EOF (after parsing any trailing partial line).
 async fn read_tail_frame<B>(
     body: &mut B,
     buf: &mut Vec<u8>,
@@ -2094,8 +1880,6 @@ where
     }
 }
 
-/// Append a chunk to the line buffer, emitting complete `\n`-terminated lines
-/// into `pending` and rejecting any single line longer than `limit` bytes.
 fn consume_tail_chunk(
     buf: &mut Vec<u8>,
     mut data: &[u8],
@@ -2134,20 +1918,16 @@ fn consume_tail_chunk(
     Ok(())
 }
 
-/// The record fields a [`LogEntry`] keeps that are not configurable — every
-/// backend this speaks to names them this way.
 const MSG_FIELD: &str = "_msg";
 const TIME_FIELD: &str = "_time";
 
-/// One record through the production parse, with the default field mapping —
-/// the benches compare this against the `Value` DOM it replaced.
 #[cfg(feature = "bench")]
 pub fn bench_parse_entry(line: &str) -> Option<LogEntry> {
     parse_entry(line, &Fields::default())
 }
 
-/// Parse one JSON-line record into a [`LogEntry`] using the configured field
-/// names. Records without a `_msg` (e.g. keep-alives) are dropped.
+// Parse one JSON-line record into a [`LogEntry`] using the configured field
+// names. Records without a `_msg` (e.g. keep-alives) are dropped.
 fn parse_entry(line: &str, fields: &Fields) -> Option<LogEntry> {
     use serde::de::DeserializeSeed;
 
@@ -2158,20 +1938,9 @@ fn parse_entry(line: &str, fields: &Fields) -> Option<LogEntry> {
     Some(entry)
 }
 
-/// Deserializes a record straight into a [`LogEntry`], keeping only the four
-/// fields the entry retains and skipping every other one without building it.
-///
-/// The `serde_json::Value` DOM this replaces allocated a map entry, a key
-/// `String` and a `Value` for every field the backend sent — ingestion
-/// pipelines routinely send dozens — and then copied out the four that
-/// survive. Two of the four names come from the runtime [`Fields`] config, so
-/// this is a `DeserializeSeed` carrying them rather than a derived
-/// `Deserialize` with fixed names.
 struct EntrySeed<'a>(&'a Fields);
 
 impl<'de> serde::de::DeserializeSeed<'de> for EntrySeed<'_> {
-    /// `None` for a well-formed record that carries no `_msg`. A record that
-    /// is not a JSON object fails to deserialize and is dropped by the caller.
     type Value = Option<LogEntry>;
 
     fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
@@ -2199,10 +1968,6 @@ impl<'de> serde::de::Visitor<'de> for EntryVisitor<'_> {
 
         while let Some(key) = map.next_key::<RecordKey<'_>>()? {
             let key = key.0.as_ref();
-            // Tested independently rather than as an `else if` chain: a config
-            // that points two fields at one record field must fill both, which
-            // is what indexing the DOM once per field used to do. Last
-            // occurrence of a repeated key wins, as it did in the DOM.
             let (is_msg, is_time) = (key == MSG_FIELD, key == TIME_FIELD);
             let (is_pod, is_container) = (key == self.0.pod, key == self.0.container);
             if !(is_msg || is_time || is_pod || is_container) {
@@ -2224,7 +1989,6 @@ impl<'de> serde::de::Visitor<'de> for EntryVisitor<'_> {
             }
         }
 
-        // No `_msg`, or a `_msg` that wasn't a string: not a log line.
         let Some(msg) = msg else {
             return Ok(None);
         };
@@ -2242,7 +2006,6 @@ impl<'de> serde::de::Visitor<'de> for EntryVisitor<'_> {
     }
 }
 
-/// A record field name, borrowed from the input when it carries no escapes.
 struct RecordKey<'a>(std::borrow::Cow<'a, str>);
 
 impl<'de> serde::Deserialize<'de> for RecordKey<'de> {
@@ -2276,10 +2039,6 @@ impl<'de> serde::de::Visitor<'de> for RecordKeyVisitor {
     }
 }
 
-/// A field value, kept only when it is a JSON string and borrowed from the
-/// input when it carries no escapes. Every other JSON type reads as absent —
-/// the same conclusion `Value::as_str()` reached, without building the value
-/// to reach it.
 struct StringValue<'a>(Option<std::borrow::Cow<'a, str>>);
 
 impl<'de> serde::Deserialize<'de> for StringValue<'de> {
@@ -2336,8 +2095,6 @@ impl<'de> serde::de::Visitor<'de> for StringValueVisitor {
         Ok(StringValue(None))
     }
 
-    // Nested containers still have to be walked to reach the next key, but
-    // nothing inside them is built.
     fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
     where
         A: serde::de::SeqAccess<'de>,
@@ -2358,11 +2115,9 @@ impl<'de> serde::de::Visitor<'de> for StringValueVisitor {
     }
 }
 
-// ===== metrics provider (right-sizing) =====================================
-
-/// Label selectors that identify a Prometheus-compatible query service across
-/// common installs: the VictoriaMetrics k8s-stack / operator (`vmsingle`), the
-/// single-node Helm chart, and kube-prometheus-stack Prometheus.
+// Label selectors that identify a Prometheus-compatible query service across
+// common installs: the VictoriaMetrics k8s-stack / operator (`vmsingle`), the
+// single-node Helm chart, and kube-prometheus-stack Prometheus.
 const METRICS_DISCOVERY_SELECTORS: &[&str] = &[
     "app.kubernetes.io/name=vmsingle",
     "app.kubernetes.io/name=victoria-metrics-single",
@@ -2374,18 +2129,12 @@ pub const DEFAULT_METRICS_WINDOW: &str = "7d";
 const DEFAULT_METRICS_STEP: &str = "5m";
 const DEFAULT_HEADROOM: u32 = 15;
 
-/// A compiled Prometheus-compatible metrics backend for `:rightsize`. Reaches
-/// the query API at `/api/v1/query` over the same transports as the log
-/// provider (direct URL or the API-server service proxy).
 #[derive(Clone)]
 pub struct MetricsProvider {
     transport: Transport,
     headers: Vec<(String, String)>,
-    /// Quantile lookback (`"7d"`), verbatim for the PromQL and titles.
     pub window: String,
-    /// Subquery resolution for the CPU `rate()` (`"5m"`).
     pub step: String,
-    /// Percent headroom added over P95 for the suggested request.
     pub headroom: u32,
 }
 
@@ -2401,9 +2150,6 @@ impl Default for MetricsProvider {
     }
 }
 
-/// Validate `[providers.metrics]` into a [`MetricsProvider`]. An omitted/empty
-/// url means "autodiscover in-cluster" (resolved on first use). Accepts
-/// `prometheus` and `victoriametrics` (the same query API).
 pub fn compile_metrics(
     cfg: Option<&crate::config::MetricsProviderConfig>,
 ) -> (Option<MetricsProvider>, Vec<String>) {
@@ -2477,8 +2223,6 @@ pub fn compile_metrics(
     )
 }
 
-/// Find a Prometheus/VictoriaMetrics query `Service` and resolve `base`'s
-/// transport to the API-server proxy for it.
 pub async fn discover_metrics(
     client: kube::Client,
     base: &MetricsProvider,
@@ -2503,10 +2247,6 @@ pub async fn discover_metrics(
     Ok(provider)
 }
 
-/// First (by namespace/name) service with a usable port within a single
-/// namespace, preferring `http`, then the well-known query ports (Prometheus
-/// 9090, VM single 8428/8429). Returns an error if matching services span
-/// multiple namespaces.
 #[cfg(any(test, feature = "bench"))]
 fn pick_metrics_service(services: &[Service]) -> Result<Option<(String, String, i32)>, String> {
     pick_service_by_port(
@@ -2529,12 +2269,10 @@ pub fn bench_pick_metrics_service(services: &[Service]) -> Option<(String, Strin
 }
 
 impl MetricsProvider {
-    /// Whether the transport still needs [`discover_metrics`].
     pub fn needs_discovery(&self) -> bool {
         matches!(self.transport, Transport::Auto)
     }
 
-    /// A human-readable description of where queries go, for messages.
     pub fn location(&self) -> String {
         match &self.transport {
             Transport::Direct { url } => url.clone(),
@@ -2545,8 +2283,6 @@ impl MetricsProvider {
         }
     }
 
-    /// Run one instant query, returning the first sample value (`None` = no
-    /// data). Bounded by [`QUERY_TIMEOUT_SECS`].
     pub async fn query(&self, promql: &str) -> Result<Option<f64>, String> {
         let fut = self.fetch_query(promql);
         let body = tokio::time::timeout(std::time::Duration::from_secs(QUERY_TIMEOUT_SECS), fut)
@@ -2555,8 +2291,6 @@ impl MetricsProvider {
         Ok(crate::rightsize::scalar_from_query(&body))
     }
 
-    /// Build a POST request for the API-server service proxy. Sensitive
-    /// credential headers are never forwarded to an autodiscovered service.
     fn proxy_query_request(&self, promql: &str) -> Result<http::Request<Vec<u8>>, String> {
         let Transport::ServiceProxy {
             ns, service, port, ..
@@ -2580,7 +2314,6 @@ impl MetricsProvider {
             .map_err(|e| format!("building request: {e}"))
     }
 
-    /// POST `query=<promql>` to `/api/v1/query` over the active transport.
     async fn fetch_query(&self, promql: &str) -> Result<String, String> {
         let params = [("query", promql)];
         match &self.transport {
@@ -2670,17 +2403,14 @@ mod tests {
         assert!(w.is_empty(), "{w:?}");
         let p = p.unwrap();
         assert!(p.needs_discovery());
-        // Custom settings survive into the discovered provider.
         assert_eq!(p.lookback_secs, 4 * 3600);
     }
 
     #[test]
     fn explicit_fields_pin_the_mapping_and_defaults_detect() {
-        // No [fields]: detect against the backend on first use.
         let p = provider();
         assert!(p.needs_field_detection());
 
-        // Any explicit field pins the whole mapping.
         let (p, w) = compile(Some(&cfg(
             "type = \"victorialogs\"\nurl = \"https://x\"\n[fields]\npod = \"pod\"",
         )));
@@ -2694,7 +2424,6 @@ mod tests {
             names.iter().map(|s| s.to_string()).collect()
         };
 
-        // vector (dotted) — the home-cluster shape.
         let f = pick_fields(&set(&[
             "kubernetes.pod_namespace",
             "kubernetes.pod_name",
@@ -2704,7 +2433,6 @@ mod tests {
         .unwrap();
         assert_eq!(f.namespace, "kubernetes.pod_namespace");
 
-        // fluent-bit flattened underscores — the mailerlite-dev shape.
         let f = pick_fields(&set(&[
             "kubernetes_namespace",
             "kubernetes_pod_name",
@@ -2717,7 +2445,6 @@ mod tests {
         assert_eq!(f.pod, "kubernetes_pod_name");
         assert_eq!(f.container, "kubernetes_container_name");
 
-        // OpenTelemetry semantic conventions.
         let f = pick_fields(&set(&[
             "k8s.namespace.name",
             "k8s.pod.name",
@@ -2726,7 +2453,6 @@ mod tests {
         .unwrap();
         assert_eq!(f.pod, "k8s.pod.name");
 
-        // All three fields must exist; partial sets don't match.
         assert!(pick_fields(&set(&["kubernetes_pod_name", "stream"])).is_none());
         assert!(pick_fields(&set(&[])).is_none());
     }
@@ -2747,7 +2473,7 @@ mod tests {
         "#)));
         assert!(w.is_empty(), "{w:?}");
         let p = p.unwrap();
-        assert_eq!(p.location(), "http://localhost:9428"); // trailing slash stripped
+        assert_eq!(p.location(), "http://localhost:9428");
         assert_eq!(p.lookback_secs, 1800);
         assert_eq!(p.limit, 1000);
         assert_eq!(
@@ -2789,7 +2515,6 @@ mod tests {
 
     #[test]
     fn pick_service_prefers_http_port_then_9428() {
-        // Named "http" wins over other ports.
         let s = svc(
             "monitoring",
             "vlogs",
@@ -2803,7 +2528,6 @@ mod tests {
             Ok(Some(("monitoring".into(), "vlogs".into(), 9428)))
         );
 
-        // No named port: literal 9428 wins, else the first declared.
         let s = svc(
             "logs",
             "vl",
@@ -2819,7 +2543,6 @@ mod tests {
             Ok(Some(("logs".into(), "vl".into(), 8080)))
         );
 
-        // Deterministic within one namespace: first by name.
         let a = svc("monitoring", "z-svc", serde_json::json!([{"port": 9428}]));
         let b = svc("monitoring", "a-svc", serde_json::json!([{"port": 9428}]));
         assert_eq!(
@@ -2827,8 +2550,6 @@ mod tests {
             Ok(Some(("monitoring".into(), "a-svc".into(), 9428)))
         );
 
-        // Ambiguous across multiple namespaces fails rather than letting an
-        // alphabetically earlier namespace hijack autodiscovery.
         let prod = svc("monitoring", "vlogs", serde_json::json!([{"port": 9428}]));
         let tenant = svc("a-tenant", "vlogs", serde_json::json!([{"port": 9428}]));
         let err = pick_service(&[prod, tenant]).unwrap_err();
@@ -2837,7 +2558,6 @@ mod tests {
             "{err}"
         );
 
-        // A service without ports is unusable and does not cause ambiguity.
         let bare: Service = serde_json::from_value(serde_json::json!({
             "metadata": {"name": "x", "namespace": "y"}
         }))
@@ -2931,7 +2651,7 @@ mod tests {
             [fields]
             pod = "has space"
         "#)));
-        let p = p.unwrap(); // degraded, still usable
+        let p = p.unwrap();
         assert_eq!(w.len(), 2, "{w:?}");
         assert!(p.headers.is_empty());
         assert_eq!(p.fields.pod, DEFAULT_POD_FIELD);
@@ -2971,7 +2691,7 @@ mod tests {
         assert_eq!(parse_lookback("15m"), Ok(900));
         assert_eq!(parse_lookback("2h"), Ok(7200));
         assert_eq!(parse_lookback("1d"), Ok(86_400));
-        assert_eq!(parse_lookback("45"), Ok(45)); // bare seconds
+        assert_eq!(parse_lookback("45"), Ok(45));
         assert!(parse_lookback("0m").is_err());
         assert_eq!(parse_lookback("1w"), Ok(604_800));
         assert_eq!(parse_lookback("1h30m"), Ok(5400));
@@ -2982,7 +2702,7 @@ mod tests {
         );
         assert_eq!(parse_lookback("1.5h"), Ok(5400));
         assert_eq!(parse_lookback("0.5m"), Ok(30));
-        assert_eq!(parse_lookback("1.5"), Ok(2)); // bare decimal seconds round
+        assert_eq!(parse_lookback("1.5"), Ok(2));
         assert_eq!(parse_lookback(" 2h "), Ok(7200));
         for bad in [
             "", "1h30", "30m1", ".5h", "1.h", "1..5h", "-1h", "1x", "1h-30m", "0.2s", "0h0m",
@@ -3010,8 +2730,8 @@ mod tests {
                 .unwrap_err()
                 .contains("too large")
         );
-        assert_eq!(parse_lookback("1.025m"), Ok(62)); // exactly 61.5s, rounds up
-        assert_eq!(parse_lookback("0.5s0.5s"), Ok(1)); // rounding is on the total
+        assert_eq!(parse_lookback("1.025m"), Ok(62));
+        assert_eq!(parse_lookback("0.5s0.5s"), Ok(1));
         assert!(parse_lookback("h").is_err());
     }
 
@@ -3072,13 +2792,10 @@ mod tests {
         assert_eq!(e.time, "2026-07-13T06:41:47.879985929Z");
         assert!(e.nanos.is_some());
 
-        // Records without _msg (keep-alives) and garbage are dropped.
         assert!(parse_entry(r#"{"_time":"x"}"#, &fields()).is_none());
         assert!(parse_entry("not json", &fields()).is_none());
     }
 
-    /// The `serde_json::Value` implementation the selective visitor replaced,
-    /// kept as the reference the visitor is checked against.
     fn parse_entry_via_dom(line: &str, fields: &Fields) -> Option<LogEntry> {
         let v: Value = serde_json::from_str(line).ok()?;
         let msg = v.get("_msg")?.as_str()?.trim_end_matches('\n').to_string();
@@ -3103,45 +2820,31 @@ mod tests {
         })
     }
 
-    /// The visitor must reach the same answer as the DOM for every record
-    /// shape a backend can emit — that equivalence is the whole licence for
-    /// skipping the DOM.
     #[test]
     fn selective_visitor_matches_the_dom_it_replaced() {
         let cases = [
-            // Ordinary record.
             r#"{"_time":"2026-07-13T06:41:47Z","_msg":"hello","kubernetes.pod_name":"api-1","kubernetes.container_name":"app"}"#,
-            // Unknown extra fields, including nested containers, are skipped.
             r#"{"_msg":"hi","_stream_id":"0000","extra":{"a":[1,2,{"b":null}]},"n":3,"kubernetes.pod_name":"p"}"#,
-            // Fields the entry keeps, arriving after a large ignored one.
             r#"{"junk":[1,2,3,4,5],"_msg":"after","_time":"2026-07-13T06:41:47Z"}"#,
-            // Missing _msg (keep-alive) and a non-string _msg are both dropped.
             r#"{"_time":"2026-07-13T06:41:47Z"}"#,
             r#"{"_msg":42}"#,
             r#"{"_msg":null}"#,
             r#"{"_msg":["a"]}"#,
             r#"{"_msg":{"nested":"x"}}"#,
-            // Non-string optional fields fall back to empty, they do not drop.
             r#"{"_msg":"m","_time":7,"kubernetes.pod_name":null,"kubernetes.container_name":{"x":1}}"#,
-            // An unparseable _time keeps the raw text and no nanos.
             r#"{"_msg":"m","_time":"not-a-timestamp"}"#,
-            // Trailing newlines are trimmed off the message, all of them.
             r#"{"_msg":"line\n"}"#,
             r#"{"_msg":"line\n\n\n"}"#,
             r#"{"_msg":"keep\nthe middle\n"}"#,
-            // Escapes force owned keys and values.
             r#"{"_ms\u0067":"escaped key","kubernetes.pod_name":"p\u00e9"}"#,
-            // A repeated key: the last occurrence wins.
             r#"{"_msg":"first","_msg":"second"}"#,
             r#"{"_msg":"first","_msg":9}"#,
-            // Empty and non-object documents.
             r#"{}"#,
             r#"[]"#,
             r#""bare string""#,
             r#"null"#,
             "not json",
             "",
-            // Trailing content after a complete object is malformed.
             r#"{"_msg":"m"} trailing"#,
         ];
 
@@ -3163,8 +2866,6 @@ mod tests {
         }
     }
 
-    /// Field names come from config, so the visitor must read the configured
-    /// names and not the defaults it was written against.
     #[test]
     fn selective_visitor_honours_configured_field_names() {
         let custom = Fields {
@@ -3181,7 +2882,6 @@ mod tests {
             parse_entry_via_dom(line, &custom)
         );
 
-        // A config that points two entry fields at one record field fills both.
         let doubled = Fields {
             namespace: "ns".into(),
             pod: "who".into(),
@@ -3191,7 +2891,6 @@ mod tests {
         let e = parse_entry(line, &doubled).unwrap();
         assert_eq!((e.pod.as_str(), e.container.as_str()), ("same", "same"));
 
-        // A config that aims a field at `_msg` reads it, as the DOM did.
         let overlap = Fields {
             namespace: "ns".into(),
             pod: "_msg".into(),
@@ -3223,7 +2922,6 @@ mod tests {
                 "[api-1:app] 2026-07-13T06:41:47Z two"
             ]
         );
-        // Missing tag fields degrade instead of rendering "[]".
         let bare = LogEntry {
             container: String::new(),
             ..e
@@ -3253,7 +2951,6 @@ mod tests {
         assert_eq!(pending.pop_front().unwrap().msg, "two");
         assert_eq!(buf, b"{\"_msg\":\"par");
 
-        // No newline yet — nothing complete.
         consume_tail_chunk(&mut buf, b"tial", 1024, &f, &mut pending).unwrap();
         assert!(pending.is_empty());
 
@@ -3261,7 +2958,6 @@ mod tests {
         assert_eq!(pending.pop_front().unwrap().msg, "partial");
         assert!(buf.is_empty());
 
-        // Oversized unterminated line is rejected.
         let err = consume_tail_chunk(&mut buf, b"0123456789", 8, &f, &mut pending).unwrap_err();
         assert!(err.contains("8 byte limit"), "{err}");
     }
@@ -3422,7 +3118,6 @@ mod tests {
         assert!(!p.needs_field_detection());
         assert_eq!(p.lookback_secs, 7200);
         assert_eq!(p.limit, 500);
-        // Unspecified fields keep Loki defaults rather than VictoriaLogs defaults.
         assert_eq!(p.fields.namespace, "namespace");
         assert_eq!(p.fields.pod, "kubernetes_pod_name");
         assert_eq!(p.fields.container, "container");
@@ -3434,7 +3129,6 @@ mod tests {
             ]
         );
 
-        // Autodiscovered Loki strips credential headers but keeps X-Scope-OrgID.
         let (p, w) = compile(Some(&cfg(r#"
             type = "loki"
             [headers]
@@ -3471,7 +3165,6 @@ mod tests {
             }),
             r#"{namespace="prod",pod="api-1",container="app"}"#
         );
-        // Single-pod Pods scope uses exact match instead of regex.
         assert_eq!(
             p.loki_filter_expr(&LogScope::Pods {
                 ns: "prod".into(),
@@ -3479,7 +3172,6 @@ mod tests {
             }),
             r#"{namespace="prod",pod="api.v1-0"}"#
         );
-        // Multi-pod Pods scope escapes regex metacharacters and LogQL string literals.
         assert_eq!(
             p.loki_filter_expr(&LogScope::Pods {
                 ns: "prod".into(),
@@ -3520,7 +3212,6 @@ mod tests {
             names.iter().map(|s| s.to_string()).collect()
         };
 
-        // Bare Promtail/Alloy labels take precedence.
         let f = pick_loki_fields(&set(&[
             "namespace",
             "pod",
@@ -3533,7 +3224,6 @@ mod tests {
             ("namespace", "pod", "container")
         );
 
-        // Fluent Bit flattened labels.
         let f = pick_loki_fields(&set(&[
             "kubernetes_namespace",
             "kubernetes_pod_name",
@@ -3549,7 +3239,6 @@ mod tests {
             )
         );
 
-        // Fluentd / Fluent Bit namespace_name variant.
         let f = pick_loki_fields(&set(&[
             "kubernetes_namespace_name",
             "kubernetes_pod_name",
@@ -3558,7 +3247,6 @@ mod tests {
         .unwrap();
         assert_eq!(f.namespace, "kubernetes_namespace_name");
 
-        // OTel sanitized Prometheus/Loki labels.
         let f = pick_loki_fields(&set(&[
             "k8s_namespace_name",
             "k8s_pod_name",
@@ -3576,7 +3264,6 @@ mod tests {
         .unwrap();
         assert_eq!(f.pod, "k8s.pod.name");
 
-        // Incomplete sets do not match.
         assert!(pick_loki_fields(&set(&["namespace", "pod"])).is_none());
         assert!(pick_loki_fields(&set(&[])).is_none());
     }
@@ -3584,7 +3271,6 @@ mod tests {
     #[test]
     fn parse_loki_query_response_orders_streams_and_handles_errors() {
         let loki_fields = Fields::default_for(LogBackend::Loki);
-        // direction=backward returns each stream newest-first; multiple streams interleave.
         let body = serde_json::json!({
             "status": "success",
             "data": {
@@ -3630,7 +3316,6 @@ mod tests {
             entries[0].time
         );
 
-        // Forward direction preserves stream order without reversing.
         let fwd = serde_json::json!({
             "status": "success",
             "data": {
@@ -3649,7 +3334,6 @@ mod tests {
         assert_eq!(fwd_entries[0].msg, "first");
         assert_eq!(fwd_entries[1].msg, "second");
 
-        // Empty result is ok.
         let empty = r#"{"status":"success","data":{"resultType":"streams","result":[]}}"#;
         assert!(
             parse_loki_query_response(empty, &loki_fields, true)
@@ -3657,7 +3341,6 @@ mod tests {
                 .is_empty()
         );
 
-        // Malformed entries inside a valid envelope degrade without panicking.
         let noisy = serde_json::json!({
             "status": "success",
             "data": {
@@ -3675,7 +3358,6 @@ mod tests {
         assert_eq!(noisy_entries[0].time, "bad-ts");
         assert!(noisy_entries[0].nanos.is_none());
 
-        // Loki error payload and non-streams resultType fail cleanly.
         let err = parse_loki_query_response(
             r#"{"status":"error","error":"parse error at line 1"}"#,
             &loki_fields,
@@ -3768,7 +3450,6 @@ mod tests {
             Ok(Some(("monitoring".into(), "loki-read".into(), 3100)))
         );
 
-        // Unnamed port 3100 beats grpc 9095.
         let unnamed = loki_svc(
             "logs",
             "loki",
@@ -3781,7 +3462,6 @@ mod tests {
             Ok(Some(("logs".into(), "loki".into(), 3100)))
         );
 
-        // Multi-namespace ambiguity fails closed.
         let a = loki_svc(
             "a-tenant",
             "loki",
@@ -3838,7 +3518,6 @@ mod tests {
             kube::Client::new(service, "default")
         }
 
-        // 1. Auto fallback: no VictoriaLogs, Loki gateway + read + write in monitoring -> picks gateway.
         let loki_only = svc_list_client(|sel| match sel {
             "app.kubernetes.io/name=loki,app.kubernetes.io/component=gateway" => {
                 serde_json::json!([{
@@ -3883,12 +3562,10 @@ mod tests {
             vec![("X-Scope-OrgID".into(), "tenant-1".into())]
         );
 
-        // Explicit type = "victorialogs" does NOT fall back to Loki.
         let vl_base = compile(Some(&cfg("type = \"victorialogs\""))).0.unwrap();
         let err = discover(loki_only.clone(), &vl_base).await.err().unwrap();
         assert!(err.contains("no VictoriaLogs service found"), "{err}");
 
-        // Explicit type = "loki" finds Loki gateway.
         let loki_base = compile(Some(&cfg("type = \"loki\""))).0.unwrap();
         let found_loki = discover(loki_only, &loki_base).await.unwrap();
         assert_eq!(
@@ -3896,7 +3573,6 @@ mod tests {
             "monitoring/loki-gateway:80 (API-server proxy)"
         );
 
-        // 2. When both VictoriaLogs and Loki exist, Auto prefers VictoriaLogs.
         let both = svc_list_client(|sel| match sel {
             "app.kubernetes.io/name=vlsingle" => serde_json::json!([{
                 "metadata": {"name": "vlogs", "namespace": "monitoring"},
@@ -3917,7 +3593,6 @@ mod tests {
             "monitoring/vlogs:9428 (API-server proxy)"
         );
 
-        // 3. When neither exists, Auto reports both names clearly.
         let empty = svc_list_client(|_| serde_json::json!([]));
         let err = discover(empty, &LogProvider::default())
             .await
@@ -3928,7 +3603,6 @@ mod tests {
             "{err}"
         );
 
-        // 4. Multi-namespace Loki across different selectors fails closed.
         let ambiguous_loki = svc_list_client(|sel| match sel {
             "app.kubernetes.io/name=loki,app.kubernetes.io/component=gateway" => {
                 serde_json::json!([{
@@ -4009,7 +3683,6 @@ mod tests {
                     })
                     .to_string()
                 } else {
-                    // Forward tail polls: first poll returns overlap + new entry; second returns 400.
                     let n = poll_count_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     if n == 0 {
                         serde_json::json!({
@@ -4062,7 +3735,6 @@ mod tests {
             ("X-Scope-OrgID".into(), "tenant-42".into()),
         ];
 
-        // 1. Detect labels via /loki/api/v1/labels.
         let p = p.detect_fields().await.unwrap().expect("labels detected");
         assert!(!p.needs_field_detection());
         assert_eq!(
@@ -4070,7 +3742,6 @@ mod tests {
             "kubernetes_namespace/kubernetes_pod_name/kubernetes_container_name"
         );
 
-        // 2. Backfill query via /loki/api/v1/query_range (direction=backward).
         let scope = LogScope::Pod {
             ns: "prod".into(),
             pod: "api-1".into(),
@@ -4083,13 +3754,11 @@ mod tests {
         assert_eq!(entries[0].pod, "api-1");
         assert_eq!(entries[0].container, "app");
 
-        // 3. Incremental tail starting from backfill watermark deduplicates "second" and yields "third".
         let mut tail = p.tail_from(&scope, entries[1].nanos, false).await.unwrap();
         let next = tail.next_entry().await.unwrap().unwrap();
         assert_eq!(next.msg, "third");
         assert_eq!(next.nanos, Some(1_700_000_003_000_000_000));
 
-        // 4. Subsequent HTTP 400 fails fast without waiting through 5 retries.
         let TailSource::LokiPoll(ref mut state) = tail.source else {
             panic!("expected LokiPoll tail source");
         };
@@ -4142,7 +3811,6 @@ mod tests {
             container: "app".into(),
         };
 
-        // Entry before min_nanos is skipped; at 1000, first "dup" is skipped and second identical "dup" is kept.
         let mut pending = std::collections::VecDeque::new();
         let delay = state.filter_and_advance(
             vec![entry(900, "old"), entry(1_000, "dup"), entry(1_000, "dup")],
@@ -4151,11 +3819,9 @@ mod tests {
         );
         assert_eq!(pending.len(), 1);
         assert_eq!(pending.pop_front().unwrap().msg, "dup");
-        // Full page (3 >= limit 2) schedules quick catch-up.
         assert_eq!(delay, LOKI_POLL_CATCHUP_INTERVAL);
         assert_eq!(state.poll_start, 1_000);
 
-        // Saturated cursor: a full page where every entry was already seen advances poll_start by 1ns and prunes seen.
         let delay = state.filter_and_advance(
             vec![entry(1_000, "dup"), entry(1_000, "dup")],
             100_000_000_000,
@@ -4166,7 +3832,6 @@ mod tests {
         assert!(state.seen.is_empty());
         assert_eq!(delay, LOKI_POLL_CATCHUP_INTERVAL);
 
-        // Idle polls back off up to LOKI_POLL_MAX_INTERVAL and bound idle lookback.
         let d1 = state.filter_and_advance(vec![], 100_000_000_000, &mut pending);
         assert_eq!(d1, std::time::Duration::from_secs(2));
         assert_eq!(
@@ -4178,7 +3843,6 @@ mod tests {
         let d3 = state.filter_and_advance(vec![], 100_000_000_000, &mut pending);
         assert_eq!(d3, LOKI_POLL_MAX_INTERVAL);
 
-        // New entry resets backoff to min interval, advances newest_emitted_nanos, and keeps overlap window.
         let d4 = state.filter_and_advance(
             vec![entry(100_000_000_500, "fresh")],
             100_000_001_000,
@@ -4220,7 +3884,6 @@ mod tests {
         };
 
         let mut pending = std::collections::VecDeque::new();
-        // Poll 1: faster stream A emits an entry at T+3s.
         state.filter_and_advance(
             vec![entry(base + 3 * sec, "stream-a", "a-at-3")],
             base + 4 * sec,
@@ -4228,10 +3891,8 @@ mod tests {
         );
         assert_eq!(pending.len(), 1);
         assert_eq!(pending.pop_front().unwrap().msg, "a-at-3");
-        // poll_start trails newest_emitted_nanos by LOKI_TAIL_OVERLAP_NS (clamped at base).
         assert_eq!(state.poll_start, base);
 
-        // Poll 2: slower stream B's entry at T+1s arrives late alongside re-queried stream A at T+3s.
         state.filter_and_advance(
             vec![
                 entry(base + sec, "stream-b", "b-late-at-1"),
@@ -4246,7 +3907,6 @@ mod tests {
         assert_eq!(late.msg, "b-late-at-1");
         assert_eq!(late.nanos, Some(base + sec));
 
-        // Poll 3: re-querying both emits nothing (no duplicates).
         state.filter_and_advance(
             vec![
                 entry(base + sec, "stream-b", "b-late-at-1"),
@@ -4257,7 +3917,6 @@ mod tests {
         );
         assert!(pending.is_empty());
 
-        // Poll 4: advancing past T+10s slides poll_start to T+5s and prunes older seen entries.
         state.filter_and_advance(
             vec![entry(base + 10 * sec, "stream-a", "a-at-10")],
             base + 11 * sec,
@@ -4287,8 +3946,6 @@ mod tests {
         assert_eq!(read_error_body(err_page, 4).await, b"0123");
     }
 
-    /// Live test against a real VictoriaLogs — opt-in:
-    /// `SOFKA_TEST_VLOGS_URL=https://vlogs.example.com cargo test -- --ignored`
     #[tokio::test]
     #[ignore]
     async fn e2e_victorialogs_query_and_tail() {
@@ -4304,12 +3961,9 @@ mod tests {
         let entries = p.query(&scope).await.unwrap();
         assert!(!entries.is_empty(), "no log entries in the last 15m");
         assert!(entries.iter().all(|e| e.nanos.is_some()));
-        // Oldest first.
         let times: Vec<i128> = entries.iter().filter_map(|e| e.nanos).collect();
         assert!(times.windows(2).all(|w| w[0] <= w[1]));
 
-        // Generous window: the tail only yields once something in the
-        // namespace actually logs.
         let mut tail = p.tail(&scope).await.unwrap();
         let entry = tokio::time::timeout(std::time::Duration::from_secs(120), tail.next_entry())
             .await

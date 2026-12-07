@@ -1,5 +1,3 @@
-//! Log viewer rendering, structured record formatting, and line selection gutter.
-
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -8,25 +6,21 @@ use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 
 use super::ansi::{ansi_runs, match_ranges, push_highlighted, skip_columns, wrap_line};
 use super::draw_border_scrollbar;
-use crate::app::App;
+use crate::app::{App, LineMark};
 use crate::theme;
 
-/// Columns the selection markers take at the left of logs and documents.
 pub(super) const SELECTION_GUTTER: usize = 2;
 
-/// Prefix a row with its selection gutter. `mark` is `None` outside the
-/// selection, `Some(true)` on the cursor's first row and `Some(false)` on the
-/// other selected rows, which also take a background.
-pub(super) fn selection_row(line: Line<'static>, mark: Option<bool>) -> Line<'static> {
+pub(super) fn selection_row(line: Line<'static>, mark: Option<LineMark>) -> Line<'static> {
     let (gutter, style) = match mark {
         None => ("  ", Style::default()),
-        Some(true) => (
+        Some(LineMark::Cursor) => (
             "▶ ",
             Style::default()
                 .fg(theme::lavender())
                 .add_modifier(Modifier::BOLD),
         ),
-        Some(false) => ("▌ ", Style::default().fg(theme::lavender())),
+        Some(LineMark::Selected) => ("▌ ", Style::default().fg(theme::lavender())),
     };
     let mut line = line;
     line.spans.insert(0, Span::styled(gutter, style));
@@ -50,20 +44,8 @@ pub(super) fn visible_wrapped_rows(
         .collect()
 }
 
-/// Logs view with optional substring filter + match highlighting.
-///
-/// The layout is computed here, not by ratatui: per-line wrapped heights come
-/// from [`wrapped_height`] and the visible rows are cut by [`wrap_line`] —
-/// the *same* greedy fill — so the scroll math and the pixels can never
-/// disagree (ratatui's `Wrap` word-wraps and counts ANSI escape bytes, which
-/// made the follow anchor drift). Only the viewport slice is styled and
-/// rendered, so a 100k-line paused buffer costs a row-count walk per frame,
-/// not a full restyle; and the display-row offset is a `usize`, immune to the
-/// `u16` ceiling of `Paragraph::scroll`.
 pub(super) fn draw_logs(frame: &mut Frame, app: &mut App, area: Rect) {
     let show_scrollbars = app.scrollbars_visible();
-    // Fullscreen drops the borders (side glyphs would end up in every
-    // terminal-selection copy); the title still takes the top row.
     let fullscreen = app.logs.fullscreen;
     let (inner_w, inner_h) = if fullscreen {
         (
@@ -80,14 +62,11 @@ pub(super) fn draw_logs(frame: &mut Frame, app: &mut App, area: Rect) {
     let filter = app.logs.filter.clone();
     let active = !filter.is_empty();
     let bad_regex = app.logs.matcher.is_error();
-    // Highlight matches only for a plain substring filter — not inverse (`!…`,
-    // which hides matches) or regex (`/…/`, whose spans we don't track).
     let is_plain = active
         && !filter.starts_with('!')
         && !(filter.len() >= 2 && filter.starts_with('/') && filter.ends_with('/'));
     let highlight = if is_plain { filter.as_str() } else { "" };
 
-    // A line selection takes a gutter column for its markers.
     let selecting = app.logs.selecting();
     let content_w = if selecting {
         inner_w.saturating_sub(SELECTION_GUTTER).max(1)
@@ -95,41 +74,29 @@ pub(super) fn draw_logs(frame: &mut Frame, app: &mut App, area: Rect) {
         inner_w
     };
 
-    // Which lines pass the filter, and where each starts in display rows.
-    // Maintained incrementally across frames (see `LogIndex`) rather than
-    // rebuilt: the buffer runs to 100k lines while paused, and the viewport
-    // shows ~40.
     let wrap = app.logs.wrap;
-    let wrap_width = if wrap { content_w } else { 0 };
+    let wrap_width = wrap
+        .then(|| std::num::NonZeroUsize::new(content_w))
+        .flatten();
     let total_rows = app.logs.refresh_index(wrap_width).total_rows();
 
-    // Record viewport geometry (display rows) so key handlers clamp the scroll
-    // in the same units, and the message handler can convert trimmed lines
-    // into rows when shifting a paused anchor.
     app.logs.viewport_rows = total_rows;
     app.logs.viewport_h = inner_h;
     app.logs.last_wrap_width = wrap_width;
     app.logs.reveal_selection();
 
-    // Deepest offset pins the last full page to the viewport bottom; that same
-    // value is where `follow` anchors, so pausing freezes exactly in place.
     let max_scroll = total_rows.saturating_sub(inner_h);
     let scroll = if app.logs.follow {
         max_scroll
     } else {
         app.logs.view.scroll.min(max_scroll)
     };
-    // While following, remember the bottom-anchored position so that turning
-    // autoscroll off freezes exactly here instead of jumping to a stale offset.
     if app.logs.follow {
         app.logs.view.scroll = scroll;
     }
 
-    // Style + wrap only the lines that intersect [scroll, scroll + inner_h).
-    // The first one is found by binary search over the index's cumulative row
-    // ends, not by walking the buffer from the top.
     let mut rows: Vec<Line> = Vec::with_capacity(inner_h);
-    let mut marks: Vec<Option<bool>> = Vec::with_capacity(inner_h);
+    let mut marks: Vec<Option<LineMark>> = Vec::with_capacity(inner_h);
     {
         let index = app.logs.index();
         let first = index.first_at_row(scroll);
@@ -171,7 +138,10 @@ pub(super) fn draw_logs(frame: &mut Frame, app: &mut App, area: Rect) {
                     let r = row + offset;
                     if r >= scroll && r < scroll + inner_h {
                         rows.push(sub);
-                        marks.push(selected.map(|cursor| cursor && offset == 0));
+                        marks.push(selected.map(|mark| match mark {
+                            LineMark::Cursor if offset == 0 => LineMark::Cursor,
+                            LineMark::Cursor | LineMark::Selected => LineMark::Selected,
+                        }));
                     }
                     offset += 1;
                 }
@@ -205,7 +175,6 @@ pub(super) fn draw_logs(frame: &mut Frame, app: &mut App, area: Rect) {
         } else {
             String::new()
         },
-        // Provider views manage the window in their own title suffix.
         match app.logs.anchor_label() {
             Some(l) if !app.provider_logs_active() => format!(" ⏱{l}"),
             _ => String::new(),
@@ -228,10 +197,6 @@ pub(super) fn draw_logs(frame: &mut Frame, app: &mut App, area: Rect) {
         format!(" {}{} ", app.logs.view.title, flags)
     };
 
-    // The rows are already the exact viewport slice, so ratatui never wraps
-    // them (and can't disagree with the math above). The sideways offset is
-    // applied by cutting columns off each row, since `Paragraph::scroll` takes
-    // a `u16` and would cap how far a very long line can be scrolled.
     let widest = rows.iter().map(Line::width).max().unwrap_or(0);
     app.logs.max_hscroll = if wrap {
         0
@@ -287,11 +252,6 @@ pub(super) fn draw_logs(frame: &mut Frame, app: &mut App, area: Rect) {
     }
 }
 
-/// Render a log line: parse ANSI escapes first so control sequences never leak
-/// into or split prefixes, then style an unstyled leading `[source]` prefix
-/// (pod/container/component) in its own stable color and an optional leading
-/// RFC3339 timestamp dimmed (k9s style), followed by the styled body with
-/// search matches highlighted on top.
 pub(super) fn render_log_line_in(line: &str, needle: &str, base: Color) -> Line<'static> {
     let mut runs = ansi_runs(line);
     let mut spans: Vec<Span<'static>> = Vec::new();
@@ -305,7 +265,6 @@ pub(super) fn render_log_line_in(line: &str, needle: &str, base: Color) -> Line<
             .is_none_or(|next| next.text.starts_with(' ') || next.text.starts_with('\t'));
         let mut start = 0usize;
 
-        // 1. Source prefix in its per-source color (bold).
         if let Some((end, color)) = source_prefix(&first.text[start..]) {
             spans.push(Span::styled(
                 first.text[start..start + end].to_string(),
@@ -314,7 +273,6 @@ pub(super) fn render_log_line_in(line: &str, needle: &str, base: Color) -> Line<
             start += end;
         }
 
-        // 2. Leading timestamp (from `--timestamps`) dimmed, like k9s.
         if let Some(len) = leading_timestamp(&first.text[start..])
             && (start + len < first.text.len() || next_starts_ws)
         {
@@ -330,8 +288,6 @@ pub(super) fn render_log_line_in(line: &str, needle: &str, base: Color) -> Line<
         }
     }
 
-    // 3. Message body: honor embedded ANSI colors (from the source app),
-    //    falling back to the severity color, with search matches on top.
     for run in runs {
         if run.text.is_empty() {
             continue;
@@ -345,11 +301,6 @@ pub(super) fn render_log_line_in(line: &str, needle: &str, base: Color) -> Line<
     Line::from(spans)
 }
 
-/// A record view row: the source and timestamp prefixes as on raw lines, then
-/// each part of the record in its kind's style. WARN and ERROR rows tint the
-/// message, logger and values; the structure (time, keys, separator) stays
-/// dim. Search matches are highlighted across part boundaries, so `n=3`
-/// matches a key and its value.
 pub(super) fn render_record_line(
     line: &str,
     body: usize,
@@ -399,8 +350,6 @@ pub(super) fn render_record_line(
     Line::from(styled_spans(line, &styled, needle))
 }
 
-/// The level token in its own color: ERROR red, WARN peach, INFO green, DEBUG
-/// blue and TRACE dim.
 fn record_level_style(level: &str) -> Style {
     let level = level.to_ascii_lowercase();
     let color = match crate::logfilter::parse_level(&level) {
@@ -414,9 +363,6 @@ fn record_level_style(level: &str) -> Style {
     Style::default().fg(color).add_modifier(Modifier::BOLD)
 }
 
-/// Spans for `text` from sorted, non-overlapping styled byte ranges; the gaps
-/// between them use the default text color. Case-insensitive matches of
-/// `needle` are highlighted on top, even where they cross a range boundary.
 fn styled_spans(
     text: &str,
     styled: &[(std::ops::Range<usize>, Style)],
@@ -466,15 +412,10 @@ pub(super) fn render_log_line(line: &str, needle: &str) -> Line<'static> {
     render_log_line_in(line, needle, log_level_color(line))
 }
 
-/// Length of a leading RFC3339 timestamp (`2026-06-30T12:52:20.876Z`,
-/// `…+02:00`) **only** when it's terminated by whitespace or end-of-line — so a
-/// timestamp glued to the message (`…216Zinfo`) is left alone. Hand-rolled to
-/// avoid pulling in a regex dependency.
 pub(super) fn leading_timestamp(s: &str) -> Option<usize> {
     let b = s.as_bytes();
     let digit = |i: usize| b.get(i).is_some_and(u8::is_ascii_digit);
     let at = |i: usize, c: u8| b.get(i) == Some(&c);
-    // YYYY-MM-DD(T| )HH:MM:SS
     let shape = digit(0)
         && digit(1)
         && digit(2)
@@ -515,7 +456,6 @@ pub(super) fn leading_timestamp(s: &str) -> Option<usize> {
     {
         i += 6;
     }
-    // Require a whitespace/EOL boundary so glued "…Zinfo" isn't treated as a ts.
     match b.get(i) {
         None => Some(i),
         Some(&c) if c == b' ' || c == b'\t' => Some(i),
@@ -523,8 +463,6 @@ pub(super) fn leading_timestamp(s: &str) -> Option<usize> {
     }
 }
 
-/// Detect a leading `[label]` source prefix; returns its byte length (including
-/// a trailing space, if any) and a stable color for that label.
 pub(super) fn source_prefix(line: &str) -> Option<(usize, Color)> {
     let rest = line.strip_prefix('[')?;
     let close = rest.find(']')?;
@@ -532,7 +470,6 @@ pub(super) fn source_prefix(line: &str) -> Option<(usize, Color)> {
     if label.is_empty() {
         return None;
     }
-    // `[` + label + `]` = close + 2 bytes; consume a following space too.
     let mut end = close + 2;
     if line[end..].starts_with(' ') {
         end += 1;
@@ -540,12 +477,7 @@ pub(super) fn source_prefix(line: &str) -> Option<(usize, Color)> {
     Some((end, source_color(label)))
 }
 
-/// Stable color for a source label (FNV-1a hash into a palette). Excludes the
-/// severity colors (red/peach) and the search-highlight yellow so a prefix is
-/// never mistaken for a level.
 pub(super) fn source_color(label: &str) -> Color {
-    // One palette snapshot, not ten accessor calls: this runs per prefixed
-    // log line, and nine of the ten swatches are discarded every time.
     let p = theme::snapshot();
     let palette: [Color; 10] = [
         p.mauve,

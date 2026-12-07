@@ -9,8 +9,6 @@ fn badge_dir(name: &str) -> std::path::PathBuf {
     dir
 }
 
-/// The first rendered line holding `needle`, with the foreground color of the
-/// needle's first cell.
 fn find(app: &mut App, needle: &str) -> Option<(String, Color)> {
     let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
     terminal.draw(|f| crate::ui::draw(f, app)).unwrap();
@@ -89,7 +87,6 @@ async fn context_picker_rows_show_each_contexts_badge() {
         generation: app.generation,
         list: vec!["prod-admin".into(), "prod-view".into(), "test".into()],
     });
-    // The list renders before the override files are read.
     assert!(find(&mut app, "prod-admin").is_some());
     assert!(find(&mut app, "[prod").is_none());
 
@@ -298,8 +295,6 @@ async fn a_long_badge_never_hides_the_read_only_marker() {
     app.switch_kind("pods");
     palette(&mut app, "reload");
     assert!(app.readonly);
-    // The logo gives up its column first, so the full header only clips the
-    // badge once the info is too narrow even without the logo.
     for (compact, width) in [(false, 60), (true, 60)] {
         app.compact = compact;
         let screen = screen_text(&mut app, width, 20);
@@ -311,7 +306,6 @@ async fn a_long_badge_never_hides_the_read_only_marker() {
         assert!(line.contains("…]"), "the label is clipped: {line}");
         assert!(line.contains(marker), "{line}");
     }
-    // Too narrow for even a clipped badge: it gives way to the marker.
     app.compact = false;
     let screen = screen_text(&mut app, 34, 20);
     let line = screen

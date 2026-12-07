@@ -165,7 +165,6 @@ async fn pvc_explore_help_search_preserves_helper_pod_across_messages_and_tears_
         )
     });
 
-    // Enter PvcExplore backed by a tracked helper pod.
     app.handle_key(press(KeyCode::Char('x'))).unwrap();
     resolve_pvc(
         &mut app,
@@ -173,7 +172,7 @@ async fn pvc_explore_help_search_preserves_helper_pod_across_messages_and_tears_
             pod: "sofka-pvc-keep".into(),
             container: "explore".into(),
             path: "/pvc".into(),
-            sub_path: Some(String::new()),
+            sub_path: crate::pvcexplore::SubPath::WholeVolume,
             read_only: false,
             helper: true,
         })),
@@ -181,9 +180,6 @@ async fn pvc_explore_help_search_preserves_helper_pod_across_messages_and_tears_
     assert_eq!(app.mode, Mode::PvcExplore);
     assert!(app.pvc.active);
 
-    // PvcExplore -> ? (Help) -> / (DocFilter): nested overlays must keep the
-    // PVC browser session and helper pod alive, including when watch messages
-    // arrive via handle_msg().
     app.handle_key(press(KeyCode::Char('?'))).unwrap();
     assert_eq!(app.mode, Mode::Help);
     assert!(app.pvc.active);
@@ -195,8 +191,6 @@ async fn pvc_explore_help_search_preserves_helper_pod_across_messages_and_tears_
     app.handle_key(press(KeyCode::Char('c'))).unwrap();
     assert!(app.pvc.active);
 
-    // Previously, lifecycle.rs's diverging overlay list omitted Mode::DocFilter
-    // and tore down the helper pod as soon as any Msg landed.
     app.handle_msg(Msg::Synced {
         generation: app.generation,
     });
@@ -208,7 +202,6 @@ async fn pvc_explore_help_search_preserves_helper_pod_across_messages_and_tears_
         deletes.lock().unwrap()
     );
 
-    // Esc out of DocFilter -> Help, then Esc out of Help -> PvcExplore.
     app.handle_key(press(KeyCode::Esc)).unwrap();
     assert_eq!(app.mode, Mode::Help);
     app.handle_msg(Msg::Synced {
@@ -222,7 +215,6 @@ async fn pvc_explore_help_search_preserves_helper_pod_across_messages_and_tears_
     assert!(app.pvc.active);
     assert!(deletes.lock().unwrap().is_empty());
 
-    // Leaving PvcExplore via Esc tears down the helper pod cleanly.
     app.handle_key(press(KeyCode::Esc)).unwrap();
     assert_eq!(app.mode, Mode::Table);
     assert!(!app.pvc.active);
@@ -260,14 +252,13 @@ async fn pvc_explore_palette_exit_tears_down_helper_respecting_active_transfer_r
             pod: "sofka-pvc-busy".into(),
             container: "explore".into(),
             path: "/pvc".into(),
-            sub_path: Some(String::new()),
+            sub_path: crate::pvcexplore::SubPath::WholeVolume,
             read_only: false,
             helper: true,
         })),
     );
     assert_eq!(app.mode, Mode::PvcExplore);
 
-    // Pin helper pod with an active transfer claim, then navigate away via `:pods`.
     let claim = app.claim_status("copying file…");
     app.acquire_pvc_helper_transfer("default", "sofka-pvc-busy", claim);
 
@@ -280,7 +271,6 @@ async fn pvc_explore_palette_exit_tears_down_helper_respecting_active_transfer_r
         "helper pod must not be deleted while an active transfer holds a ref"
     );
 
-    // Releasing the transfer triggers the deferred DELETE.
     app.release_pvc_helper_transfer(claim);
     wait_for_delete(&deletes, 1).await;
     assert_eq!(
@@ -299,7 +289,6 @@ async fn abandoning_confirm_via_palette_clears_all_confirm_fields() {
     app.confirm_note = "\nExtra warning note".into();
     app.confirm_return = Mode::Detail;
 
-    // Opening `:` and backing out with Esc keeps the pending Confirm intact.
     app.handle_key(press(KeyCode::Char(':'))).unwrap();
     assert_eq!(app.mode, Mode::Command);
     assert!(app.confirm_action.is_some());
@@ -310,8 +299,6 @@ async fn abandoning_confirm_via_palette_clears_all_confirm_fields() {
     assert_eq!(app.confirm_note, "\nExtra warning note");
     assert_eq!(app.confirm_return, Mode::Detail);
 
-    // Visiting Help and searching inside Help over Confirm also keeps it intact,
-    // even when async messages arrive.
     app.handle_key(press(KeyCode::Char('?'))).unwrap();
     app.handle_key(press(KeyCode::Char('/'))).unwrap();
     app.handle_msg(Msg::Synced {
@@ -322,8 +309,6 @@ async fn abandoning_confirm_via_palette_clears_all_confirm_fields() {
     assert_eq!(app.mode, Mode::Confirm);
     assert!(app.confirm_action.is_some());
 
-    // Navigating away via `:pods` cleanly tears down ConfirmAction and all
-    // confirm dialog fields.
     run_palette(&mut app, "pods");
     assert_eq!(app.mode, Mode::Table);
     assert!(app.confirm_action.is_none());
@@ -341,8 +326,6 @@ async fn abandoning_confirm_through_help_and_palette_clears_all_confirm_fields()
     app.confirm_note = "\nStacked confirm note".into();
     app.confirm_return = Mode::Contexts;
 
-    // Confirm -> ? (Help) -> :pods -> Enter must unwind through Help and tear
-    // down the abandoned Confirm dialog.
     app.handle_key(press(KeyCode::Char('?'))).unwrap();
     assert_eq!(app.mode, Mode::Help);
     run_palette(&mut app, "pods");
@@ -390,7 +373,7 @@ async fn abandoning_confirm_via_palette_for_another_confirm_replaces_without_lea
             pod: "sofka-pvc-abandoned".into(),
             container: "explore".into(),
             path: "/pvc".into(),
-            sub_path: Some(String::new()),
+            sub_path: crate::pvcexplore::SubPath::WholeVolume,
             read_only: false,
             helper: true,
         })),
@@ -398,7 +381,6 @@ async fn abandoning_confirm_via_palette_for_another_confirm_replaces_without_lea
     assert_eq!(app.mode, Mode::Confirm);
     app.confirm_note = "\nStale note from previous confirm".into();
 
-    // `:` then Esc keeps the PvcShell confirm and its helper pod alive.
     app.handle_key(press(KeyCode::Char(':'))).unwrap();
     assert_eq!(app.mode, Mode::Command);
     assert!(app.pvc.shell_pending);
@@ -409,9 +391,6 @@ async fn abandoning_confirm_via_palette_for_another_confirm_replaces_without_lea
     assert!(app.pvc.mount.is_some());
     assert!(deletes.lock().unwrap().is_empty());
 
-    // Running `:debug-clean` from the palette abandons the PvcShell confirm
-    // (releasing its helper pod and clearing confirm_note) before arming the
-    // new CleanupDebuggers confirm.
     run_palette(&mut app, "debug-clean");
     assert_eq!(app.mode, Mode::Confirm);
     assert!(matches!(
@@ -455,7 +434,7 @@ async fn pvc_recovery_offer_while_help_open_preserves_browser_and_sets_pvc_retur
             pod: "sofka-pvc-live".into(),
             container: "explore".into(),
             path: "/pvc".into(),
-            sub_path: Some(String::new()),
+            sub_path: crate::pvcexplore::SubPath::WholeVolume,
             read_only: false,
             helper: true,
         })),
@@ -463,10 +442,6 @@ async fn pvc_recovery_offer_while_help_open_preserves_browser_and_sets_pvc_retur
     assert_eq!(app.mode, Mode::PvcExplore);
     assert!(app.pvc.active);
 
-    // Open Help over PvcExplore, then deliver an async resolve returning None
-    // (offering a helper pod). `begin_guarded` must resolve the host through
-    // Help so `confirm_return` stays `Mode::PvcExplore` and the active browser
-    // is not torn down.
     app.handle_key(press(KeyCode::Char('?'))).unwrap();
     assert_eq!(app.mode, Mode::Help);
     let claim = app.claim_status("resolving…");
@@ -489,7 +464,6 @@ async fn pvc_recovery_offer_while_help_open_preserves_browser_and_sets_pvc_retur
     tokio::task::yield_now().await;
     assert!(deletes.lock().unwrap().is_empty());
 
-    // Dismissing the helper offer returns cleanly to PvcExplore.
     app.handle_key(press(KeyCode::Esc)).unwrap();
     assert_eq!(app.mode, Mode::PvcExplore);
     assert!(app.pvc.active);
@@ -529,15 +503,13 @@ async fn guardrail_prompt_over_pvc_explore_survives_messages_and_cleans_up_on_es
             pod: "sofka-pvc-prompt".into(),
             container: "explore".into(),
             path: "/pvc".into(),
-            sub_path: Some(String::new()),
+            sub_path: crate::pvcexplore::SubPath::WholeVolume,
             read_only: false,
             helper: true,
         })),
     );
     assert_eq!(app.mode, Mode::PvcExplore);
 
-    // Pressing `s` inside PvcExplore triggers a typed guardrail Prompt with
-    // `confirm_return == Mode::PvcExplore`.
     app.handle_key(press(KeyCode::Char('s'))).unwrap();
     assert_eq!(app.mode, Mode::Prompt);
     assert_eq!(app.confirm_return, Mode::PvcExplore);
@@ -546,7 +518,6 @@ async fn guardrail_prompt_over_pvc_explore_survives_messages_and_cleans_up_on_es
         Some(PromptKind::GuardConfirm { .. })
     ));
 
-    // Async watch messages must keep the prompt and PVC browser intact.
     app.handle_msg(Msg::Synced {
         generation: app.generation,
     });
@@ -557,8 +528,6 @@ async fn guardrail_prompt_over_pvc_explore_survives_messages_and_cleans_up_on_es
     assert!(app.pvc.active);
     assert!(deletes.lock().unwrap().is_empty());
 
-    // Esc returns to PvcExplore and clears all prompt/confirm fields without
-    // tearing down the browser helper pod.
     app.handle_key(press(KeyCode::Esc)).unwrap();
     assert_eq!(app.mode, Mode::PvcExplore);
     assert!(app.pvc.active);
@@ -589,7 +558,6 @@ async fn arm_confirm_and_arm_prompt_release_replaced_pvc_shell_and_note() {
         )
     });
 
-    // Replace an armed PvcShell ConfirmAction directly via `arm_confirm`.
     app.guardrails = vec![crate::config::Guardrail {
         actions: vec!["shell".into()],
         confirmation: Some("confirm".into()),
@@ -602,7 +570,7 @@ async fn arm_confirm_and_arm_prompt_release_replaced_pvc_shell_and_note() {
             pod: "sofka-pvc-replaced-confirm".into(),
             container: "explore".into(),
             path: "/pvc".into(),
-            sub_path: Some(String::new()),
+            sub_path: crate::pvcexplore::SubPath::WholeVolume,
             read_only: false,
             helper: true,
         })),
@@ -618,7 +586,6 @@ async fn arm_confirm_and_arm_prompt_release_replaced_pvc_shell_and_note() {
         ["/api/v1/namespaces/default/pods/sofka-pvc-replaced-confirm"]
     );
 
-    // Replace an armed PvcShell GuardConfirm prompt directly via `arm_prompt`.
     app.guardrails = vec![crate::config::Guardrail {
         actions: vec!["shell".into()],
         confirmation: Some("type-resource-name".into()),
@@ -632,7 +599,7 @@ async fn arm_confirm_and_arm_prompt_release_replaced_pvc_shell_and_note() {
             pod: "sofka-pvc-replaced-prompt".into(),
             container: "explore".into(),
             path: "/pvc".into(),
-            sub_path: Some(String::new()),
+            sub_path: crate::pvcexplore::SubPath::WholeVolume,
             read_only: false,
             helper: true,
         })),
@@ -664,7 +631,6 @@ async fn detail_palette_jump_to_table_rooted_confirm_clears_document_source() {
     assert_eq!(app.mode, Mode::Detail);
     assert!(app.document_source.is_some());
 
-    // Visiting `:` and pressing Esc keeps the document source intact.
     app.handle_key(press(KeyCode::Char(':'))).unwrap();
     assert_eq!(app.mode, Mode::Command);
     assert!(app.document_source.is_some());
@@ -672,8 +638,6 @@ async fn detail_palette_jump_to_table_rooted_confirm_clears_document_source() {
     assert_eq!(app.mode, Mode::Detail);
     assert!(app.document_source.is_some());
 
-    // Jumping from Detail to a Table-rooted Confirm (`:debug-clean`) leaves
-    // Detail and must clear `document_source` immediately.
     run_palette(&mut app, "debug-clean");
     assert_eq!(app.mode, Mode::Confirm);
     assert!(matches!(
@@ -699,8 +663,6 @@ async fn drain_confirm_under_palette_keeps_drain_host_and_help_keys_do_not_scrol
     assert_eq!(app.mode, Mode::Confirm);
     assert!(app.drain_confirmation());
 
-    // Opening `:` over drain confirm keeps `drain_confirmation()` true and
-    // resolves `overlay_host_mode()` back to `Mode::Drain`.
     app.handle_key(press(KeyCode::Char(':'))).unwrap();
     assert_eq!(app.mode, Mode::Command);
     assert!(app.drain_confirmation());
@@ -708,8 +670,6 @@ async fn drain_confirm_under_palette_keeps_drain_host_and_help_keys_do_not_scrol
     app.handle_key(press(KeyCode::Esc)).unwrap();
     assert_eq!(app.mode, Mode::Confirm);
 
-    // Opening `?` over drain confirm also keeps `Mode::Drain` as the host, but
-    // PageDown in Help must not be hijacked to scroll `app.drain.scroll`.
     app.handle_key(press(KeyCode::Char('?'))).unwrap();
     assert_eq!(app.mode, Mode::Help);
     assert_eq!(app.overlay_host_mode(), Mode::Drain);
@@ -717,7 +677,6 @@ async fn drain_confirm_under_palette_keeps_drain_host_and_help_keys_do_not_scrol
     app.handle_key(press(KeyCode::PageDown)).unwrap();
     assert_eq!(app.drain.scroll, scroll_before);
 
-    // Esc -> Confirm -> Esc -> Drain.
     app.handle_key(press(KeyCode::Esc)).unwrap();
     assert_eq!(app.mode, Mode::Confirm);
     app.handle_key(press(KeyCode::Esc)).unwrap();

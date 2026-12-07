@@ -14,7 +14,6 @@ fn record_dirty_width_key(slot: &mut Option<Vec<String>>, key: &str) {
 }
 
 impl App {
-    /// Mark the cached row order/filter stale. Cheap; safe to over-call.
     pub(super) fn invalidate_rows(&self) {
         let mut cache = self.rows_cache.borrow_mut();
         cache.dirty = true;
@@ -40,9 +39,6 @@ impl App {
         record_dirty_width_key(&mut cache.dirty_width_keys, key);
     }
 
-    /// Drop derived data for an updated row. Its position and membership are
-    /// unchanged when neither filtering nor sorting is active, so keep the
-    /// already-built key order in that common watch-event path.
     pub(super) fn invalidate_row_contents(&self, key: &str) {
         let mut cache = self.rows_cache.borrow_mut();
         cache.cells.remove(key);
@@ -59,8 +55,6 @@ impl App {
         }
     }
 
-    /// The parsed form of the active filter, reparsed only when the string
-    /// has changed (never per frame — see [`FilterCache`]).
     pub(super) fn parsed_filter(&self) -> Ref<'_, crate::filter::Structured> {
         if self.filter_cache.borrow().raw != self.filter {
             let mut cache = self.filter_cache.borrow_mut();
@@ -70,14 +64,6 @@ impl App {
         Ref::map(self.filter_cache.borrow(), |c| &c.parsed)
     }
 
-    /// Does this object pass the current filter — the legacy fuzzy pattern,
-    /// or every local term of a structured expression? `-l`/`-f` selectors
-    /// are not evaluated here: the Kubernetes API already applied them to
-    /// the watch (see [`Self::sync_filter_selectors`]).
-    ///
-    /// Takes the cell cache and the parsed filter from its caller
-    /// (`ensure_rows_cache`), which already holds both and evaluates this for
-    /// every object in the store.
     fn matches_filter_cached(
         &self,
         o: &DynamicObject,
@@ -99,15 +85,17 @@ impl App {
         self.faults_only && self.faults_supported()
     }
 
-    /// Whether `Ctrl+Z` can filter the current kind.
+    fn native_kind(&self) -> Option<&crate::k8s::Kind> {
+        self.kind
+            .as_ref()
+            .filter(|kind| kind.ar.plural.eq_ignore_ascii_case(&self.kind_plural))
+    }
+
     pub(super) fn faults_supported(&self) -> bool {
-        // Synthetic views (rollout history over ReplicaSets) list their
-        // backing kind for another purpose; healthy rows there are the point.
         self.workloads_active()
-            || self.kind.as_ref().is_some_and(|kind| {
-                kind.ar.plural.eq_ignore_ascii_case(&self.kind_plural)
-                    && ((kind.ar.group.is_empty() && kind.ar.plural == "pods")
-                        || crate::columns::has_faults_rule(&kind.ar.group, &kind.ar.plural))
+            || self.native_kind().is_some_and(|kind| {
+                (kind.ar.group.is_empty() && kind.ar.plural == "pods")
+                    || crate::columns::has_faults_rule(&kind.ar.group, &kind.ar.plural)
             })
     }
 
@@ -182,19 +170,6 @@ impl App {
         }
     }
 
-    /// Does one text pattern match this row? "namespace name" first (the
-    /// original haystack — cheap, and by far the most common hit), then each
-    /// rendered column cell individually, so `/10.96` finds a Service by its
-    /// CLUSTER-IP. Cells are matched one at a time rather than joined so a
-    /// pattern can't match across cell boundaries; the full row is only
-    /// rendered when the name haystack missed.
-    ///
-    /// The cell fallback reads *through the cell cache*. It used to call
-    /// `self.spec.cells(o)` directly, re-rendering every column of every
-    /// non-matching object on every keystroke and discarding the result — on
-    /// a helm view that meant five gunzip+JSON-parse rounds per row per
-    /// keypress. Cached by `resourceVersion`, a row is now rendered once per
-    /// change instead of once per keystroke.
     fn pattern_match_row(
         &self,
         o: &DynamicObject,
@@ -203,15 +178,11 @@ impl App {
         cells: &mut crate::store::FastMap<RowKey, CellCacheEntry>,
         now: i64,
     ) -> bool {
-        // Only fuzzy patterns use the byte mask. Unicode lowercase conversion
-        // can change the bytes of a literal or its cell text.
         let pat_mask = match pat {
-            crate::filter::Pattern::Fuzzy(_) => subseq_mask(pat.text()),
+            crate::filter::Pattern::Fuzzy(t) if t.is_ascii() => subseq_mask(t),
             _ => 0,
         };
         {
-            // Built into a reused buffer: this used to `format!` a fresh
-            // `String` for every object on every keystroke.
             let mut hay = self.hay_buf.borrow_mut();
             self.write_fuzzy_hay(o, &mut hay);
             if subseq_mask(&hay) & pat_mask == pat_mask && self.pattern_matches(pat, &hay) {
@@ -219,7 +190,6 @@ impl App {
             }
         }
         let entry = self.cell_entry(key, o, cells, now);
-        // No cell can contain every pattern character, so none can match.
         if entry.row_mask & pat_mask != pat_mask {
             return false;
         }
@@ -230,7 +200,6 @@ impl App {
             .any(|(c, &m)| m & pat_mask == pat_mask && self.pattern_matches(pat, c))
     }
 
-    /// One pattern against one string, with no prefiltering.
     fn pattern_matches(&self, pat: &crate::filter::Pattern, text: &str) -> bool {
         use crate::filter::Pattern;
         match pat {
@@ -240,13 +209,6 @@ impl App {
         }
     }
 
-    /// The cached cells for `key`, rendering them if absent or stale.
-    ///
-    /// Every object of every rebuild reaches this, so the hit path does no
-    /// work beyond one lookup: the revision is compared borrowed rather than
-    /// cloned, and `entry` hashes the key once instead of probing before and
-    /// after the staleness check. Cloning the `Rc<str>` key to hold that
-    /// entry is a refcount bump, not a copy of the key text.
     fn cell_entry<'c>(
         &self,
         key: &RowKey,
@@ -271,7 +233,6 @@ impl App {
         let (mut rendered, status_idx, helm_updated) =
             self.spec
                 .cells_with_helm_time(o, now, self.server_table.cells(o));
-        // Whether a revision is the one in effect depends on its siblings.
         if self.kind_plural == crate::rollout::VIEW
             && let Some(cell) = status_idx.and_then(|i| rendered.get_mut(i))
         {
@@ -298,10 +259,6 @@ impl App {
         }
     }
 
-    /// What text terms match against first: "namespace name". Helm rows are backed
-    /// by the storage Secret, whose own name (`sh.helm.release.v1.<release>.
-    /// v<n>`) isn't what a user typing a filter means — match the release
-    /// name instead.
     fn write_fuzzy_hay(&self, o: &DynamicObject, out: &mut String) {
         let name = if matches!(self.kind_plural.as_str(), "helm" | "helmhistory") {
             crate::helm::release_name(o).unwrap_or_default()
@@ -314,10 +271,6 @@ impl App {
         out.push_str(name);
     }
 
-    /// Evaluate one typed column comparison against an object. `cpu`/`mem`
-    /// read the live metrics snapshot, `age` the creation timestamp; any
-    /// other key names a displayed column (numeric values compare by the
-    /// cell's leading number, text case-insensitively).
     fn eval_cmp(
         &self,
         o: &DynamicObject,
@@ -384,9 +337,6 @@ impl App {
                 let cell = self.column_cell(o, key, &cmp.key, cells, now)?;
                 crate::filter::cell_number(&cell)?.total_cmp(want)
             }
-            // `want` was folded once at parse time. ASCII cells compare through
-            // an allocation-free byte iterator; non-ASCII cells use
-            // whole-string lowercasing for context-sensitive Unicode mappings.
             CmpValue::Str(want) => {
                 let cell = self.column_cell(o, key, &cmp.key, cells, now)?;
                 crate::filter::cmp_folded_lower(&cell, want)
@@ -404,11 +354,6 @@ impl App {
         self.metrics.get(metric_key).copied()
     }
 
-    /// The displayed cell a comparison key names (case-insensitive column
-    /// header), plus NAMESPACE and a `/status/phase` fallback for kinds
-    /// without a STATUS column. Runs per object per rebuild whenever a
-    /// structured filter is active, so the object-borrowing keys are matched
-    /// before anything renders and the rest read through the row cache.
     fn column_cell<'c>(
         &self,
         o: &'c DynamicObject,
@@ -417,14 +362,9 @@ impl App {
         cells: &'c mut crate::store::FastMap<RowKey, CellCacheEntry>,
         now: i64,
     ) -> Option<Cow<'c, str>> {
-        // One match, not a chain of comparisons: these keys borrow straight
-        // from the object and never render a cell, and this runs per object
-        // per rebuild.
         if matches!(key, "namespace" | "ns") {
             return Some(o.metadata.namespace.as_deref().unwrap_or("").into());
         }
-        // A configured column with a dotted header, such as `STATUS.PHASE`,
-        // wins over the raw field so its paths and default apply.
         let header = self.spec.header_index(key);
         if header.is_none() {
             match key {
@@ -453,19 +393,9 @@ impl App {
             if let Some(value) = self.live_cell(o, i) {
                 return Some(Cow::Owned(value));
             }
-            // Time-derived cells (AGE, a running Job's DURATION, a CronJob's
-            // LAST-SCHEDULE, user `time` columns) drift without a new
-            // resourceVersion, so the row cache cannot answer for them.
             if let Some(cell) = self.spec.volatile(o, &self.kind_plural, i, now) {
                 return Some(Cow::Owned(cell));
             }
-            // Through the cell cache, not `cell_at`: one curated cell can cost
-            // a full `containerStatuses` walk and three `String`s (READY,
-            // STATUS and RESTARTS share one summary), and `cell_at` pays that
-            // again for every object on every keystroke. The cached row is
-            // keyed by resourceVersion, so the rows the watch did not touch
-            // are already rendered — and rendering the whole row on a miss
-            // costs one summary, the same walk the single cell needed.
             return Some(Cow::Borrowed(
                 self.cell_entry(row, o, cells, now).cells.get(i)?.as_str(),
             ));
@@ -477,8 +407,6 @@ impl App {
         None
     }
 
-    /// Whether the running watch is scoped by `-l`/`-f` selectors from the
-    /// filter — i.e. the active filter is (partly) server-side.
     pub fn filter_server_side(&self) -> bool {
         self.applied_filter_labels.is_some() || self.applied_filter_fields.is_some()
     }
@@ -497,35 +425,20 @@ impl App {
         }
     }
 
-    /// Parse error of the current filter input, if any.
     pub fn filter_error(&self) -> Option<String> {
         self.parsed_filter().error().map(str::to_string)
     }
 
-    /// True when the filter's `-l`/`-f` selectors differ from what the watch
-    /// was started with — ⏎ in the filter prompt applies them server-side.
     pub fn filter_selectors_pending(&self) -> bool {
         let parsed = self.parsed_filter();
         parsed.labels() != self.applied_filter_labels.as_deref()
             || parsed.fields() != self.applied_filter_fields.as_deref()
     }
 
-    /// Whether the active row filter has a positive text term whose matches
-    /// the table can highlight.
     pub fn filter_highlights(&self) -> bool {
         !self.filter.is_empty() && self.parsed_filter().highlight_pattern().is_some()
     }
 
-    /// Char indices in `text` (a NAME, NAMESPACE or other displayed cell)
-    /// that matched the active row filter's text pattern, for highlighting
-    /// them in the table. `None` when there's no active filter or no positive
-    /// text term (every visible row already passed the filter pass, so this
-    /// is purely a rendering aid, not a second filter decision).
-    ///
-    /// Memoized per text for the current filter: the renderer asks this for
-    /// every visible cell on every redraw, and re-running the matcher to get
-    /// an answer that cannot have changed is the single most expensive thing
-    /// a filtered frame used to do.
     pub fn filter_match_indices(&self, text: &str) -> Option<Rc<[usize]>> {
         if self.filter.is_empty() {
             return None;
@@ -550,17 +463,12 @@ impl App {
         idx
     }
 
-    /// Where `pat` matched in `name`, as char positions. A literal or a regex
-    /// matches one contiguous run, so both report the span they landed on;
-    /// only fuzzy scatters its positions.
     fn match_positions(&self, pat: &crate::filter::Pattern, name: &str) -> Option<Vec<usize>> {
         use crate::filter::Pattern;
         match pat {
             Pattern::Fuzzy(needle) => self.matcher.indices(name, needle),
             Pattern::Literal(lit) => lit.match_span(name).map(Iterator::collect),
             Pattern::Regex(re) => re.find(name).map(|m| {
-                // Byte offsets from the regex, char positions for the cell
-                // renderer, which walks `name.chars()`.
                 let start = name[..m.start()].chars().count();
                 (start..start + m.as_str().chars().count()).collect()
             }),
@@ -578,9 +486,6 @@ impl App {
         let sort_header = self
             .sort_column
             .and_then(|i| headers.get(i).map(String::as_str));
-        // AGE and other time-dependent sort keys move without a new
-        // resourceVersion, so they can never be cached and the cache must
-        // rebuild once per second even without a watch event.
         let time_dependent_sort =
             sort_header.is_some_and(|h| self.spec.is_time_sort(h, &self.kind_plural));
         cache.time_sensitive =
@@ -588,19 +493,9 @@ impl App {
         cache.filter_second = now;
         cache.rows_rev = cache.rows_rev.wrapping_add(1);
 
-        // CPU/MEM (and the node capacity percentages and pod counts) sort by
-        // live poll snapshots, which move without a new resourceVersion, so
-        // those keys can never be cached.
-        // Rollout history STATUS depends on the other revisions, not on the
-        // row's own resourceVersion.
         let volatile_sort = sort_header.is_some_and(|h| self.spec.metric(h).is_some())
             || time_dependent_sort
             || self.kind_plural == crate::rollout::VIEW;
-        // The aggregated Helm release list (`helm list` semantics) shows only
-        // the latest revision per release; `helmhistory` (one release's full
-        // history) shows every revision, so it skips this.
-        // Recomputed only when the store actually moved: a rebuild staled by a
-        // filter keystroke or a sort toggle reuses the previous dedup.
         if self.kind_plural == "helm" {
             let version = self.store.version();
             if cache
@@ -613,14 +508,6 @@ impl App {
         } else if cache.helm_latest.is_some() {
             cache.helm_latest = None;
         }
-        // Parsed once, not once per object: the filter check used to re-borrow
-        // the filter cache and re-compare the raw filter string for every row.
-        // One clock reading for the whole rebuild. Every AGE cell, DURATION
-        // cell and `age >` comparison in this pass is measured against the
-        // same instant, so a rebuild that crosses a second boundary cannot
-        // sort two rows against two different "now"s.
-        // Disjoint field borrows so the filter can warm the cell cache while
-        // the sort-key cache is also held.
         let RowsCache {
             cells,
             sort_keys,
@@ -629,7 +516,6 @@ impl App {
         } = &mut *cache;
         let helm_latest = helm_latest.as_ref().map(|(_, keys)| keys);
 
-        // (primary sort key, (ns, name) tiebreak, store key)
         let empty_sort: Rc<str> = Rc::from("");
         let mut entries: Vec<(SortKey, (&str, &str), &RowKey)> =
             Vec::with_capacity(self.store.len());
@@ -645,11 +531,6 @@ impl App {
             if !self.matches_filter_cached(o, k, &parsed, cells, now) {
                 continue;
             }
-            // One watch event marks the whole ordering dirty, so the
-            // rebuild touches every object — computed sort keys are
-            // cached per resourceVersion so the N-1 unchanged rows reuse
-            // theirs instead of re-extracting (and, for helm, re-gunzipping)
-            // their cells.
             let primary = match sort_header {
                 None => SortKey::Text(empty_sort.clone()),
                 Some(h) if volatile_sort => self.column_sort_key(o, h, now),
@@ -681,16 +562,11 @@ impl App {
             entries.push((primary, tie, k));
         }
         let desc = self.sort_desc && sort_header.is_some();
-        // Unstable: the `(namespace, name, key)` fallback below is a total
-        // order, so stability buys nothing here — and a stable sort allocates
-        // an n/2 scratch buffer on every rebuild. The key only breaks ties in
-        // the workloads view, where several kinds share a namespace/name.
         entries.sort_unstable_by(|a, b| {
             let mut ord = a.0.cmp_to(&b.0);
             if desc {
                 ord = ord.reverse();
             }
-            // Ties always fall back to namespace/name ascending.
             ord.then_with(|| {
                 natural_cmp(a.1.0, b.1.0)
                     .then_with(|| natural_cmp(a.1.1, b.1.1))
@@ -700,20 +576,6 @@ impl App {
         cache.keys = entries.into_iter().map(|(_, _, k)| k.clone()).collect();
         cache.dirty = false;
 
-        // `cells`/`sort_keys` are otherwise only ever cleared wholesale by
-        // `clear_rows_cache` on a view change — bound their growth once they
-        // have drifted well past what the current view needs (stale entries
-        // for rows removed one-by-one mid-view, rather than by a view
-        // switch). The bound is the *store* size, not the visible row count:
-        // the filter path warms a cell entry for every object it tests,
-        // including the ones it rejects, so a narrow filter legitimately
-        // leaves far more cells than keys. Bounding against `keys` there
-        // evicted the whole cache on every rebuild and re-rendered every
-        // row's cells on the next one.
-        //
-        // The two maps are filled by different paths — cells by the filter,
-        // sort keys by the sort — so they are checked independently rather
-        // than one standing in for the other.
         let bound = self.store.len().saturating_mul(2).max(64);
         if cache.cells.len() > bound {
             cache
@@ -725,13 +587,6 @@ impl App {
                 .sort_keys
                 .retain(|k, _| self.store.get(k.as_ref()).is_some());
         }
-        // Emptying a map does not hand its table back, and `invalidate_row`
-        // already drops a deleted row's entries one at a time — so after a
-        // 20k-pod namespace is left for one holding 50, length says nothing
-        // and only capacity still shows the 20k-slot allocation. Shrink only
-        // when the table dwarfs the view (4x), and shrink to `bound` rather
-        // than to fit, so the next rebuild does not trip the same check and
-        // rehash again.
         if cache.cells.capacity() > bound.saturating_mul(4) {
             cache.cells.shrink_to(bound);
         }
@@ -740,9 +595,6 @@ impl App {
         }
     }
 
-    /// Store keys of the highest-revision secret per (namespace, release) —
-    /// label-based (no gunzip/decode needed), used to dedup the aggregated
-    /// Helm release list down to one row per release, like `helm list`.
     fn helm_latest_revision_keys(&self) -> crate::store::FastSet<RowKey> {
         let mut latest: crate::store::FastMap<(String, String), (i64, RowKey)> =
             crate::store::FastMap::default();
@@ -761,16 +613,11 @@ impl App {
         latest.into_values().map(|(_, k)| k).collect()
     }
 
-    /// Display-ordered, filtered row count, backed by the same cache as
-    /// [`rows`]. Use this when only the count is needed so a frame doesn't
-    /// rebuild a temporary `Vec<&DynamicObject>` just to call `len()`.
     pub fn row_count(&self) -> usize {
         self.ensure_rows_cache();
         self.rows_cache.borrow().keys.len()
     }
 
-    /// Display-ordered, filtered rows. Backed by a cache that only recomputes
-    /// the sort + fuzzy filter when the store, filter, or sort changes.
     pub fn rows(&self) -> Vec<&DynamicObject> {
         self.ensure_rows_cache();
         self.rows_cache
@@ -781,9 +628,6 @@ impl App {
             .collect()
     }
 
-    /// The rows for one viewport: `n` display-ordered rows starting at
-    /// `offset`. What the table renderer wants per frame — it must not pay
-    /// for materializing every off-screen row just to draw one screenful.
     pub fn rows_window(&self, offset: usize, n: usize) -> Vec<&DynamicObject> {
         self.ensure_rows_cache();
         self.rows_cache
@@ -796,9 +640,6 @@ impl App {
             .collect()
     }
 
-    /// Measure column widths lazily over the visible viewport, retaining an
-    /// incremental high-watermark while the schema and filter stay unchanged so
-    /// a watch event never scans the entire store.
     pub(crate) fn table_column_widths(&self) -> Vec<u16> {
         let offset = self.table_state.offset();
         let window = if self.table_page_rows > 0 {
@@ -846,6 +687,7 @@ impl App {
             && self.owner.is_none()
             && self.kind_plural != "helm";
 
+        const MIN_VOLATILE_TIME_WIDTH: u16 = 7;
         let measure_row = |key: &RowKey,
                            obj: &DynamicObject,
                            cells: &mut crate::store::FastMap<RowKey, CellCacheEntry>,
@@ -859,8 +701,7 @@ impl App {
                     self.spec
                         .volatile_cached(obj, &self.kind_plural, i, now, entry.helm_updated)
                 {
-                    // Reserve space for elapsed times as the clock advances.
-                    width(&value).max(7)
+                    width(&value).max(MIN_VOLATILE_TIME_WIDTH)
                 } else {
                     width(cell)
                 };
@@ -870,8 +711,6 @@ impl App {
             }
         };
 
-        // Incremental O(k) path for single/small watch updates on a previously
-        // full-scanned table: widen from the updated rows without rescanning.
         let prev_full_scan =
             same_layout && cache.column_widths.as_ref().is_some_and(|w| w.full_scan);
         if prev_full_scan
@@ -951,9 +790,6 @@ impl App {
     pub(crate) fn ensure_table_cell_cache_at(&self, rows: &[&DynamicObject], now: i64) {
         let mut cache = self.rows_cache.borrow_mut();
         for obj in rows {
-            // Shares `cell_entry` with the filter pass, so a row rendered for
-            // filtering is already warm for the renderer (and vice versa) and
-            // there is one place that decides what "stale" means.
             let key = self.key_of(obj);
             let key = self
                 .store
@@ -970,13 +806,6 @@ impl App {
         }
     }
 
-    /// The headers as displayed: the active view spec's columns, with
-    /// NAMESPACE prepended when listing across namespaces and CPU/MEM appended
-    /// for pods/nodes. Kept in one place so sorting and rendering agree on the
-    /// column layout.
-    /// Memoized against the view spec and the column toggles: this is asked
-    /// for from a dozen places, several times per frame, and each answer used
-    /// to be a freshly built list of owned header strings.
     pub fn display_headers(&self) -> Rc<[String]> {
         let namespace = self.show_namespace_column();
         if let Some(c) = self.header_cache.borrow().as_ref()
@@ -1000,9 +829,6 @@ impl App {
         headers
     }
 
-    /// Nodes get usage as a percentage of `status.allocatable` next to the
-    /// absolute CPU/MEM — "how full is this node" is the number a nodes view
-    /// is opened for.
     pub fn node_capacity_columns(&self) -> bool {
         self.kind_plural == "nodes"
             && self
@@ -1015,10 +841,6 @@ impl App {
         &self.spec
     }
 
-    /// The coloring thresholds in effect for the current view: the current
-    /// kind's per-resource overrides layered over the global defaults, or the
-    /// bare defaults when the kind is unknown (synthetic helm views, an
-    /// unconnected cluster).
     pub(crate) fn resolved_thresholds(&self) -> crate::thresholds::Thresholds {
         match self.kind.as_ref() {
             Some(k) => self.thresholds.resolve(&k.ar),
@@ -1026,11 +848,6 @@ impl App {
         }
     }
 
-    /// Rebuild the active column layout from the current kind, user views,
-    /// printer-column fallback, and wide mode. An active sort stays pinned to
-    /// its column header as indices change. A selected sort waits while its
-    /// column is hidden and returns when that column is available again.
-    /// Cached cells are laid out for the old spec, so they're always dropped.
     pub(super) fn refresh_view_spec(&mut self) {
         if self.spec_namespace != self.namespace && self.sort_origin == SortOrigin::Configured {
             self.reset_sort();
@@ -1080,8 +897,6 @@ impl App {
         self.col_scroll_max = 0;
     }
 
-    /// The column layout for the current kind, user views, printer-column
-    /// fallback, and server table, with or without the wide-only columns.
     fn build_view_spec(&self, wide: bool) -> crate::columns::ViewSpec {
         let group = self.kind.as_ref().map_or("", |kind| kind.ar.group.as_str());
         if self.server_table_eligible() && !self.server_table.columns.is_empty() {
@@ -1105,10 +920,6 @@ impl App {
         )
     }
 
-    /// A warning for each pinned header the active view does not have, in
-    /// wide mode or out of it. NAMESPACE is always accepted. While the CRD
-    /// printer columns or the server table's columns are still loading, the
-    /// headers are not known yet.
     fn pin_warnings(&self) -> Vec<String> {
         let Some(pin) = &self.pinned_columns else {
             return Vec::new();
@@ -1148,8 +959,6 @@ impl App {
             .collect()
     }
 
-    /// The active view's `pin`: headers that render first and stay fixed
-    /// during horizontal scrolling. `None` when the view does not set one.
     pub(crate) fn pinned_headers(&self) -> Option<&[String]> {
         self.pinned_columns.as_deref()
     }
@@ -1159,14 +968,8 @@ impl App {
         (!self.all_namespaces() && !self.namespace_is_pattern()).then_some(self.namespace.as_str())
     }
 
-    /// The user-configured view matching the current kind, if any. Synthetic
-    /// views (helm/helmhistory) are backed by an unrelated kind (`secrets`),
-    /// so they never match.
     pub(super) fn active_user_view(&self) -> Option<&crate::views::View> {
-        let kind = self.kind.as_ref()?;
-        if kind.ar.plural.to_lowercase() != self.kind_plural {
-            return None;
-        }
+        let kind = self.native_kind()?;
         crate::views::lookup_layout(
             &self.user_views,
             &kind.ar,
@@ -1175,8 +978,6 @@ impl App {
         )
     }
 
-    /// Apply a view's configured initial sort, unless a sort is already
-    /// active (a refresh must not clobber the user's choice).
     pub(super) fn apply_view_sort(&mut self) {
         if self.sort_column.is_some()
             || matches!(
@@ -1207,19 +1008,15 @@ impl App {
         }
     }
 
-    /// Toggle wide mode (`w`): show/hide wide-only columns.
     pub(super) fn toggle_wide(&mut self) {
         self.wide = !self.wide;
         self.refresh_view_spec();
-        // A remembered sort on a wide-only column comes back the moment its
-        // column does.
         self.apply_remembered_sort();
         self.apply_view_sort();
         self.flash = format!("wide columns: {}", if self.wide { "on" } else { "off" });
         self.flash_err = false;
     }
 
-    /// Move the table by five terminal cells. Keep the fixed columns in place.
     pub(super) fn scroll_columns(&mut self, delta: isize) {
         self.col_offset = self
             .col_offset
@@ -1242,7 +1039,6 @@ impl App {
                 .is_some_and(|kind| kind.ar.group.is_empty())
     }
 
-    /// Latest (cpu_millicores, mem_bytes) for an object from the metrics map.
     pub(crate) fn metrics_for(&self, o: &DynamicObject) -> Option<(i64, i64)> {
         let name = o.metadata.name.clone().unwrap_or_default();
         let key = if self.kind_plural == "pods" {
@@ -1273,8 +1069,6 @@ impl App {
         Some(metric.format(self.metric_value(obj, metric)))
     }
 
-    /// Latest load for a node from the pods poll; `None` before the first
-    /// successful list (renders "-", distinct from a genuinely empty node).
     pub fn node_load_for(&self, o: &DynamicObject) -> Option<&crate::columns::NodeLoad> {
         let name = o.metadata.name.as_deref().unwrap_or_default();
         self.node_loads
@@ -1286,7 +1080,6 @@ impl App {
         self.node_load_for(o).map(|l| l.pods)
     }
 
-    /// The PODS cell for a node as displayed.
     pub fn node_pods_cell(&self, o: &DynamicObject) -> String {
         match self.node_pods_for(o) {
             Some(n) => n.to_string(),
@@ -1294,7 +1087,6 @@ impl App {
         }
     }
 
-    /// Comparable value of `header`'s cell for object `o`.
     pub(super) fn column_sort_key(&self, o: &DynamicObject, header: &str, now: i64) -> SortKey {
         if let Some(metric) = self.spec.metric(header) {
             return SortKey::Num(
@@ -1308,9 +1100,6 @@ impl App {
             .header_index(header)
             .and_then(|i| self.spec.canonical_header(i))
             .unwrap_or(header);
-        // User/printer columns sort by their declared type (quantity, number,
-        // time…), and win over the curated special cases so an overlay that
-        // redefines a header sorts by its own values.
         if self.spec.is_user_column(header)
             && let Some(v) =
                 self.spec
@@ -1327,32 +1116,17 @@ impl App {
                     .to_lowercase()
                     .into(),
             ),
-            // Unknown timestamps sort last (oldest-unknown) in ascending order.
             "AGE" => SortKey::Num(crate::columns::age_secs(o, now).unwrap_or(i64::MAX) as f64),
-            // Humanized time cells ("5d23h") must sort by the underlying
-            // timestamp, never the rendered string. Negated epoch seconds so
-            // ascending = most recent first, matching AGE; unknowns last.
-            "LAST-SEEN" if self.kind_plural == "events" => SortKey::Num(
-                crate::columns::event_last_seen_secs(o)
-                    .map(|s| -(s as f64))
-                    .unwrap_or(f64::INFINITY),
-            ),
-            "UPDATED" => SortKey::Num(
-                crate::helm::decode_summary(o)
-                    .and_then(|r| r.last_deployed_secs)
-                    .map(|s| -(s as f64))
-                    .unwrap_or(f64::INFINITY),
-            ),
-            "LAST-SCHEDULE" => SortKey::Num(
-                crate::columns::last_schedule_secs(o)
-                    .map(|s| -(s as f64))
-                    .unwrap_or(f64::INFINITY),
-            ),
+            "LAST-SEEN" if self.kind_plural == "events" => {
+                recency_sort_key(crate::columns::event_last_seen_secs(o))
+            }
+            "UPDATED" => {
+                recency_sort_key(crate::helm::decode_summary(o).and_then(|r| r.last_deployed_secs))
+            }
+            "LAST-SCHEDULE" => recency_sort_key(crate::columns::last_schedule_secs(o)),
             "DURATION" if self.kind_plural == "jobs" => {
                 SortKey::Num(crate::columns::job_duration_secs(o, now).unwrap_or(i64::MAX) as f64)
             }
-            // Helm revisions are plain integers; flux REVISION cells (shas,
-            // `main@sha1:…`) stay text.
             "REVISION" if matches!(self.kind_plural.as_str(), "helm" | "helmhistory") => {
                 SortKey::Num(crate::helm::revision(o).unwrap_or(0) as f64)
             }
@@ -1375,11 +1149,6 @@ impl App {
         self.sort_origin = SortOrigin::Unset;
     }
 
-    /// Record the active sort for the current kind (and persist it), so the
-    /// choice survives view switches and restarts. Called after every user
-    /// sort change; with no active sort (the picker's default entry) the
-    /// kind's entry is forgotten instead. View switches call `reset_sort`
-    /// directly and must NOT land here — a switch isn't a sort choice.
     pub(super) fn remember_sort(&mut self) {
         let header = self
             .sort_column
@@ -1412,12 +1181,6 @@ impl App {
         }
     }
 
-    /// Restore the remembered sort for the current kind. It can replace a
-    /// configured default, but an active user or bookmark sort has priority.
-    /// A remembered header missing from the current
-    /// layout is left in memory untouched: CRD printer columns arrive after
-    /// the watch starts (see `Msg::PrinterColumns`, which retries this), and
-    /// a wide-only column simply stays dormant until `w`.
     pub(super) fn apply_remembered_sort(&mut self) {
         if !self.remember_sort
             || matches!(
@@ -1439,7 +1202,6 @@ impl App {
         }
     }
 
-    /// Toggle ascending/descending for the active sort column (k9s `I`).
     pub(super) fn toggle_sort_dir(&mut self) {
         let Some(i) = self.sort_column else {
             self.flash_warn("press S to pick a sort column first");
@@ -1475,7 +1237,6 @@ impl App {
         self.selected_ref().map(|o| self.key_of(o))
     }
 
-    /// Display position of the row with store key `key`, if it is listed.
     pub(super) fn row_index(&self, key: &str) -> Option<usize> {
         self.ensure_rows_cache();
         self.rows_cache
@@ -1485,8 +1246,6 @@ impl App {
             .position(|k| k.as_ref() == key)
     }
 
-    /// The object a filter change should keep selected: one still waiting for
-    /// its watch to list, while the cursor has not moved, else the selection.
     pub(super) fn filter_anchor(&self) -> Option<String> {
         match &self.filter_reselect {
             Some(pending)
@@ -1499,11 +1258,6 @@ impl App {
         }
     }
 
-    /// Re-select `key` after the filter changed which rows are listed, so the
-    /// cursor stays on the same object. Falls back to the first row once that
-    /// object is filtered out. While the watch is still listing, the rows are
-    /// not final, so `finish_filter_reselect` looks `key` up again on sync,
-    /// unless the object is already here and the filter hid it.
     pub(super) fn reselect_after_filter(&mut self, key: Option<String>) {
         self.invalidate_rows();
         let found = key.as_deref().and_then(|key| self.row_index(key));
@@ -1518,9 +1272,6 @@ impl App {
             });
     }
 
-    /// Drop a pending [`Self::reselect_after_filter`] once the watch was
-    /// replaced or the cursor left the row it set. Run after every key and
-    /// click, so moving away and back before the list arrives still counts.
     pub(super) fn drop_moved_filter_reselect(&mut self) {
         if self.filter_reselect.as_ref().is_some_and(|pending| {
             pending.generation != self.generation
@@ -1530,9 +1281,6 @@ impl App {
         }
     }
 
-    /// Apply a pending [`Self::reselect_after_filter`] once its watch has
-    /// listed. Returns whether it still owns the selection: applied now, or
-    /// waiting.
     pub(super) fn finish_filter_reselect(&mut self) -> bool {
         self.drop_moved_filter_reselect();
         if self.filter_reselect.is_none() {
@@ -1548,8 +1296,6 @@ impl App {
         true
     }
 
-    /// Full `(header, value)` pairs for the selected row, in display order.
-    /// Live values replace cached cells. Empty cells are excluded.
     pub fn selected_row_fields(&self) -> Vec<(String, String)> {
         let Some(obj) = self.selected_ref() else {
             return Vec::new();
@@ -1584,7 +1330,6 @@ impl App {
         matches!(self.confirm_action, Some(ConfirmAction::Delete { .. }))
     }
 
-    /// Toggle the mark on the current row (SPACE).
     pub(super) fn toggle_mark(&mut self) {
         let Some(obj) = self.selected_ref() else {
             return;
@@ -1605,8 +1350,6 @@ impl App {
         self.mark_anchor = None;
     }
 
-    /// Mark every visible row from the last SPACE mark to the cursor (ctrl-space).
-    /// Without a marked anchor in the current rows, only the cursor row is marked.
     pub(super) fn mark_range(&mut self) {
         let keys: Vec<String> = self.rows().iter().map(|obj| self.key_of(obj)).collect();
         let Some(current) = self
@@ -1627,9 +1370,6 @@ impl App {
         }
     }
 
-    /// `(name, ns)` for every row a bulk action applies to: the marked set
-    /// (resolved against the current rows, so stale/hidden keys are dropped) if
-    /// any are marked, otherwise the single current selection.
     pub(super) fn action_targets(&self) -> Vec<(String, String)> {
         let to_pair = |o: &DynamicObject| {
             (
@@ -1647,10 +1387,6 @@ impl App {
             .collect()
     }
 
-    /// Same as [`Self::action_targets`], but resolves each Helm storage
-    /// `Secret` to its release name via label instead of the raw
-    /// `sh.helm.release.v1.<release>.v<n>` secret name — `helm`/
-    /// `helmhistory` rows only.
     pub(super) fn helm_action_targets(&self) -> Vec<(String, String)> {
         let to_pair = |o: &DynamicObject| {
             (
@@ -1687,7 +1423,6 @@ impl App {
             return;
         }
         let current = self.table_state.selected().unwrap_or(0).min(rows.len() - 1);
-        // A changed row order ends the old range before another row is marked.
         if self
             .range_selection
             .as_ref()
@@ -1711,16 +1446,16 @@ impl App {
     }
 
     pub(super) fn move_selection(&mut self, delta: i32) {
-        let len = self.row_count() as i32;
-        if len == 0 {
+        let Some(last) = self.row_count().checked_sub(1) else {
             return;
+        };
+        let next = match self.table_state.selected() {
+            Some(cur) => cur.saturating_add_signed(delta as isize),
+            None if delta > 0 => (delta as usize) - 1,
+            None => 0,
         }
-        // No current selection means "before the first row", not "already on
-        // it" — otherwise pressing Down from an unselected state lands on row
-        // 1, skipping row 0 entirely.
-        let cur = self.table_state.selected().map(|c| c as i32).unwrap_or(-1);
-        let next = (cur + delta).clamp(0, len - 1);
-        self.table_state.select(Some(next as usize));
+        .min(last);
+        self.table_state.select(Some(next));
     }
 
     pub(super) fn move_page(&mut self, pages: i32) {
@@ -1732,6 +1467,10 @@ impl App {
         let half = Action::HalfPageDown.page_size(self.table_page_rows) as i32;
         self.move_selection(pages.saturating_mul(half));
     }
+}
+
+fn recency_sort_key(secs: Option<i64>) -> SortKey {
+    SortKey::Num(secs.map_or(f64::INFINITY, |s| -(s as f64)))
 }
 
 fn pod_has_faults(o: &DynamicObject) -> bool {

@@ -1,18 +1,3 @@
-//! Deterministic "why is this unhealthy?" analysis.
-//!
-//! Given a selected object plus the evidence gathered around it (its owned
-//! pods and recent events), [`explain`] correlates the usual Kubernetes
-//! failure modes — stalled rollouts, unschedulable pods, image-pull errors,
-//! crash loops, OOM kills, and failing probes — into a ranked list of
-//! [`Finding`]s. Every conclusion carries the condition, replica count,
-//! container state, or event that supports it, and no external service or AI
-//! is involved.
-//!
-//! This module is pure: it reads `DynamicObject`s and produces findings, so it
-//! is unit-tested without a cluster. The app layer ([`crate::app`]) gathers the
-//! evidence and renders the findings; [`Finding::target`] lets the view jump
-//! straight to the resource behind a line.
-
 use std::collections::{HashMap, HashSet};
 
 use base64::Engine as _;
@@ -23,25 +8,16 @@ use rustls::pki_types::{CertificateDer, pem::PemObject};
 use serde_json::Value;
 use x509_parser::prelude::{FromDer, X509Certificate};
 
-/// Severity/role of a finding line, driving its color and whether it reads as a
-/// heading, a supporting fact, or a problem.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Level {
-    /// Section heading (`Rollout`, `Blocking objects`, `Recent evidence`).
     Heading,
-    /// Neutral supporting fact.
     Info,
-    /// Everything looks healthy.
     Good,
-    /// A degraded-but-not-fatal signal.
     Warn,
-    /// A fatal signal — the thing that's actually broken.
     Critical,
-    /// A raw event / log line quoted as evidence.
     Evidence,
 }
 
-/// A resource a finding points at, so the view can jump straight to it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
     pub plural: String,
@@ -49,13 +25,11 @@ pub struct Target {
     pub name: String,
 }
 
-/// One line of the explanation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Finding {
     pub indent: u8,
     pub level: Level,
     pub text: String,
-    /// The resource this line is about, when jumping to it makes sense.
     pub target: Option<Target>,
 }
 
@@ -75,110 +49,68 @@ impl Finding {
     }
 }
 
-/// Result of attempting to fetch a specific referenced Kubernetes object.
 #[derive(Debug, Clone)]
 pub enum Lookup<T> {
-    /// Object was fetched and exists.
     Found(T),
-    /// Server confirmed the object does not exist (HTTP 404).
     NotFound,
-    /// Could not verify (RBAC 403, CRD unavailable, network error, or lookup cap).
     Unknown(String),
 }
 
-/// Result of attempting to list related Kubernetes objects.
 #[derive(Debug, Clone)]
 pub enum Listed {
-    /// List succeeded (may be empty).
     Items(Vec<DynamicObject>),
-    /// List failed (RBAC, CRD unavailable, network error) or was not attempted.
     Unavailable(String),
 }
 
-/// Endpoint readiness summary for one Service (derived from EndpointSlices or
-/// core `Endpoints`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EndpointSummary {
-    /// EndpointSlices or Endpoints were read successfully.
     Counts { ready: usize, unready: usize },
-    /// Neither EndpointSlices nor Endpoints could be read.
     Unknown(String),
 }
 
-/// A lookup paired with its resolved plural (when known) for drill-down navigation.
-pub type ResolvedLookup = (Option<String>, Lookup<DynamicObject>);
+#[derive(Debug, Clone)]
+pub struct ResolvedLookup {
+    pub plural: Option<String>,
+    pub lookup: Lookup<DynamicObject>,
+}
 
-/// Map key `(kind, namespace, name)` for referenced External Secrets stores.
-pub type StoreKey = (String, String, String);
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct StoreKey {
+    pub kind: String,
+    pub namespace: String,
+    pub name: String,
+}
 
-/// Additional evidence for networking, scaling, disruption, and CRD explainers.
 #[derive(Debug, Default)]
 pub struct ExtraEvidence {
-    /// Reference time for certificate expiry checks (`None` uses current time).
     pub now: Option<Timestamp>,
-    /// EndpointSlices for a Service (`kubernetes.io/service-name=<name>`).
     pub endpoint_slices: Option<Listed>,
-    /// Fallback core v1 Endpoints object for a Service.
     pub endpoints: Option<Lookup<DynamicObject>>,
-    /// Cluster IngressClasses for an Ingress (`None` when they could not be
-    /// listed).
     pub ingress_classes: Option<Vec<DynamicObject>>,
-    /// Referenced backend Services keyed by `(namespace, name)`.
     pub services: HashMap<(String, String), Lookup<DynamicObject>>,
-    /// Endpoint readiness summaries for referenced Services keyed by
-    /// `(namespace, name)`.
     pub service_endpoints: HashMap<(String, String), EndpointSummary>,
-    /// Referenced Secrets keyed by `(namespace, name)`.
     pub secrets: HashMap<(String, String), Lookup<DynamicObject>>,
-    /// Referenced Gateways keyed by `(namespace, name)` (for HTTPRoute).
     pub gateways: HashMap<(String, String), Lookup<DynamicObject>>,
-    /// Target workload referenced by an HPA's `spec.scaleTargetRef`, paired
-    /// with its resolved plural (if known) for drill-down navigation.
     pub scale_target: Option<ResolvedLookup>,
-    /// Issuer or ClusterIssuer referenced by a cert-manager Certificate, paired
-    /// with its resolved plural (if known) for drill-down navigation.
     pub issuer: Option<ResolvedLookup>,
-    /// Related cert-manager CertificateRequests.
     pub certificate_requests: Option<Listed>,
-    /// Related cert-manager ACME Orders.
     pub orders: Option<Listed>,
-    /// Related cert-manager ACME Challenges.
     pub challenges: Option<Listed>,
-    /// Referenced External Secrets SecretStores / ClusterSecretStores keyed by
-    /// `(kind, namespace, name)` -> `(resolved_plural, Lookup)`.
     pub secret_stores: HashMap<StoreKey, ResolvedLookup>,
 }
 
-/// The evidence gathered for one object.
 pub struct Evidence<'a> {
-    /// Display kind, e.g. `Deployment`.
     pub kind: &'a str,
-    /// Lowercased plural, e.g. `deployments`.
     pub plural: &'a str,
-    /// The object under investigation.
     pub obj: &'a DynamicObject,
-    /// Pods related to the object (a workload's children, or the pod itself).
-    pub pods: &'a [DynamicObject],
-    /// Whether `pods` was listed. A failed list is not evidence that no pod
-    /// exists.
-    pub pods_listed: bool,
-    /// Other objects the analysis reads: the Jobs a CronJob owns.
-    pub related: &'a [DynamicObject],
-    /// Whether `related` was listed.
-    pub related_listed: bool,
-    /// The cluster's StorageClasses, for a PVC. `None` when they could not be
-    /// listed, so a missing class is not mistaken for a deleted one.
+    pub pods: Option<&'a [DynamicObject]>,
+    pub related: Option<&'a [DynamicObject]>,
     pub storage_classes: Option<&'a [DynamicObject]>,
-    /// Recent events regarding the object and its pods.
     pub events: &'a [DynamicObject],
-    /// Whether events came from the `events.k8s.io` schema (`note`/`series`).
     pub events_v1: bool,
-    /// Kind-specific additional evidence for networking, scaling, disruption,
-    /// and CRD explainers.
     pub extra: &'a ExtraEvidence,
 }
 
-/// Produce the ranked explanation for one object.
 pub fn explain(ev: &Evidence) -> Vec<Finding> {
     let name = ev.obj.metadata.name.clone().unwrap_or_default();
     let mut out = Vec::new();
@@ -204,15 +136,12 @@ pub fn explain(ev: &Evidence) -> Vec<Finding> {
     out
 }
 
-// ----- workloads ----------------------------------------------------------
-
 fn explain_workload(ev: &Evidence, name: &str, out: &mut Vec<Finding>) {
     let d = &ev.obj.data;
     let spec_replicas = ptr_i64(d, "/spec/replicas");
     let ready = ptr_i64(d, "/status/readyReplicas").unwrap_or(0);
     let updated = ptr_i64(d, "/status/updatedReplicas").unwrap_or(0);
 
-    // DaemonSets count differently — desired is scheduled onto matching nodes.
     // Omitted spec.replicas defaults to 1 in the Kubernetes API.
     let (desired, ds) = match ev.plural {
         "daemonsets" => (
@@ -253,7 +182,6 @@ fn explain_workload(ev: &Evidence, name: &str, out: &mut Vec<Finding>) {
         headline,
     ));
 
-    // Rollout summary.
     out.push(Finding::new(0, Level::Heading, "Rollout"));
     if ds {
         out.push(Finding::new(
@@ -271,7 +199,6 @@ fn explain_workload(ev: &Evidence, name: &str, out: &mut Vec<Finding>) {
         ));
     }
 
-    // A generation lag means the controller hasn't observed the latest spec.
     if let (Some(g), Some(og)) = (
         ev.obj.metadata.generation,
         ptr_i64(d, "/status/observedGeneration"),
@@ -284,15 +211,12 @@ fn explain_workload(ev: &Evidence, name: &str, out: &mut Vec<Finding>) {
         ));
     }
 
-    // Degraded/stalled conditions with their reasons.
     for cond in conditions(ev.obj) {
         let ty = cstr(cond, "type");
         let status = cstr(cond, "status");
         let reason = cstr(cond, "reason");
         let msg = cstr(cond, "message");
         let bad = match ty {
-            // Available=False, or Progressing=False (stalled) are the two that
-            // signal trouble; ReplicaFailure=True likewise.
             "Available" => status == "False",
             "Progressing" => status == "False",
             "ReplicaFailure" => status == "True",
@@ -309,12 +233,9 @@ fn explain_workload(ev: &Evidence, name: &str, out: &mut Vec<Finding>) {
         }
     }
 
-    // Blocking pods: the children that aren't ready, worst first.
-    push_unready_pods("Blocking objects", ev.pods, None, out);
+    push_unready_pods("Blocking objects", ev.pods.unwrap_or_default(), None, out);
 }
 
-/// List the pods that are not ready, with their problems, under `heading`.
-/// `cap` bounds the list for views that can hold hundreds of pods.
 fn push_unready_pods(
     heading: &str,
     pods: &[DynamicObject],
@@ -348,7 +269,6 @@ fn push_unready_pods(
     }
 }
 
-/// `Pod/name  ready/total  status`, pointing at the pod.
 fn pod_line(pod: &DynamicObject) -> Finding {
     let pname = pod.metadata.name.clone().unwrap_or_default();
     let (rdy, total) = pod_ready_counts(pod);
@@ -374,8 +294,6 @@ fn rollout_level(ready: i64, desired: i64) -> Level {
         Level::Warn
     }
 }
-
-// ----- pods ----------------------------------------------------------------
 
 fn explain_pod(ev: &Evidence, name: &str, out: &mut Vec<Finding>) {
     let pod = ev.obj;
@@ -406,16 +324,12 @@ fn explain_pod(ev: &Evidence, name: &str, out: &mut Vec<Finding>) {
         }
     }
 
-    // Scheduling / node placement.
     if let Some(node) = ptr_str(&pod.data, "/spec/nodeName") {
         out.push(Finding::new(0, Level::Heading, "Placement"));
         out.push(Finding::new(1, Level::Info, format!("node {node}")));
     }
 }
 
-// ----- jobs and cronjobs ---------------------------------------------------
-
-/// How a Job ended or stands: its level and a short description.
 fn job_state(job: &DynamicObject) -> (Level, String) {
     let is_true = |ty: &str| condition(job, ty).filter(|c| cstr(c, "status") == "True");
     if let Some(c) = is_true("Failed").or_else(|| is_true("FailureTarget")) {
@@ -449,6 +363,7 @@ fn explain_job(ev: &Evidence, name: &str, out: &mut Vec<Finding>) {
     // failed pods, so the Job fails when either count reaches it.
     let restarts: i64 = if ptr_str(d, "/spec/template/spec/restartPolicy") == Some("OnFailure") {
         ev.pods
+            .unwrap_or_default()
             .iter()
             .filter(|p| !pod_finished(p))
             .flat_map(|p| {
@@ -512,20 +427,24 @@ fn explain_job(ev: &Evidence, name: &str, out: &mut Vec<Finding>) {
         ));
     }
 
-    push_unready_pods("Failed or unready pods", ev.pods, None, out);
+    push_unready_pods(
+        "Failed or unready pods",
+        ev.pods.unwrap_or_default(),
+        None,
+        out,
+    );
 }
 
 fn explain_cronjob(ev: &Evidence, name: &str, out: &mut Vec<Finding>) {
     let d = &ev.obj.data;
     let suspended = d.pointer("/spec/suspend").and_then(Value::as_bool) == Some(true);
-    let mut jobs: Vec<&DynamicObject> = ev.related.iter().collect();
-    // Newest first.
+    let mut jobs: Vec<&DynamicObject> = ev.related.unwrap_or_default().iter().collect();
     jobs.sort_by_key(|j| std::cmp::Reverse(j.metadata.creation_timestamp.as_ref().map(|t| t.0)));
     let latest = jobs.first().map(|j| (*j, job_state(j)));
 
     let (level, headline) = if suspended {
         (Level::Warn, format!("CronJob/{name} is suspended"))
-    } else if !ev.related_listed {
+    } else if ev.related.is_none() {
         (
             Level::Warn,
             format!("CronJob/{name}: its Jobs could not be listed, so its runs are unknown"),
@@ -612,11 +531,14 @@ fn explain_cronjob(ev: &Evidence, name: &str, out: &mut Vec<Finding>) {
     }
     if let Some((job, _)) = latest {
         let jname = job.metadata.name.as_deref().unwrap_or_default();
-        push_unready_pods(&format!("Pods of Job/{jname}"), ev.pods, None, out);
+        push_unready_pods(
+            &format!("Pods of Job/{jname}"),
+            ev.pods.unwrap_or_default(),
+            None,
+            out,
+        );
     }
 }
-
-// ----- persistent volume claims --------------------------------------------
 
 fn explain_pvc(ev: &Evidence, name: &str, out: &mut Vec<Finding>) {
     let pvc = ev.obj;
@@ -645,8 +567,6 @@ fn explain_pvc(ev: &Evidence, name: &str, out: &mut Vec<Finding>) {
                 ),
             ));
             let requested = ptr_str(d, "/spec/resources/requests/storage");
-            // A volume larger than requested is fine; only a request the
-            // volume has not grown to yet is a pending resize.
             let bytes = |q: &str| crate::views::parse_quantity(q);
             if let Some(requested) = requested
                 && let (Some(want), Some(have)) = (bytes(requested), bytes(capacity))
@@ -690,7 +610,8 @@ fn explain_pvc(ev: &Evidence, name: &str, out: &mut Vec<Finding>) {
         }
     }
 
-    if pvc.metadata.deletion_timestamp.is_some() && !ev.pods.is_empty() {
+    let pods = ev.pods.unwrap_or_default();
+    if pvc.metadata.deletion_timestamp.is_some() && !pods.is_empty() {
         out.push(Finding::new(
             1,
             Level::Warn,
@@ -698,16 +619,14 @@ fn explain_pvc(ev: &Evidence, name: &str, out: &mut Vec<Finding>) {
         ));
     }
 
-    if ev.pods.is_empty() {
+    if pods.is_empty() {
         return;
     }
     out.push(Finding::new(0, Level::Heading, "Used by"));
     let only_one_node = modes.contains(&"ReadWriteOnce")
         && !modes.contains(&"ReadWriteMany")
         && !modes.contains(&"ReadOnlyMany");
-    // Finished pods keep naming the claim but no longer hold the volume.
-    let mut nodes: Vec<&str> = ev
-        .pods
+    let mut nodes: Vec<&str> = pods
         .iter()
         .filter(|p| !pod_finished(p))
         .filter_map(|p| ptr_str(&p.data, "/spec/nodeName"))
@@ -725,7 +644,7 @@ fn explain_pvc(ev: &Evidence, name: &str, out: &mut Vec<Finding>) {
             ),
         ));
     }
-    for pod in ev.pods {
+    for pod in pods {
         let mut line = pod_line(pod);
         if pod_is_ready(pod) {
             line.level = Level::Info;
@@ -739,7 +658,6 @@ fn explain_pvc(ev: &Evidence, name: &str, out: &mut Vec<Finding>) {
     }
 }
 
-/// Why a Pending claim has no volume yet.
 fn explain_pvc_binding(ev: &Evidence, volume: Option<&str>, out: &mut Vec<Finding>) {
     let d = &ev.obj.data;
     if let Some(v) = volume {
@@ -829,15 +747,20 @@ fn explain_pvc_binding(ev: &Evidence, volume: Option<&str>, out: &mut Vec<Findin
     let scheduled = selected_node.is_some()
         || ev
             .pods
+            .unwrap_or_default()
             .iter()
             .any(|p| ptr_str(&p.data, "/spec/nodeName").is_some());
     if mode == "WaitForFirstConsumer" && !scheduled {
-        let text = if !ev.pods_listed {
-            "binding waits for a pod that uses the claim (WaitForFirstConsumer); pods could not be listed to check for one"
-        } else if ev.pods.is_empty() {
-            "binding waits for a pod that uses the claim (WaitForFirstConsumer), and no pod does"
-        } else {
-            "binding waits for the pod that uses it to be scheduled (WaitForFirstConsumer)"
+        let text = match ev.pods {
+            None => {
+                "binding waits for a pod that uses the claim (WaitForFirstConsumer); pods could not be listed to check for one"
+            }
+            Some([]) => {
+                "binding waits for a pod that uses the claim (WaitForFirstConsumer), and no pod does"
+            }
+            Some(_) => {
+                "binding waits for the pod that uses it to be scheduled (WaitForFirstConsumer)"
+            }
         };
         out.push(Finding::new(1, Level::Warn, text));
     } else {
@@ -855,8 +778,6 @@ fn explain_pvc_binding(ev: &Evidence, volume: Option<&str>, out: &mut Vec<Findin
         ));
     }
 }
-
-// ----- nodes ---------------------------------------------------------------
 
 fn explain_node(ev: &Evidence, name: &str, out: &mut Vec<Finding>) {
     let node = ev.obj;
@@ -889,8 +810,6 @@ fn explain_node(ev: &Evidence, name: &str, out: &mut Vec<Finding>) {
         )),
     }
 
-    // Pressure conditions report a problem when True, others when False.
-    // Unknown is a warning either way.
     for cond in conditions(node) {
         let ty = cstr(cond, "type");
         if ty == "Ready" {
@@ -925,7 +844,6 @@ fn explain_node(ev: &Evidence, name: &str, out: &mut Vec<Finding>) {
     }
     for taint in taints {
         let key = cstr(taint, "key");
-        // The cordon taint repeats the line above.
         if cordoned && key == "node.kubernetes.io/unschedulable" {
             continue;
         }
@@ -936,7 +854,6 @@ fn explain_node(ev: &Evidence, name: &str, out: &mut Vec<Finding>) {
         } else {
             format!("taint {key}={value}:{effect}")
         };
-        // Taints the node controller sets mirror a problem with the node.
         let level = if key.starts_with("node.kubernetes.io/") && effect != "PreferNoSchedule" {
             Level::Warn
         } else {
@@ -945,11 +862,11 @@ fn explain_node(ev: &Evidence, name: &str, out: &mut Vec<Finding>) {
         out.push(Finding::new(1, level, text));
     }
 
-    let running = ev.pods.iter().filter(|p| !pod_finished(p)).count();
-    if let Some(allocatable) = ptr_str(d, "/status/allocatable/pods")
-        .and_then(|p| p.parse::<usize>().ok())
-        .filter(|_| ev.pods_listed)
-    {
+    if let (Some(pods), Some(allocatable)) = (
+        ev.pods,
+        ptr_str(d, "/status/allocatable/pods").and_then(|p| p.parse::<usize>().ok()),
+    ) {
+        let running = pods.iter().filter(|p| !pod_finished(p)).count();
         out.push(Finding::new(0, Level::Heading, "Capacity"));
         out.push(Finding::new(
             1,
@@ -968,14 +885,13 @@ fn explain_node(ev: &Evidence, name: &str, out: &mut Vec<Finding>) {
 
     let unhealthy: Vec<DynamicObject> = ev
         .pods
+        .unwrap_or_default()
         .iter()
         .filter(|p| ptr_str(&p.data, "/status/phase") != Some("Succeeded"))
         .cloned()
         .collect();
     push_unready_pods("Unhealthy pods on this node", &unhealthy, Some(10), out);
 }
-
-// ----- shared reference extractors & endpoint/TLS helpers -----------------
 
 const MAX_TLS_CERT_B64_BYTES: usize = 256 * 1024;
 const CERT_EXPIRY_WARN_SECS: i64 = 7 * 24 * 60 * 60;
@@ -984,7 +900,6 @@ const MAX_CRS_SHOWN: usize = 3;
 const MAX_ORDERS_SHOWN: usize = 5;
 const MAX_CHALLENGES_SHOWN: usize = 10;
 
-/// One backend Service referenced by an Ingress rule or defaultBackend.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct IngressBackendRef {
     pub service_name: String,
@@ -992,7 +907,6 @@ pub(crate) struct IngressBackendRef {
     pub port_name: Option<String>,
 }
 
-/// One parent reference on a Gateway API HTTPRoute.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HttpRouteParentRef {
     pub group: String,
@@ -1002,7 +916,6 @@ pub(crate) struct HttpRouteParentRef {
     pub section_name: Option<String>,
 }
 
-/// One backend reference on a Gateway API HTTPRoute rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HttpRouteBackendRef {
     pub group: String,
@@ -1012,7 +925,6 @@ pub(crate) struct HttpRouteBackendRef {
     pub port: Option<i64>,
 }
 
-/// Target workload referenced by a HorizontalPodAutoscaler.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ScaleTargetRef {
     pub api_version: String,
@@ -1021,7 +933,6 @@ pub(crate) struct ScaleTargetRef {
     pub name: String,
 }
 
-/// Issuer referenced by a cert-manager Certificate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct IssuerRef {
     pub group: String,
@@ -1029,7 +940,6 @@ pub(crate) struct IssuerRef {
     pub name: String,
 }
 
-/// SecretStore or ClusterSecretStore referenced by an ExternalSecret.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SecretStoreRef {
     pub kind: String,
@@ -1369,8 +1279,6 @@ fn count_endpoints_v1(ep: &DynamicObject) -> (usize, usize) {
     (ready_addrs.len(), unready_addrs.len())
 }
 
-/// Summarize endpoint readiness from EndpointSlices (preferred) and core v1
-/// Endpoints (fallback), preserving RBAC / read failures honestly.
 pub(crate) fn summarize_endpoints(
     slices: Option<&Listed>,
     endpoints: Option<&Lookup<DynamicObject>>,
@@ -1753,8 +1661,6 @@ fn check_backend_service(
     }
 }
 
-// ----- services ------------------------------------------------------------
-
 fn explain_service(ev: &Evidence, name: &str, out: &mut Vec<Finding>) {
     let d = &ev.obj.data;
     let svc_type = ptr_str(d, "/spec/type").unwrap_or("ClusterIP");
@@ -1812,7 +1718,6 @@ fn explain_service(ev: &Evidence, name: &str, out: &mut Vec<Finding>) {
         }
     }
 
-    // Selector vs matching pods.
     let selector_pairs: Vec<(String, String)> = d
         .pointer("/spec/selector")
         .and_then(Value::as_object)
@@ -1838,39 +1743,42 @@ fn explain_service(ev: &Evidence, name: &str, out: &mut Vec<Finding>) {
             .map(|(k, v)| format!("{k}={v}"))
             .collect::<Vec<_>>()
             .join(",");
-        if !ev.pods_listed {
-            body.push(Finding::new(
-                1,
-                Level::Warn,
-                format!("matching pods for selector {sel_text} could not be listed"),
-            ));
-        } else if ev.pods.is_empty() {
-            body.push(Finding::new(
-                1,
-                Level::Critical,
-                format!("selector {sel_text} matches 0 pods"),
-            ));
-        } else {
-            let ready_pods = ev.pods.iter().filter(|p| pod_is_ready(p)).count();
-            let lvl = if ready_pods == 0 {
-                Level::Critical
-            } else if ready_pods < ev.pods.len() {
-                Level::Warn
-            } else {
-                Level::Info
-            };
-            body.push(Finding::new(
-                1,
-                lvl,
-                format!(
-                    "selector {sel_text} matches {} pods ({ready_pods} ready)",
-                    ev.pods.len()
-                ),
-            ));
+        match ev.pods {
+            None => {
+                body.push(Finding::new(
+                    1,
+                    Level::Warn,
+                    format!("matching pods for selector {sel_text} could not be listed"),
+                ));
+            }
+            Some([]) => {
+                body.push(Finding::new(
+                    1,
+                    Level::Critical,
+                    format!("selector {sel_text} matches 0 pods"),
+                ));
+            }
+            Some(pods) => {
+                let ready_pods = pods.iter().filter(|p| pod_is_ready(p)).count();
+                let lvl = if ready_pods == 0 {
+                    Level::Critical
+                } else if ready_pods < pods.len() {
+                    Level::Warn
+                } else {
+                    Level::Info
+                };
+                body.push(Finding::new(
+                    1,
+                    lvl,
+                    format!(
+                        "selector {sel_text} matches {} pods ({ready_pods} ready)",
+                        pods.len()
+                    ),
+                ));
+            }
         }
     }
 
-    // Endpoints / EndpointSlices summary.
     let ep_summary = summarize_endpoints(
         ev.extra.endpoint_slices.as_ref(),
         ev.extra.endpoints.as_ref(),
@@ -1916,36 +1824,32 @@ fn explain_service(ev: &Evidence, name: &str, out: &mut Vec<Finding>) {
         }
     }
 
-    // targetPort checks against matching pods' declared container ports.
-    if ev.pods_listed && !ev.pods.is_empty() {
-        check_service_target_ports(ev.obj, ev.pods, &mut body);
-    }
-
-    // Drillable pods: unready pods first with container problems; otherwise
-    // matching ready pods so the user can drill straight to them.
-    let unready_count = ev.pods.iter().filter(|p| !pod_is_ready(p)).count();
-    if unready_count > 0 {
-        push_unready_pods(
-            "Unready matching pods",
-            ev.pods,
-            Some(MAX_PODS_SHOWN),
-            &mut body,
-        );
-    } else if ev.pods_listed && !ev.pods.is_empty() {
-        body.push(Finding::new(0, Level::Heading, "Backing pods"));
-        let mut sorted: Vec<&DynamicObject> = ev.pods.iter().collect();
-        sorted.sort_by_key(|p| p.metadata.name.as_deref().unwrap_or_default());
-        for pod in sorted.iter().take(MAX_PODS_SHOWN) {
-            let mut line = pod_line(pod);
-            line.level = Level::Info;
-            body.push(line);
-        }
-        if sorted.len() > MAX_PODS_SHOWN {
-            body.push(Finding::new(
-                1,
-                Level::Info,
-                format!("… and {} more", sorted.len() - MAX_PODS_SHOWN),
-            ));
+    if let Some(pods) = ev.pods.filter(|pods| !pods.is_empty()) {
+        check_service_target_ports(ev.obj, pods, &mut body);
+        let unready_count = pods.iter().filter(|p| !pod_is_ready(p)).count();
+        if unready_count > 0 {
+            push_unready_pods(
+                "Unready matching pods",
+                pods,
+                Some(MAX_PODS_SHOWN),
+                &mut body,
+            );
+        } else {
+            body.push(Finding::new(0, Level::Heading, "Backing pods"));
+            let mut sorted: Vec<&DynamicObject> = pods.iter().collect();
+            sorted.sort_by_key(|p| p.metadata.name.as_deref().unwrap_or_default());
+            for pod in sorted.iter().take(MAX_PODS_SHOWN) {
+                let mut line = pod_line(pod);
+                line.level = Level::Info;
+                body.push(line);
+            }
+            if sorted.len() > MAX_PODS_SHOWN {
+                body.push(Finding::new(
+                    1,
+                    Level::Info,
+                    format!("… and {} more", sorted.len() - MAX_PODS_SHOWN),
+                ));
+            }
         }
     }
 
@@ -2130,15 +2034,12 @@ fn check_service_target_ports(svc: &DynamicObject, pods: &[DynamicObject], out: 
     }
 }
 
-// ----- ingresses -----------------------------------------------------------
-
 fn explain_ingress(ev: &Evidence, name: &str, out: &mut Vec<Finding>) {
     let d = &ev.obj.data;
     let ns = ev.obj.metadata.namespace.as_deref().unwrap_or_default();
     let now = ev.extra.now.unwrap_or_else(Timestamp::now);
     let mut body = Vec::new();
 
-    // Class & load balancer address.
     body.push(Finding::new(0, Level::Heading, "Ingress"));
     let class_name = ptr_str(d, "/spec/ingressClassName")
         .filter(|s| !s.is_empty())
@@ -2241,7 +2142,6 @@ fn explain_ingress(ev: &Evidence, name: &str, out: &mut Vec<Finding>) {
         ));
     }
 
-    // Backend Services.
     let backends = ingress_backend_refs(ev.obj);
     body.push(Finding::new(0, Level::Heading, "Backends"));
     if backends.is_empty() {
@@ -2269,7 +2169,6 @@ fn explain_ingress(ev: &Evidence, name: &str, out: &mut Vec<Finding>) {
         }
     }
 
-    // TLS Secrets.
     let tls_entries = d
         .pointer("/spec/tls")
         .and_then(Value::as_array)
@@ -2334,14 +2233,11 @@ fn explain_ingress(ev: &Evidence, name: &str, out: &mut Vec<Finding>) {
     out.extend(body);
 }
 
-// ----- httproutes ----------------------------------------------------------
-
 fn explain_httproute(ev: &Evidence, name: &str, out: &mut Vec<Finding>) {
     let d = &ev.obj.data;
     let route_ns = ev.obj.metadata.namespace.as_deref().unwrap_or_default();
     let mut body = Vec::new();
 
-    // status.parents[] conditions.
     body.push(Finding::new(0, Level::Heading, "Parents"));
     let spec_parents = httproute_parent_refs(ev.obj);
     let status_parents = d
@@ -2482,7 +2378,6 @@ fn explain_httproute(ev: &Evidence, name: &str, out: &mut Vec<Finding>) {
         }
     }
 
-    // Referenced parent Gateways existence & health.
     let mut seen_gws = HashSet::new();
     for pref in &spec_parents {
         if !pref.kind.eq_ignore_ascii_case("Gateway")
@@ -2567,7 +2462,6 @@ fn explain_httproute(ev: &Evidence, name: &str, out: &mut Vec<Finding>) {
         }
     }
 
-    // BackendRefs.
     let backends = httproute_backend_refs(ev.obj);
     body.push(Finding::new(0, Level::Heading, "Backends"));
     if backends.is_empty() {
@@ -2621,8 +2515,6 @@ fn explain_httproute(ev: &Evidence, name: &str, out: &mut Vec<Finding>) {
     out.push(Finding::new(0, level, headline));
     out.extend(body);
 }
-
-// ----- horizontal pod autoscalers ------------------------------------------
 
 fn fallback_scale_target_plural(kind: &str) -> Option<&'static str> {
     match kind {
@@ -2714,7 +2606,6 @@ fn explain_hpa(ev: &Evidence, name: &str, out: &mut Vec<Finding>) {
         }
     }
 
-    // Target workload.
     body.push(Finding::new(0, Level::Heading, "Target"));
     match hpa_scale_target_ref(ev.obj) {
         None => {
@@ -2729,7 +2620,7 @@ fn explain_hpa(ev: &Evidence, name: &str, out: &mut Vec<Finding>) {
                 .extra
                 .scale_target
                 .as_ref()
-                .and_then(|(p, _)| p.clone())
+                .and_then(|resolved| resolved.plural.clone())
                 .or_else(|| fallback_scale_target_plural(&tref.kind).map(String::from));
             let target = resolved_plural.map(|plural| Target {
                 plural,
@@ -2737,7 +2628,12 @@ fn explain_hpa(ev: &Evidence, name: &str, out: &mut Vec<Finding>) {
                 name: tref.name.clone(),
             });
             let label = format!("{}/{}", tref.kind, tref.name);
-            let mut finding = match ev.extra.scale_target.as_ref().map(|(_, l)| l) {
+            let mut finding = match ev
+                .extra
+                .scale_target
+                .as_ref()
+                .map(|resolved| &resolved.lookup)
+            {
                 Some(Lookup::Found(obj)) => {
                     let t_desired = ptr_i64(&obj.data, "/spec/replicas");
                     let t_ready = ptr_i64(&obj.data, "/status/readyReplicas");
@@ -2782,8 +2678,6 @@ fn explain_hpa(ev: &Evidence, name: &str, out: &mut Vec<Finding>) {
     out.push(Finding::new(0, level, headline));
     out.extend(body);
 }
-
-// ----- pod disruption budgets ----------------------------------------------
 
 fn int_or_string(v: Option<&Value>) -> Option<String> {
     match v {
@@ -2888,19 +2782,22 @@ fn explain_pdb(ev: &Evidence, name: &str, out: &mut Vec<Finding>) {
         }
     }
 
-    if !ev.pods_listed {
-        body.push(Finding::new(
-            1,
-            Level::Warn,
-            "matching pods could not be listed",
-        ));
-    } else {
-        push_unready_pods(
-            "Unhealthy matching pods",
-            ev.pods,
-            Some(MAX_PODS_SHOWN),
-            &mut body,
-        );
+    match ev.pods {
+        None => {
+            body.push(Finding::new(
+                1,
+                Level::Warn,
+                "matching pods could not be listed",
+            ));
+        }
+        Some(pods) => {
+            push_unready_pods(
+                "Unhealthy matching pods",
+                pods,
+                Some(MAX_PODS_SHOWN),
+                &mut body,
+            );
+        }
     }
 
     let level = worst_level(&body);
@@ -2915,8 +2812,6 @@ fn explain_pdb(ev: &Evidence, name: &str, out: &mut Vec<Finding>) {
     out.push(Finding::new(0, level, headline));
     out.extend(body);
 }
-
-// ----- cert-manager certificates -------------------------------------------
 
 fn cert_request_revision(cr: &DynamicObject) -> i64 {
     cr.metadata
@@ -2933,7 +2828,6 @@ fn explain_certificate(ev: &Evidence, name: &str, out: &mut Vec<Finding>) {
     let now = ev.extra.now.unwrap_or_else(Timestamp::now);
     let mut body = Vec::new();
 
-    // Conditions.
     let ready = condition(ev.obj, "Ready");
     let ready_true = ready.is_some_and(|c| cstr(c, "status") == "True");
     if let Some(c) = ready {
@@ -2986,7 +2880,6 @@ fn explain_certificate(ev: &Evidence, name: &str, out: &mut Vec<Finding>) {
         ));
     }
 
-    // Expiry & renewal.
     let not_after = ptr_str(d, "/status/notAfter").filter(|s| !s.is_empty());
     let renewal_time = ptr_str(d, "/status/renewalTime").filter(|s| !s.is_empty());
     let mut expired = false;
@@ -3029,7 +2922,6 @@ fn explain_certificate(ev: &Evidence, name: &str, out: &mut Vec<Finding>) {
         }
     }
 
-    // Target Secret & Issuer references.
     let secret_name = ptr_str(d, "/spec/secretName").filter(|s| !s.is_empty());
     let issuer_ref = cert_issuer_ref(ev.obj);
     if secret_name.is_some() || issuer_ref.is_some() {
@@ -3074,7 +2966,7 @@ fn explain_certificate(ev: &Evidence, name: &str, out: &mut Vec<Finding>) {
             .extra
             .issuer
             .as_ref()
-            .and_then(|(p, _)| p.clone())
+            .and_then(|resolved| resolved.plural.clone())
             .unwrap_or(default_plural);
         let target = Target {
             plural,
@@ -3082,7 +2974,7 @@ fn explain_certificate(ev: &Evidence, name: &str, out: &mut Vec<Finding>) {
             name: iref.name.clone(),
         };
         let label = format!("{}/{}", iref.kind, iref.name);
-        match ev.extra.issuer.as_ref().map(|(_, l)| l) {
+        match ev.extra.issuer.as_ref().map(|resolved| &resolved.lookup) {
             Some(Lookup::Found(issuer)) => match condition(issuer, "Ready") {
                 Some(c) if cstr(c, "status") == "True" => {
                     body.push(
@@ -3130,7 +3022,6 @@ fn explain_certificate(ev: &Evidence, name: &str, out: &mut Vec<Finding>) {
         }
     }
 
-    // Issuance chain: CertificateRequest -> Order -> Challenge.
     let mut chain = Vec::new();
     let cert_uid = ev.obj.metadata.uid.as_deref();
     let mut matched_crs: Vec<&DynamicObject> = match ev.extra.certificate_requests.as_ref() {
@@ -3359,14 +3250,11 @@ fn acme_state_level(state: &str) -> Level {
     }
 }
 
-// ----- external-secrets ExternalSecret -------------------------------------
-
 fn explain_external_secret(ev: &Evidence, name: &str, out: &mut Vec<Finding>) {
     let d = &ev.obj.data;
     let ns = ev.obj.metadata.namespace.as_deref().unwrap_or_default();
     let mut body = Vec::new();
 
-    // Conditions.
     let ready = condition(ev.obj, "Ready");
     let ready_true = ready.is_some_and(|c| cstr(c, "status") == "True");
     match ready {
@@ -3423,7 +3311,6 @@ fn explain_external_secret(ev: &Evidence, name: &str, out: &mut Vec<Finding>) {
         }
     }
 
-    // Sync schedule.
     body.push(Finding::new(0, Level::Heading, "Sync"));
     let interval = ptr_str(d, "/spec/refreshInterval")
         .filter(|s| !s.is_empty())
@@ -3442,7 +3329,6 @@ fn explain_external_secret(ev: &Evidence, name: &str, out: &mut Vec<Finding>) {
         format!("refreshInterval {interval} · {synced}{policy}"),
     ));
 
-    // SecretStore / ClusterSecretStore and target Secret references.
     body.push(Finding::new(0, Level::Heading, "References"));
     let store_refs = external_secret_store_refs(ev.obj);
     if store_refs.is_empty() {
@@ -3451,7 +3337,11 @@ fn explain_external_secret(ev: &Evidence, name: &str, out: &mut Vec<Finding>) {
     for sref in store_refs {
         let is_cluster = sref.kind.eq_ignore_ascii_case("ClusterSecretStore");
         let store_ns = if is_cluster { "" } else { ns };
-        let key = (sref.kind.clone(), store_ns.to_string(), sref.name.clone());
+        let key = StoreKey {
+            kind: sref.kind.clone(),
+            namespace: store_ns.to_string(),
+            name: sref.name.clone(),
+        };
         let default_plural = if is_cluster {
             "clustersecretstores.external-secrets.io".to_string()
         } else {
@@ -3459,7 +3349,10 @@ fn explain_external_secret(ev: &Evidence, name: &str, out: &mut Vec<Finding>) {
         };
         let label = format!("{}/{}", sref.kind, sref.name);
         let (plural, lookup) = match ev.extra.secret_stores.get(&key) {
-            Some((p, l)) => (p.clone().unwrap_or(default_plural), Some(l)),
+            Some(resolved) => (
+                resolved.plural.clone().unwrap_or(default_plural),
+                Some(&resolved.lookup),
+            ),
             None => (default_plural, None),
         };
         let target = Target {
@@ -3578,8 +3471,6 @@ fn explain_external_secret(ev: &Evidence, name: &str, out: &mut Vec<Finding>) {
     out.extend(body);
 }
 
-// ----- generic condition-based objects -------------------------------------
-
 fn explain_generic(ev: &Evidence, name: &str, out: &mut Vec<Finding>) {
     let kind = ev.kind;
     let ready = condition(ev.obj, "Ready");
@@ -3608,7 +3499,6 @@ fn explain_generic(ev: &Evidence, name: &str, out: &mut Vec<Finding>) {
         }
     }
 
-    // Generic conditions report a problem when False or Unknown.
     for cond in conditions(ev.obj) {
         let ty = cstr(cond, "type");
         if ty == "Ready" {
@@ -3622,10 +3512,7 @@ fn explain_generic(ev: &Evidence, name: &str, out: &mut Vec<Finding>) {
     }
 }
 
-// ----- events --------------------------------------------------------------
-
 fn append_events(ev: &Evidence, out: &mut Vec<Finding>) {
-    // Warning events are the useful ones; sort newest first and cap the list.
     let mut warnings: Vec<&DynamicObject> = ev
         .events
         .iter()
@@ -3634,9 +3521,6 @@ fn append_events(ev: &Evidence, out: &mut Vec<Finding>) {
     if warnings.is_empty() {
         return;
     }
-    // Newest first. Deliberately a *stable* sort: events routinely share a
-    // timestamp, and preserving the API server's order for those reads better
-    // than an arbitrary shuffle.
     warnings.sort_by_key(|e| std::cmp::Reverse(event_timestamp(e, ev.events_v1)));
     out.push(Finding::new(0, Level::Heading, "Recent evidence"));
     for e in warnings.into_iter().take(6) {
@@ -3648,10 +3532,6 @@ fn append_events(ev: &Evidence, out: &mut Vec<Finding>) {
     }
 }
 
-// ----- pod diagnostics -----------------------------------------------------
-
-/// The most salient status string for a pod, mirroring the table's STATUS
-/// (a container's waiting/terminated reason wins over the phase).
 fn pod_status(pod: &DynamicObject) -> String {
     if pod.metadata.deletion_timestamp.is_some() {
         return "Terminating".into();
@@ -3714,8 +3594,6 @@ fn pod_is_ready(pod: &DynamicObject) -> bool {
     if pod.metadata.deletion_timestamp.is_some() {
         return false;
     }
-    // A pod is healthy when its Ready condition is True, or (Succeeded) it
-    // completed. Fall back to container readiness when conditions are absent.
     if let Some(c) = condition(pod, "Ready")
         && cstr(c, "status") == "True"
     {
@@ -3749,12 +3627,9 @@ fn pod_level(status: &str) -> Level {
     }
 }
 
-/// Per-container problems for one pod: waiting/terminated reasons, crash-loop
-/// last-exit detail, OOM kills, restart counts, and probe failures.
 fn pod_problems(pod: &DynamicObject) -> Vec<(Level, String)> {
     let mut out = Vec::new();
 
-    // Unschedulable / pending scheduling shows up on the PodScheduled condition.
     if let Some(c) = condition(pod, "PodScheduled")
         && cstr(c, "status") == "False"
     {
@@ -3792,7 +3667,6 @@ fn push_container_problem(
             return;
         }
         let msg = ptr_str(cs, "/state/waiting/message").unwrap_or_default();
-        // For a crash loop the *last* termination explains the cause.
         let last = last_termination(cs);
         let mut text = format!("{label}: {reason}");
         if let Some((lreason, code)) = &last
@@ -3830,24 +3704,21 @@ fn push_container_problem(
                 out.push((Level::Info, format!("{label}: running")));
             }
         } else {
-            // Running but not ready: almost always a failing readiness probe.
             out.push((
                 Level::Warn,
                 format!("{label}: running but not ready (readiness probe failing?)"),
             ));
         }
-    } else if restarts > 0 {
-        // Healthy now, but it has restarted — surface the OOM/last cause.
-        if let Some((lreason, code)) = last_termination(cs) {
-            out.push((
-                Level::Warn,
-                format!("{label}: {restarts} restarts (last: {lreason}, exit {code})"),
-            ));
-        }
+    } else if restarts > 0
+        && let Some((lreason, code)) = last_termination(cs)
+    {
+        out.push((
+            Level::Warn,
+            format!("{label}: {restarts} restarts (last: {lreason}, exit {code})"),
+        ));
     }
 }
 
-/// `(reason, exitCode)` of a container's last termination, if any.
 fn last_termination(cs: &Value) -> Option<(String, i64)> {
     let term = cs.pointer("/lastState/terminated")?;
     let reason = term
@@ -3858,8 +3729,6 @@ fn last_termination(cs: &Value) -> Option<(String, i64)> {
     let code = term.get("exitCode").and_then(Value::as_i64).unwrap_or(0);
     Some((reason, code))
 }
-
-// ----- small accessors -----------------------------------------------------
 
 fn container_statuses(pod: &DynamicObject) -> Vec<&Value> {
     pod.data
@@ -3915,8 +3784,6 @@ fn ptr_i64(v: &Value, p: &str) -> Option<i64> {
     v.pointer(p).and_then(Value::as_i64)
 }
 
-/// Join a condition's reason and message into `Reason: message`, dropping
-/// whichever is empty.
 fn join_reason(reason: &str, msg: &str) -> String {
     match (reason.is_empty(), msg.is_empty()) {
         (false, false) => format!("{reason}: {}", one_line(msg)),
@@ -3964,12 +3831,10 @@ fn format_event_time(e: &DynamicObject, events_v1: bool) -> String {
         .to_string()
 }
 
-/// `2026-10-06 10:00:05` in UTC from a [`Timestamp`].
 fn format_short_datetime(ts: Timestamp) -> String {
     ts.strftime("%Y-%m-%d %H:%M:%S").to_string()
 }
 
-/// `2026-10-06 10:00:05` in UTC from an RFC 3339 time.
 fn short_datetime(raw: &str) -> String {
     match raw.parse::<Timestamp>() {
         Ok(ts) => format_short_datetime(ts),
@@ -4002,10 +3867,8 @@ mod tests {
             kind,
             plural,
             obj: o,
-            pods,
-            pods_listed: true,
-            related: &[],
-            related_listed: true,
+            pods: Some(pods),
+            related: Some(&[]),
             storage_classes: None,
             events,
             events_v1: false,
@@ -4024,10 +3887,8 @@ mod tests {
             kind,
             plural,
             obj: o,
-            pods,
-            pods_listed: true,
-            related: &[],
-            related_listed: true,
+            pods: Some(pods),
+            related: Some(&[]),
             storage_classes: None,
             events: &[],
             events_v1: false,
@@ -4098,7 +3959,6 @@ mod tests {
         assert!(all.contains("desired 5 → updated 3 → ready 2"), "{all}");
         assert!(all.contains("ProgressDeadlineExceeded"), "{all}");
         assert!(all.contains("Available"), "{all}");
-        // Blocking pod is listed and carries a jump target.
         let blocker = f.iter().find(|x| x.text.contains("api-7df9-r2m9")).unwrap();
         assert_eq!(
             blocker.target.as_ref().unwrap(),
@@ -4347,7 +4207,7 @@ mod tests {
             ),
         ];
         let mut e = ev("CronJob", "cronjobs", &cron, &[], &[]);
-        e.related = &jobs;
+        e.related = Some(&jobs);
         let f = explain(&e);
         assert_eq!(f[0].level, Level::Critical);
         assert!(f[0].text.contains("the last run failed"));
@@ -4425,7 +4285,6 @@ mod tests {
             "ebs.csi.aws.com has not provisioned a volume yet"
         ));
 
-        // Unreadable classes are unknown, never reported missing.
         let f = explain_pvc_with(&pending_pvc(Some("fast")), &[], None);
         assert!(!f.iter().any(|x| x.text.contains("does not exist")));
         assert!(has(&f, Level::Warn, "StorageClasses could not be read"));
@@ -4557,8 +4416,6 @@ mod tests {
             "3 of 6 allowed failures used (backoffLimit): 0 failed pods, 3 container restarts"
         ));
 
-        // Failed pods and restarts are separate limits, and a failed pod's
-        // restarts are already in `status.failed`.
         let job = obj(json!({"metadata": {"name": "sync"},
             "spec": {"backoffLimit": 4, "template": {"spec": {"restartPolicy": "OnFailure"}}},
             "status": {"active": 1, "failed": 2}}));
@@ -4585,7 +4442,7 @@ mod tests {
     fn unlisted_evidence_is_unknown_not_empty() {
         let cron = obj(json!({"metadata": {"name": "report"}, "spec": {"schedule": "@daily"}}));
         let mut e = ev("CronJob", "cronjobs", &cron, &[], &[]);
-        e.related_listed = false;
+        e.related = None;
         let f = explain(&e);
         assert!(f[0].text.contains("its Jobs could not be listed"));
         assert!(!f.iter().any(|x| x.text.contains("no runs on record")));
@@ -4600,7 +4457,7 @@ mod tests {
             &[],
         );
         e.storage_classes = Some(&classes);
-        e.pods_listed = false;
+        e.pods = None;
         let f = explain(&e);
         assert!(has(
             &f,
@@ -4613,7 +4470,7 @@ mod tests {
             "status": {"allocatable": {"pods": "110"},
                 "conditions": [{"type": "Ready", "status": "True"}]}}));
         let mut e = ev("Node", "nodes", &node, &[], &[]);
-        e.pods_listed = false;
+        e.pods = None;
         assert!(!explain(&e).iter().any(|x| x.text.contains("pods")));
     }
 
@@ -4770,8 +4627,6 @@ mod tests {
             "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}],
                        "containerStatuses": [{"name": "c", "ready": true, "state": {"running": {}}}]}
         }));
-        // Fractional seconds beat whole seconds ('.' < 'Z' in ASCII broke string sort),
-        // and +02:00 offset is older than 14:00:00Z despite "15:" > "14:".
         let e_offset_older = obj(json!({
             "type": "Warning", "reason": "OffsetOld", "message": "13:00 UTC",
             "lastTimestamp": "2026-01-01T15:00:00+02:00"
@@ -4808,8 +4663,6 @@ mod tests {
             "2026-10-06 10:00:05"
         );
     }
-
-    // ----- services unit tests ---------------------------------------------
 
     #[test]
     fn service_healthy_with_endpoint_slices_and_matching_ports() {
@@ -4865,7 +4718,6 @@ mod tests {
 
     #[test]
     fn service_flags_zero_pods_target_port_mismatch_and_unready_endpoints() {
-        // Zero pods & zero endpoints.
         let svc = obj(json!({
             "apiVersion": "v1", "kind": "Service",
             "metadata": {"name": "api", "namespace": "prod"},
@@ -4885,7 +4737,6 @@ mod tests {
         ));
         assert!(has(&f, Level::Critical, "0 ready endpoints"));
 
-        // Named & numeric targetPort mismatches + unready endpoints + unready pod drill target.
         let svc = obj(json!({
             "apiVersion": "v1", "kind": "Service",
             "metadata": {"name": "web", "namespace": "prod"},
@@ -4967,7 +4818,7 @@ mod tests {
             ..Default::default()
         };
         let mut e = ev_extra("Service", "services", &svc, &[], &extra);
-        e.pods_listed = false;
+        e.pods = None;
         let f = explain(&e);
         assert_eq!(f[0].level, Level::Warn);
         assert!(has(&f, Level::Warn, "could not be listed"));
@@ -4975,8 +4826,6 @@ mod tests {
         assert!(!f.iter().any(|x| x.text.contains("matches 0 pods")));
         assert!(!f.iter().any(|x| x.text.contains("0 ready endpoints")));
     }
-
-    // ----- ingress unit tests ----------------------------------------------
 
     #[test]
     fn ingress_checks_class_backends_ports_tls_and_address() {
@@ -5045,7 +4894,6 @@ mod tests {
                 && x.target.as_ref().is_some_and(|t| t.plural == "secrets")
         }));
 
-        // Missing class, missing backend port, 0 endpoints, expired TLS cert.
         let mut broken = ExtraEvidence {
             now: Some("2121-01-01T00:00:00Z".parse().unwrap()),
             ingress_classes: Some(Vec::new()),
@@ -5088,7 +4936,6 @@ mod tests {
         assert!(has(&f, Level::Critical, "does not expose port 8080"));
         assert!(has(&f, Level::Critical, "certificate expired at"));
 
-        // Unreadable IngressClasses / Services / Secrets never falsely report missing.
         let mut rbac = ExtraEvidence {
             ingress_classes: None,
             ..Default::default()
@@ -5116,8 +4963,6 @@ mod tests {
             "TLS Secret/web-tls could not be read (forbidden (RBAC))"
         ));
     }
-
-    // ----- httproute unit tests --------------------------------------------
 
     #[test]
     fn httproute_checks_parent_conditions_gateways_and_backends() {
@@ -5185,8 +5030,6 @@ mod tests {
         }));
     }
 
-    // ----- hpa unit tests --------------------------------------------------
-
     #[test]
     fn hpa_flags_pinned_max_metric_errors_and_scale_target() {
         let hpa = obj(json!({
@@ -5214,7 +5057,10 @@ mod tests {
             "status": {"readyReplicas": 10}
         }));
         let extra = ExtraEvidence {
-            scale_target: Some((Some("deployments.apps".into()), Lookup::Found(deploy))),
+            scale_target: Some(ResolvedLookup {
+                plural: Some("deployments.apps".into()),
+                lookup: Lookup::Found(deploy),
+            }),
             ..Default::default()
         };
         let f = explain(&ev_extra(
@@ -5245,9 +5091,11 @@ mod tests {
             }
         );
 
-        // Missing scaleTargetRef -> Critical; RBAC denied -> Warn.
         let missing = ExtraEvidence {
-            scale_target: Some((Some("deployments.apps".into()), Lookup::NotFound)),
+            scale_target: Some(ResolvedLookup {
+                plural: Some("deployments.apps".into()),
+                lookup: Lookup::NotFound,
+            }),
             ..Default::default()
         };
         let f = explain(&ev_extra(
@@ -5263,8 +5111,6 @@ mod tests {
             "scaleTargetRef Deployment/api does not exist"
         ));
     }
-
-    // ----- pdb unit tests --------------------------------------------------
 
     #[test]
     fn pdb_flags_zero_disruptions_empty_selector_and_unhealthy_pods() {
@@ -5304,7 +5150,6 @@ mod tests {
                 .any(|x| x.text.starts_with("Pod/api-1") && x.target.is_some())
         );
 
-        // Tight budget (all healthy, but disruptionsAllowed == 0) -> Warn blocking drains.
         let tight = obj(json!({
             "apiVersion": "policy/v1", "kind": "PodDisruptionBudget",
             "metadata": {"name": "singleton", "namespace": "prod"},
@@ -5325,7 +5170,6 @@ mod tests {
             "0 disruptions allowed — blocks node drains"
         ));
 
-        // Selector matching no pods (expectedPods == 0) -> Warn, not blocking-drains Critical.
         let empty = obj(json!({
             "apiVersion": "policy/v1", "kind": "PodDisruptionBudget",
             "metadata": {"name": "orphan", "namespace": "prod"},
@@ -5347,8 +5191,6 @@ mod tests {
         ));
         assert!(!f.iter().any(|x| x.text.contains("blocking node drains")));
     }
-
-    // ----- cert-manager certificate unit tests -----------------------------
 
     #[test]
     fn certificate_traces_issuer_secret_expiry_and_acme_chain() {
@@ -5410,10 +5252,10 @@ mod tests {
 
         let mut extra = ExtraEvidence {
             now: Some("2026-01-03T00:00:00Z".parse().unwrap()),
-            issuer: Some((
-                Some("clusterissuers.cert-manager.io".into()),
-                Lookup::Found(issuer),
-            )),
+            issuer: Some(ResolvedLookup {
+                plural: Some("clusterissuers.cert-manager.io".into()),
+                lookup: Lookup::Found(issuer),
+            }),
             certificate_requests: Some(Listed::Items(vec![cr])),
             orders: Some(Listed::Items(vec![order])),
             challenges: Some(Listed::Items(vec![challenge])),
@@ -5445,8 +5287,6 @@ mod tests {
                 .is_some_and(|t| t.plural == "challenges.acme.cert-manager.io")
         }));
     }
-
-    // ----- external-secrets ExternalSecret unit tests ----------------------
 
     #[test]
     fn external_secret_reports_sync_error_store_health_and_secret_status() {
@@ -5480,15 +5320,15 @@ mod tests {
         }));
         let mut extra = ExtraEvidence::default();
         extra.secret_stores.insert(
-            (
-                "ClusterSecretStore".into(),
-                "".into(),
-                "vault-backend".into(),
-            ),
-            (
-                Some("clustersecretstores.external-secrets.io".into()),
-                Lookup::Found(store),
-            ),
+            StoreKey {
+                kind: "ClusterSecretStore".into(),
+                namespace: "".into(),
+                name: "vault-backend".into(),
+            },
+            ResolvedLookup {
+                plural: Some("clustersecretstores.external-secrets.io".into()),
+                lookup: Lookup::Found(store),
+            },
         );
         extra
             .secrets
@@ -5516,7 +5356,6 @@ mod tests {
             Level::Info,
             "target Secret/db-secret exists (1 keys)"
         ));
-        // Never leak secret data values.
         assert!(!all.contains("c3VwZXItc2VjcmV0LXZhbHVl"));
         assert!(!all.contains("super-secret-value"));
         assert!(f.iter().any(|x| {

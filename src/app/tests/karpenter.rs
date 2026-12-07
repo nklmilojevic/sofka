@@ -40,8 +40,6 @@ fn aks_class(name: &str) -> serde_json::Value {
 async fn a_configured_nodepool_drill_overrides_the_builtin_one() {
     let (mut app, _rx) = test_app();
     karpenter_kinds(&mut app);
-    // `install_views` asserts that compiling the views warns about nothing,
-    // which is what `:config` reports.
     install_views(
         &mut app,
         r#"
@@ -216,7 +214,6 @@ async fn adjacent_on_a_nodeclass_lists_the_claims_it_shapes_cluster_wide() {
         "NodeClaims are listed across the cluster"
     );
 
-    // `enter` lands on the claim, `esc` comes back.
     app.handle_key(press(KeyCode::Enter)).unwrap();
     assert_eq!(app.kind_plural, "nodeclaims");
 }
@@ -276,7 +273,6 @@ async fn nodepool_columns_show_usage_against_limits_in_text() {
             "AGE"
         ]
     );
-    // The first row takes the cursor bar, so the capped pool sorts second.
     assert_eq!(
         rows[1][..7],
         [
@@ -289,7 +285,6 @@ async fn nodepool_columns_show_usage_against_limits_in_text() {
             "True",
         ]
     );
-    // No limit: the amount alone, never a percentage of nothing.
     assert_eq!(
         rows[0][..7],
         ["open", "spot", "2", "1.5", "512Mi", "", "False"]
@@ -299,8 +294,6 @@ async fn nodepool_columns_show_usage_against_limits_in_text() {
         ["zero", "", "0", "0/0 (100%)", "0", "", "Unknown"]
     );
 
-    // The percentage is in the text; the tint repeats it for the critical
-    // pool and leaves the quiet one in its row color.
     assert_eq!(
         health_row_color(&mut app, "tight", "96/100"),
         crate::theme::red()
@@ -310,7 +303,6 @@ async fn nodepool_columns_show_usage_against_limits_in_text() {
         crate::theme::blue()
     );
 
-    // CPU sorts by the amount used, not the text.
     select_sort_with_keys(&mut app, "CPU");
     assert_eq!(row_names(&app), ["zero", "open", "tight"]);
 }
@@ -420,7 +412,6 @@ async fn nodepool_usage_sorts_by_the_raw_quantity_not_the_rounded_cell() {
     let (mut app, _rx) = test_app();
     karpenter_kinds(&mut app);
     type_resource_query(&mut app, "nodepools");
-    // Name order is the reverse of the amounts, which render alike.
     for (name, cpu, memory) in [
         ("a-more", "1002m", "536870913"),
         ("b-less", "1001m", "512Mi"),

@@ -1,7 +1,5 @@
 use super::*;
 
-/// The discovery result of a cluster that has since gained `kinds`, as
-/// `(kind, plural)` pairs in `example.com`.
 fn with_kinds(kinds: &[(&str, &str)]) -> Box<crate::k8s::Discovery> {
     let mut cluster = Cluster::fake();
     for (kind, plural) in kinds {
@@ -14,7 +12,6 @@ fn with_widgets() -> Box<crate::k8s::Discovery> {
     with_kinds(&[("Widget", "widgets")])
 }
 
-/// Deliver a result for the latest rediscovery on the current context.
 fn deliver(app: &mut App, result: Result<Box<crate::k8s::Discovery>, String>) {
     let (epoch, request) = (app.context_epoch, app.rediscovery_request);
     deliver_as(app, epoch, request, result);
@@ -49,12 +46,10 @@ async fn a_kind_missing_at_startup_resolves_after_rediscovery() {
     assert_eq!(app.kind_plural, "widgets");
     assert!(!app.flash_err, "{}", app.flash);
 
-    // The user alias aimed at the new kind now resolves too.
     palette(&mut app, "pods");
     palette(&mut app, "wd");
     assert_eq!(app.kind_plural, "widgets");
 
-    // The palette catalog lists it.
     app.handle_key(press(KeyCode::Char(':'))).unwrap();
     for c in "widg".chars() {
         app.handle_key(press(KeyCode::Char(c))).unwrap();
@@ -88,7 +83,6 @@ async fn a_lookup_that_still_misses_shows_the_usual_error() {
     assert!(app.flash_err);
     assert_eq!(app.flash, "No resource matches 'gadgets'");
 
-    // A failed discovery reports the miss and surfaces the discovery error.
     app.last_rediscovery = None;
     palette(&mut app, "gadgets");
     deliver(&mut app, Err("connection refused".into()));
@@ -105,7 +99,6 @@ async fn rediscovery_is_throttled_to_one_per_five_seconds() {
     palette(&mut app, "widgets");
     assert!(!app.flash_err, "{}", app.flash);
 
-    // A second miss while the first discovery runs reports at once.
     palette(&mut app, "gadgets");
     assert!(app.flash_err);
     assert_eq!(app.flash, "No resource matches 'gadgets'");
@@ -160,7 +153,6 @@ async fn a_superseded_run_does_not_answer_the_newer_lookup() {
     let (mut app, _rx) = test_app();
     palette(&mut app, "widgets");
     let first = app.rediscovery_request;
-    // The first run is still going when the throttle lets a second one start.
     app.last_rediscovery = Some(std::time::Instant::now() - Duration::from_secs(6));
     palette(&mut app, "gadgets");
     assert!(!app.flash_err, "{}", app.flash);
@@ -179,7 +171,6 @@ async fn new_kinds_are_not_hidden_by_the_old_rbac_allow_list() {
     let (mut app, _rx) = test_app();
     app.rbac_allowed = Some(HashSet::from(["pods".to_string()]));
     palette(&mut app, "widgets");
-    // No RBAC review answers: the cluster is unreachable in tests.
     deliver(&mut app, Ok(with_widgets()));
     assert_eq!(app.kind_plural, "widgets");
 
@@ -211,7 +202,6 @@ async fn a_miss_names_the_api_groups_discovery_could_not_read() {
          Refer to :info for details."
     );
 
-    // A retry that finds its kind says nothing about the skipped group.
     app.last_rediscovery = None;
     palette(&mut app, "widgets");
     deliver(&mut app, discovery());

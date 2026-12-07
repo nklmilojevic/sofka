@@ -1,5 +1,3 @@
-//! Header bar, compact header, key-hint strips, bottom prompt, and status bar.
-
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -15,13 +13,9 @@ use crate::theme;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Width reserved for the per-kind key-hint column inside the header box:
-/// Three fixed columns with two spaces between columns.
 const HEADER_HINT_COLUMNS: [usize; 3] = [16, 13, 13];
 pub(super) const HEADER_HINTS_WIDTH: u16 = 46;
-/// Minimum width the info cluster keeps before the hint column may appear.
 pub(super) const HEADER_INFO_MIN: u16 = 44;
-/// Width of the logo column on the right of the header.
 pub(super) const HEADER_LOGO_WIDTH: u16 = 26;
 
 pub(super) fn header_title(server_version: &str, update: Option<&str>) -> Line<'static> {
@@ -115,9 +109,6 @@ pub(super) fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
     let badge_width = app.context_badge.as_ref().map_or(0, |badge| {
         "  []".width() + diagnostic_value(app, &badge.label).width()
     });
-    // The logo gives up its column before the hints do, and before the
-    // context line, the cluster URL or the resource title would be cut off.
-    // Namespace favourites take whatever room is left, so they do not count.
     let info_needed = (context_line.width() + badge_width + readonly_width)
         .max(cluster_line.width())
         .max(resource_line.width());
@@ -176,9 +167,6 @@ pub(super) fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
         count_line,
     ];
 
-    // Per-kind key hints share the box with the info cluster (k9s-style);
-    // narrow terminals collapse back to info-only and keep the full hint
-    // line at the bottom instead.
     if show_hints {
         let sub = Layout::default()
             .direction(Direction::Horizontal)
@@ -194,9 +182,6 @@ pub(super) fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
     }
 
     if show_logo {
-        // Sophie the Russian Blue: tall pointed ears, a narrow watchful stare
-        // (not round cutesy eyes), cool grey-blue coat. Lines are equal width so
-        // the right-aligned block stays coherent.
         let logo = vec![
             Line::from(Span::styled(
                 "  /\\       /\\  ",
@@ -228,10 +213,6 @@ pub(super) fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
     }
 }
 
-/// `[label]` in the badge's skin color (plain text without one), bold so it
-/// reads as a tag rather than part of the context name. The label is clipped
-/// to `width` columns so the read-only marker after it stays visible, and
-/// `None` when not even `[…]` fits. It is redacted like the context name.
 pub(super) fn context_badge_span(
     app: &App,
     badge: &crate::config::ContextBadge,
@@ -287,13 +268,8 @@ pub(super) fn favorite_namespace_spans(app: &App, width: usize) -> Vec<Span<'sta
     spans
 }
 
-/// Columns the compact header keeps on the right for the live/sync dot.
 const COMPACT_SYNC_WIDTH: u16 = 10;
 
-/// The single-line header for compact mode (`ctrl-e`): kind · count ·
-/// namespace · context on the left; a transient flash and the live/sync dot on
-/// the right. Everything the full header shows that still matters when you've
-/// traded it for screen space.
 pub(super) fn draw_compact_header(frame: &mut Frame, app: &App, area: Rect) {
     let ns = if app.all_namespaces() {
         "<all>".to_string()
@@ -315,8 +291,6 @@ pub(super) fn draw_compact_header(frame: &mut Frame, app: &App, area: Rect) {
         Span::styled(kind, Style::default().fg(theme::peach())),
         Span::styled(format!(" [{}]", app.store.len()), theme::dim()),
     ];
-    // Beside the count, ahead of the namespace and context, so a long
-    // context cannot clip it off a narrow header.
     if app.watch_polling {
         spans.push(Span::styled(
             format!("  {}", polling_label()),
@@ -347,8 +321,6 @@ pub(super) fn draw_compact_header(frame: &mut Frame, app: &App, area: Rect) {
     if app.readonly {
         spans.push(Span::styled(" [ro]", Style::default().fg(theme::red())));
     }
-    // A flash is transient but can carry errors — surface it inline since the
-    // status line is hidden in compact mode.
     if !app.flash.is_empty() {
         let style = if app.flash_err {
             Style::default().fg(theme::red())
@@ -361,8 +333,6 @@ pub(super) fn draw_compact_header(frame: &mut Frame, app: &App, area: Rect) {
             style,
         ));
     }
-    // After the status text, so a warning keeps its room; it stays once the
-    // update notice on the status bar expires.
     if let Some(release) = app.available_update() {
         spans.push(Span::styled(
             format!("  v{} available", release.version),
@@ -402,14 +372,10 @@ pub(super) fn draw_compact_header(frame: &mut Frame, app: &App, area: Rect) {
     );
 }
 
-/// Whether the frame is wide enough for the header's key-hint column:
-/// box borders (2) + info cluster + hints. The logo gives up its column
-/// before the hints do.
 pub(super) fn header_hints_fit(frame_width: u16) -> bool {
     frame_width.saturating_sub(2) >= HEADER_INFO_MIN + HEADER_HINTS_WIDTH
 }
 
-/// Whether the logo still fits next to the info cluster and the hints.
 pub(super) fn header_logo_fits(frame_width: u16) -> bool {
     header_hints_fit(frame_width.saturating_sub(HEADER_LOGO_WIDTH))
 }
@@ -420,8 +386,6 @@ pub(super) fn hint_key_style() -> Style {
         .add_modifier(Modifier::BOLD)
 }
 
-/// Show the first effective binding for each action. Keys use the header hint
-/// style; labels take the style of the line they are rendered in.
 pub(super) fn key_hint(app: &App, scope: &str, actions: &[(Action, &str)]) -> Line<'static> {
     let mut spans = Vec::new();
     for &(action, label) in actions {
@@ -435,8 +399,6 @@ pub(super) fn key_hint(app: &App, scope: &str, actions: &[(Action, &str)]) -> Li
     Line::from(spans)
 }
 
-/// A hint for keys that are not keymap actions. Each label carries its own
-/// leading punctuation, so the text reads exactly as written.
 pub(super) fn literal_hint(pairs: &[(&str, &str)], separator: &str) -> Line<'static> {
     let mut spans = Vec::new();
     for &(key, label) in pairs {
@@ -449,7 +411,6 @@ pub(super) fn literal_hint(pairs: &[(&str, &str)], separator: &str) -> Line<'sta
     Line::from(spans)
 }
 
-/// Pad a hint with one space on each side, for use inside a border.
 pub(super) fn spaced(mut line: Line<'static>) -> Line<'static> {
     line.spans.insert(0, Span::raw(" "));
     line.spans.push(Span::raw(" "));
@@ -474,10 +435,6 @@ pub(super) fn hint_line(app: &App, pairs: &[(Action, &str)]) -> Line<'static> {
     Line::from(spans)
 }
 
-/// Per-kind action hints for the header (k9s-style): only the verbs that
-/// actually do something for the current kind — the full reference stays in
-/// `?` help, and mode-specific keys stay on the bottom line. Empty when a
-/// full-screen view (logs, detail, help, …) replaces the table.
 pub(super) fn header_hints(app: &App) -> Vec<Line<'static>> {
     if matches!(
         app.mode,
@@ -859,8 +816,6 @@ pub(super) fn header_hints(app: &App) -> Vec<Line<'static>> {
             ]
         }
         _ => {
-            // `⏎` follows a configured drill or node pointer before it opens
-            // the YAML, the order `App::drill` tries them in.
             let open = match app.configured_drill() {
                 Some(drill) => drill.kind,
                 None if app.flux_operator_kind()
@@ -936,7 +891,6 @@ pub(super) fn header_hints(app: &App) -> Vec<Line<'static>> {
     if app.external_secret_kind() {
         lines.push(hint_line(app, &[(Action::RestartOrRefresh, "force-sync")]));
     }
-    // The header box has 5 inner rows.
     lines.truncate(5);
     lines
 }
@@ -1159,9 +1113,6 @@ pub(super) fn draw_prompt(frame: &mut Frame, app: &App, area: Rect) {
                 Span::styled(app.filter.clone(), Style::default().fg(theme::text())),
                 Span::styled("█", Style::default().fg(theme::teal())),
             ];
-            // Structured-grammar feedback: a parse error, a `-l`/`-f`
-            // selector waiting for ⏎ to restart the watch server-side, or
-            // confirmation that the watch is already selector-scoped.
             if let Some(err) = app.filter_error() {
                 spans.push(Span::styled(
                     format!("  ✗ {err}"),
@@ -1214,7 +1165,6 @@ pub(super) fn draw_prompt(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(Paragraph::new(line), area);
 }
 
-/// Header text for a view whose watch RBAC refused, kept current by a list.
 pub(super) fn polling_label() -> String {
     format!(
         "polling {}s (watch forbidden)",
@@ -1222,9 +1172,6 @@ pub(super) fn polling_label() -> String {
     )
 }
 
-/// Status indicator for views without an active resource refresh source.
-/// Document content is static; table data follows the watch, or the list
-/// poll that replaced it.
 pub(super) fn sync_indicator(
     mode: Mode,
     doc_filter_return: Mode,
@@ -1233,10 +1180,7 @@ pub(super) fn sync_indicator(
 ) -> (&'static str, Color) {
     let static_doc = match mode {
         Mode::Detail | Mode::Diff | Mode::Explain => true,
-        // A directory listing is fetched once by exec, not watched — `r`
-        // re-reads it. Calling it live would be a lie.
         Mode::PvcExplore | Mode::Dir => true,
-        // `/` search over one of those documents — same underlying snapshot.
         Mode::DocFilter => matches!(doc_filter_return, Mode::Detail | Mode::Diff),
         _ => false,
     };

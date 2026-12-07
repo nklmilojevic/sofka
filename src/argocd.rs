@@ -1,16 +1,3 @@
-//! Argo CD Application state, managed resources, and what blocks a sync.
-//!
-//! Everything comes from the Application's own `status`: `sync.status` and
-//! `health.status`, `sync.revision`, and `status.resources[]` for the objects it
-//! manages. No Argo CD API server is involved.
-//!
-//! `spec.destination` may name a remote cluster, so the managed objects need not
-//! be in the cluster being read. [`Destination`] records which, and only
-//! [`Destination::Current`] yields jump targets.
-//!
-//! This module is pure: it reads `DynamicObject`s and produces findings, so it
-//! is unit-tested without a cluster. The app layer gathers and renders.
-
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
@@ -21,21 +8,17 @@ use serde_json::Value;
 use crate::columns::humanize;
 use crate::explain::{Finding, Level, Target};
 
-/// Annotation holding the `spec.syncPolicy.automated` block sofka removed when
-/// it suspended an Application, so resume can put it back exactly.
 pub const AUTOMATED_STASH: &str = "sofka.io/argocd-automated";
 
-/// Argo's `annotation` tracking method stamps every managed object with
-/// `<app>:<group>/<kind>:<namespace>/<name>`.
+// Argo's `annotation` tracking method stamps every managed object with
+// `<app>:<group>/<kind>:<namespace>/<name>`.
 const TRACKING_ANNOTATION: &str = "argocd.argoproj.io/tracking-id";
 
-/// Argo's `label` tracking method. The key is configurable
-/// (`application.instanceLabelKey`); these are the stock and common overrides.
-/// Label values cap at 63 characters, truncating longer Application names.
+// Argo's `label` tracking method. The key is configurable
+// (`application.instanceLabelKey`); these are the stock and common overrides.
+// Label values cap at 63 characters, truncating longer Application names.
 const INSTANCE_LABELS: &[&str] = &["app.kubernetes.io/instance", "argocd.argoproj.io/instance"];
 
-/// Conditions worth leading with, most serious first. Argo reports several at
-/// once; the first of these explains the others.
 const CONDITION_PRIORITY: &[&str] = &[
     "ComparisonError",
     "InvalidSpecError",
@@ -46,24 +29,16 @@ const CONDITION_PRIORITY: &[&str] = &[
     "RepeatedResourceWarning",
 ];
 
-/// How many managed resources to list before summarising the rest.
 pub(crate) const MAX_LISTED: usize = 50;
 
-/// Whether an Application syncs by itself, and if not, why not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AutoSync {
-    /// `spec.syncPolicy.automated` is present.
     On { prune: bool, self_heal: bool },
-    /// sofka removed `automated` and still holds the original in [`AUTOMATED_STASH`].
     Suspended,
-    /// No `automated` block and nothing stashed. A normal configuration, not a
-    /// fault, which is why this is not folded in with [`Self::Suspended`].
     Manual,
 }
 
 impl AutoSync {
-    /// The cell the table column shows. Static, because this runs for every
-    /// visible row of every frame.
     pub fn label(self) -> &'static str {
         match self {
             AutoSync::On { .. } => "on",
@@ -72,7 +47,6 @@ impl AutoSync {
         }
     }
 
-    /// The view has room for the flags the column leaves out.
     pub fn detail(self) -> &'static str {
         match self {
             AutoSync::On {
@@ -92,14 +66,10 @@ impl AutoSync {
     }
 }
 
-/// Where an Application deploys, resolved against the kubeconfig by the app
-/// layer. Only [`Self::Current`] produces jump targets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Destination {
     Current,
     Context(String),
-    /// No kubeconfig context serves it; the raw `server`/`name` is kept so the
-    /// view can still name it.
     Unresolved(String),
 }
 
@@ -118,12 +88,8 @@ impl Destination {
     }
 }
 
-/// Live state read directly from a managed child `Application`. Kept separate
-/// from [`ManagedResource::sync`] and [`ManagedResource::health`], which hold
-/// the parent's own view of the child manifest and feed the `Blocking` section.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChildAppState {
-    /// `Syncing` while an operation is in flight, else `status.sync.status`.
     pub sync: String,
     pub health: String,
     pub syncing: bool,
@@ -141,8 +107,6 @@ impl ChildAppState {
     }
 }
 
-/// Identity of one managed resource in `status.resources[]` and in Argo CD's
-/// selective-sync `operation.sync.resources[]`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ResourceRef {
     pub group: String,
@@ -152,9 +116,6 @@ pub struct ResourceRef {
 }
 
 impl ResourceRef {
-    /// Display label for menus, confirmations, and the action journal,
-    /// including group and namespace when present so same-named resources
-    /// across namespaces or API groups cannot be confused.
     pub fn label(&self) -> String {
         match (self.group.is_empty(), self.namespace.is_empty()) {
             (true, true) => format!("{}/{}", self.kind, self.name),
@@ -167,9 +128,9 @@ impl ResourceRef {
         }
     }
 
-    /// Serialized form Argo CD's `operation.sync.resources[]` expects.
-    /// Empty `group` (core API) and empty `namespace` (cluster-scoped) are
-    /// omitted, matching Argo CD's `SyncOperationResource` JSON.
+    // Serialized form Argo CD's `operation.sync.resources[]` expects.
+    // Empty `group` (core API) and empty `namespace` (cluster-scoped) are
+    // omitted, matching Argo CD's `SyncOperationResource` JSON.
     pub fn to_sync_json(&self) -> Value {
         let mut obj = serde_json::json!({
             "kind": self.kind,
@@ -185,46 +146,33 @@ impl ResourceRef {
     }
 }
 
-/// The Argo CD object an open `:argocd` view inspects — either an
-/// `Application` (opened directly or resolved from a managed object's
-/// tracking metadata) or an `ApplicationSet`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArgocdSubjectKind {
+    Application,
+    ApplicationSet,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArgocdSubject {
-    /// `true` for `Application`, `false` for `ApplicationSet`.
-    pub is_app: bool,
+    pub kind: ArgocdSubjectKind,
     pub name: String,
     pub namespace: String,
 }
 
-/// One entry of `status.resources[]`: an object the Application manages.
 #[derive(Debug, Clone)]
 pub struct ManagedResource {
     pub kind: String,
-    /// Empty for core. Kind names collide across groups, so resolving a jump on
-    /// kind alone would open the wrong object.
     pub group: String,
     pub namespace: String,
     pub name: String,
-    /// `Synced` / `OutOfSync` / empty when Argo hasn't compared it yet.
     pub sync: String,
-    /// Empty for objects with no health check, such as ConfigMaps.
     pub health: String,
-    /// Live in the cluster but gone from the desired state, so a sync with
-    /// pruning would delete it.
     pub requires_pruning: bool,
-    /// Resolved by the app layer; empty when the cluster does not know the
-    /// kind, in which case there is nothing to jump to.
     pub plural: String,
-    /// Filled by the app layer for local child `Application`s so the row
-    /// reflects the child's own sync progress and suspension state.
     pub child_state: Option<ChildAppState>,
-    /// True while the parent Application has an in-flight selective sync
-    /// (`operation.sync.resources[]`) targeting this resource.
     pub syncing_in_parent: bool,
 }
 
-/// A jump to an object the Application deploys. Only an object in this
-/// cluster whose kind the cluster knows can be opened.
 fn jump(dest: &Destination, plural: &str, namespace: &str, name: &str) -> Option<Target> {
     (dest.is_current() && !plural.is_empty()).then(|| Target {
         plural: plural.to_string(),
@@ -277,8 +225,6 @@ impl ManagedResource {
         }
     }
 
-    /// `Kind/name`, or `Kind.group/name` when another managed resource would
-    /// otherwise render the same text.
     fn line(&self, qualified: bool) -> String {
         let mut s = if qualified && !self.group.is_empty() {
             format!("{}.{}/{}", self.kind, self.group, self.name)
@@ -314,78 +260,71 @@ impl ManagedResource {
     }
 }
 
-/// The Application named by a managed object's Argo CD tracking metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrackingSource {
+    Annotation,
+    InstanceLabel,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnerRef {
     pub name: String,
-    /// The Application's own namespace, when the tracking id carries it. Argo
-    /// only writes it for Applications outside its default namespace, so
-    /// `None` means "wherever Argo CD lives".
+    // The Application's own namespace, when the tracking id carries it. Argo
+    // only writes it for Applications outside its default namespace, so
+    // `None` means "wherever Argo CD lives".
     pub namespace: Option<String>,
-    /// True when read from the tracking annotation, which only Argo CD writes.
-    /// Helm stamps `app.kubernetes.io/instance` on everything it installs, so an
-    /// unmatched label means the object is not Argo's, while an unmatched
-    /// annotation is a broken reference.
-    pub exact: bool,
+    pub source: TrackingSource,
 }
 
-/// The gathered picture for one Application.
+impl OwnerRef {
+    pub fn is_annotation(&self) -> bool {
+        self.source == TrackingSource::Annotation
+    }
+}
+
 pub struct Evidence {
-    /// e.g. `Application/guestbook`.
     pub subject: String,
-    /// The object the view was opened from when that was not the Application,
-    /// e.g. `Deployment/web`.
     pub via: Option<String>,
-    /// `None` alongside a `via` means the object carries no Argo CD tracking.
     pub owner: Option<OwnerRef>,
-    /// `None` when it could not be read.
     pub app: Option<DynamicObject>,
     pub destination: Destination,
-    /// `spec.destination.namespace`.
     pub destination_namespace: String,
     pub resources: Vec<ManagedResource>,
     pub sync_results: Vec<SyncResult>,
 }
 
-// ----- field accessors ------------------------------------------------------
-
-/// Borrowed, not owned: the fleet dashboard runs these over every Application
-/// in a cluster, and there can be thousands.
 fn str_at<'a>(d: &'a Value, p: &str) -> &'a str {
     d.pointer(p).and_then(Value::as_str).unwrap_or_default()
 }
 
-/// `status.sync.status`: `Synced`, `OutOfSync`, or `Unknown`.
 pub fn sync_status(app: &DynamicObject) -> &str {
     str_at(&app.data, "/status/sync/status")
 }
 
-/// `status.health.status`: `Healthy`, `Progressing`, `Degraded`, `Missing`.
 pub fn health_status(app: &DynamicObject) -> &str {
     str_at(&app.data, "/status/health/status")
 }
 
-/// `status.operationState.phase`: `Running`, `Terminating`, `Succeeded`,
-/// `Failed` or `Error`. It describes the last operation until the controller
-/// picks up the next one.
+// `status.operationState.phase`: `Running`, `Terminating`, `Succeeded`,
+// `Failed` or `Error`. It describes the last operation until the controller
+// picks up the next one.
 fn operation_phase(app: &DynamicObject) -> &str {
     str_at(&app.data, "/status/operationState/phase")
 }
 
-/// A sync was requested (top-level `operation`, which the controller clears
-/// when it finishes) and the controller has not finished it.
+// A sync was requested (top-level `operation`, which the controller clears
+// when it finishes) and the controller has not finished it.
 pub fn operation_requested(app: &DynamicObject) -> bool {
     app.data.get("operation").is_some_and(|o| !o.is_null())
 }
 
-/// Whether a sync is waiting for the controller or running.
 pub fn operation_in_flight(app: &DynamicObject) -> bool {
     operation_requested(app) || matches!(operation_phase(app), "Running" | "Terminating")
 }
 
-/// The SYNC column. `status.sync.status` does not change while an Application
-/// that was already `Synced` syncs again, so an operation in flight reads
-/// `Syncing` instead.
+// The SYNC column. `status.sync.status` does not change while an Application
+// that was already `Synced` syncs again, so an operation in flight reads
+// `Syncing` instead.
 pub fn sync_cell(app: &DynamicObject) -> &str {
     if operation_in_flight(app) {
         "Syncing"
@@ -394,22 +333,16 @@ pub fn sync_cell(app: &DynamicObject) -> &str {
     }
 }
 
-/// One entry of `status.operationState.syncResult.resources[]`: what the
-/// current or last sync did to one object, hooks included.
 #[derive(Debug, Clone)]
 pub struct SyncResult {
     pub kind: String,
     pub group: String,
     pub namespace: String,
     pub name: String,
-    /// `Synced`, `SyncFailed`, `Pruned` or `PruneSkipped`.
     pub status: String,
     pub message: String,
-    /// `PreSync`, `Sync`, `PostSync`, `SyncFail`; empty for a plain resource.
     pub hook_type: String,
-    /// `Running`, `Terminating`, `Succeeded`, `Failed` or `Error`; hooks only.
     pub hook_phase: String,
-    /// Resolved by the app layer, like [`ManagedResource::plural`].
     pub plural: String,
 }
 
@@ -418,7 +351,6 @@ impl SyncResult {
         self.status == "SyncFailed" || matches!(self.hook_phase.as_str(), "Failed" | "Error")
     }
 
-    /// A failed hook is listed as failed, not also as running.
     fn hook_running(&self) -> bool {
         !self.hook_type.is_empty()
             && !self.failed()
@@ -443,7 +375,6 @@ impl SyncResult {
     }
 }
 
-/// `status.operationState.syncResult.resources[]`, with `plural` left empty.
 pub fn sync_results(app: &DynamicObject) -> Vec<SyncResult> {
     let s = |v: &Value, k: &str| str_at(v, k).to_string();
     app.data
@@ -467,8 +398,8 @@ pub fn sync_results(app: &DynamicObject) -> Vec<SyncResult> {
         .unwrap_or_default()
 }
 
-/// The revision actually deployed. Argo writes it to `status.sync.revision`;
-/// mid-operation only the sync result carries it.
+// The revision actually deployed. Argo writes it to `status.sync.revision`;
+// mid-operation only the sync result carries it.
 pub fn revision(app: &DynamicObject) -> &str {
     // A multi-source Application records one revision per source, in
     // `spec.sources` order, under the plural field and nothing under the
@@ -487,24 +418,21 @@ pub fn revision(app: &DynamicObject) -> &str {
     ""
 }
 
-/// `spec.project`.
 pub fn project(app: &DynamicObject) -> &str {
     str_at(&app.data, "/spec/project")
 }
 
-/// One source an Application deploys from, with the revision deployed from it.
 pub struct Source {
     pub repo_url: String,
-    /// `path`, `chart`, `ref` and `targetRevision`, whichever the source sets.
     pub detail: String,
     pub revision: String,
 }
 
-/// Every source, in `spec.sources` order.
-///
-/// A multi-source Application pairs `spec.sources[i]` with
-/// `status.sync.revisions[i]`, so a chart and the repository holding its values
-/// each show where they came from instead of only the first one appearing.
+// Every source, in `spec.sources` order.
+//
+// A multi-source Application pairs `spec.sources[i]` with
+// `status.sync.revisions[i]`, so a chart and the repository holding its values
+// each show where they came from instead of only the first one appearing.
 pub fn sources(app: &DynamicObject) -> Vec<Source> {
     let d = &app.data;
     let url = |v: &Value| {
@@ -549,8 +477,6 @@ pub fn sources(app: &DynamicObject) -> Vec<Source> {
     }
 }
 
-/// Whether the Application syncs on its own. See [`AutoSync`] for why this is
-/// three states rather than a boolean.
 pub fn auto_sync(app: &DynamicObject) -> AutoSync {
     if let Some(automated) = app.data.pointer("/spec/syncPolicy/automated")
         && !automated.is_null()
@@ -573,9 +499,6 @@ pub fn auto_sync(app: &DynamicObject) -> AutoSync {
     }
 }
 
-/// Resources targeted by an in-flight selective sync (`operation.sync.resources[]`
-/// or `status.operationState.operation.sync.resources[]`). Empty when no
-/// operation is in flight or when the sync targets the whole Application.
 pub fn operation_sync_resources(app: &DynamicObject) -> Vec<ResourceRef> {
     if !operation_in_flight(app) {
         return Vec::new();
@@ -613,9 +536,6 @@ pub fn operation_sync_resources(app: &DynamicObject) -> Vec<ResourceRef> {
         .collect()
 }
 
-/// The objects the Application manages, straight out of `status.resources[]`.
-/// `plural` is left empty here; the app layer fills it in once it has resolved
-/// each kind against the cluster.
 pub fn managed_resources(app: &DynamicObject) -> Vec<ManagedResource> {
     let syncing_refs = operation_sync_resources(app);
     let syncing: HashSet<(&str, &str, &str, &str)> = syncing_refs
@@ -677,14 +597,14 @@ pub fn managed_resources(app: &DynamicObject) -> Vec<ManagedResource> {
         .unwrap_or_default()
 }
 
-/// `status.conditions[]` on an ApplicationSet: `ErrorOccurred` wins over
-/// `ResourcesUpToDate` when both are stale, and the words match ones the
-/// rest of the app already colors (`Error` red, `Synced` green) rather than
-/// invent a status vocabulary of one.
-///
-/// `ResourcesUpToDate` is the condition *type*; the controller reuses the
-/// name `ApplicationSetUpToDate` as its *reason*, which reads like a type at
-/// a glance but never appears in `type` itself.
+// `status.conditions[]` on an ApplicationSet: `ErrorOccurred` wins over
+// `ResourcesUpToDate` when both are stale, and the words match ones the
+// rest of the app already colors (`Error` red, `Synced` green) rather than
+// invent a status vocabulary of one.
+//
+// `ResourcesUpToDate` is the condition *type*; the controller reuses the
+// name `ApplicationSetUpToDate` as its *reason*, which reads like a type at
+// a glance but never appears in `type` itself.
 pub fn applicationset_status(appset: &DynamicObject) -> &'static str {
     let is_true = |t: &str| {
         appset
@@ -707,8 +627,6 @@ pub fn applicationset_status(appset: &DynamicObject) -> &'static str {
     }
 }
 
-/// The `ErrorOccurred` condition's message, when that is why the status reads
-/// `Error`.
 fn applicationset_error(appset: &DynamicObject) -> Option<&str> {
     appset
         .data
@@ -723,9 +641,6 @@ fn applicationset_error(appset: &DynamicObject) -> Option<&str> {
         .and_then(Value::as_str)
 }
 
-/// Which generator types are configured, in `spec.generators` order. `matrix`
-/// and `merge` generators wrap others, so those unwrap one level to name what
-/// they combine instead of reporting "matrix" for every cluster this produces.
 pub fn generators(appset: &DynamicObject) -> Vec<String> {
     appset
         .data
@@ -755,10 +670,6 @@ fn generator_names(generator: &Value) -> Vec<String> {
     names
 }
 
-/// Findings for an ApplicationSet opened directly. sofka evaluates no
-/// generator itself: `status.resources[]` is Argo's own record of every
-/// Application the generators produced, one entry per app in the same shape
-/// `managed_resources` reads for an Application's own managed objects.
 pub fn describe_applicationset(
     appset: &DynamicObject,
     subject: &str,
@@ -822,8 +733,6 @@ pub fn describe_applicationset(
     out
 }
 
-/// The `spec.destination` server URL (preferred) or registered cluster name,
-/// for the app layer to resolve against the kubeconfig.
 pub fn destination_ref(app: &DynamicObject) -> (&str, &str) {
     (
         str_at(&app.data, "/spec/destination/server"),
@@ -831,23 +740,23 @@ pub fn destination_ref(app: &DynamicObject) -> (&str, &str) {
     )
 }
 
-/// The kubeconfig context serving a `spec.destination.name`, from
-/// `(context name, cluster entry name)` pairs in kubeconfig order.
-///
-/// Argo registers a cluster under a free-form name, and a kubeconfig rarely
-/// spells the context the same way. Three tiers, first hit wins: a context
-/// named exactly `name`; a context whose cluster entry is named `name`; a
-/// context whose cluster entry ends in `/name` — the EKS shape, where
-/// `aws eks update-kubeconfig` names the entry by ARN
-/// (`arn:aws:eks:…:cluster/eks-dev-general`) while Argo holds the bare
-/// cluster name. Within a tier the first context in file order wins, so a
-/// short alias and the full name pointing at one cluster both resolve.
-///
-/// Two guards. The ARN tail is only trusted when exactly one cluster entry
-/// carries it — the same bare name in two accounts or regions is ambiguous,
-/// and guessing would send `:ctx` to the wrong cluster. And Argo's reserved
-/// `in-cluster` is matched by an exact context name only: a cluster entry
-/// that happens to be called that must not turn the local Application remote.
+// The kubeconfig context serving a `spec.destination.name`, from
+// `(context name, cluster entry name)` pairs in kubeconfig order.
+//
+// Argo registers a cluster under a free-form name, and a kubeconfig rarely
+// spells the context the same way. Three tiers, first hit wins: a context
+// named exactly `name`; a context whose cluster entry is named `name`; a
+// context whose cluster entry ends in `/name` — the EKS shape, where
+// `aws eks update-kubeconfig` names the entry by ARN
+// (`arn:aws:eks:…:cluster/eks-dev-general`) while Argo holds the bare
+// cluster name. Within a tier the first context in file order wins, so a
+// short alias and the full name pointing at one cluster both resolve.
+//
+// Two guards. The ARN tail is only trusted when exactly one cluster entry
+// carries it — the same bare name in two accounts or regions is ambiguous,
+// and guessing would send `:ctx` to the wrong cluster. And Argo's reserved
+// `in-cluster` is matched by an exact context name only: a cluster entry
+// that happens to be called that must not turn the local Application remote.
 pub fn context_for_name(name: &str, contexts: &[(String, String)]) -> Option<String> {
     if name.is_empty() {
         return None;
@@ -875,13 +784,12 @@ pub fn context_for_name(name: &str, contexts: &[(String, String)]) -> Option<Str
     })
 }
 
-/// `spec.destination.namespace`.
 pub fn destination_namespace(app: &DynamicObject) -> &str {
     str_at(&app.data, "/spec/destination/namespace")
 }
 
-/// The Application managing `obj`, from Argo's tracking metadata. The
-/// annotation is preferred: exact, and not subject to the label length cap.
+// The Application managing `obj`, from Argo's tracking metadata. The
+// annotation is preferred: exact, and not subject to the label length cap.
 pub fn owner_ref(obj: &DynamicObject) -> Option<OwnerRef> {
     let annotated = obj
         .metadata
@@ -893,21 +801,21 @@ pub fn owner_ref(obj: &DynamicObject) -> Option<OwnerRef> {
         .and_then(|id| id.split(':').next())
         .filter(|v| !v.is_empty());
     if let Some(instance) = annotated {
-        return Some(parse_instance(instance, true));
+        return Some(parse_instance(instance, TrackingSource::Annotation));
     }
     let labels = obj.metadata.labels.as_ref()?;
     let instance = INSTANCE_LABELS
         .iter()
         .find_map(|k| labels.get(*k))
         .filter(|v| !v.is_empty())?;
-    Some(parse_instance(instance, false))
+    Some(parse_instance(instance, TrackingSource::InstanceLabel))
 }
 
-/// Whether `obj` names `uid` among its `ownerReferences`.
-///
-/// `status.resources[]` is flat: it holds what the Application applies, not what
-/// those objects went on to create. The parent/child edges exist only on the
-/// children themselves.
+// Whether `obj` names `uid` among its `ownerReferences`.
+//
+// `status.resources[]` is flat: it holds what the Application applies, not what
+// those objects went on to create. The parent/child edges exist only on the
+// children themselves.
 pub fn owned_by(obj: &DynamicObject, uid: &str) -> bool {
     !uid.is_empty()
         && obj
@@ -917,8 +825,6 @@ pub fn owned_by(obj: &DynamicObject, uid: &str) -> bool {
             .is_some_and(|refs| refs.iter().any(|r| r.uid == uid))
 }
 
-/// A one-word state for a descendant, or empty when the kind has nothing worth
-/// summarising on a tree line.
 pub fn descendant_state(obj: &DynamicObject) -> Cow<'_, str> {
     // A pod stuck pulling or crash-looping reports `Running`-adjacent phases
     // that hide the reason, so the waiting reason wins when there is one.
@@ -950,13 +856,12 @@ pub fn descendant_state(obj: &DynamicObject) -> Cow<'_, str> {
     }
 }
 
-/// Whether `spec.replicas` is explicitly zero. An absent value defaults to one,
-/// and list responses omit per-item kinds, so the caller supplies the kind.
+// Whether `spec.replicas` is explicitly zero. An absent value defaults to one,
+// and list responses omit per-item kinds, so the caller supplies the kind.
 pub fn scaled_to_zero(obj: &DynamicObject) -> bool {
     obj.data.pointer("/spec/replicas").and_then(Value::as_i64) == Some(0)
 }
 
-/// The first container waiting reason, e.g. `CrashLoopBackOff`.
 fn waiting_reason(obj: &DynamicObject) -> Option<&str> {
     obj.data
         .pointer("/status/containerStatuses")
@@ -966,17 +871,17 @@ fn waiting_reason(obj: &DynamicObject) -> Option<&str> {
         .filter(|r| !r.is_empty())
 }
 
-/// `Complete` or `Failed` from a Job's conditions.
-///
-/// Searched by type rather than by position: the job controller holds the
-/// terminal condition back until every pod is gone and marks the outcome with
-/// `SuccessCriteriaMet` or `FailureTarget` meanwhile, so on any supported
-/// Kubernetes the first true condition is not the one that says how it ended.
-///
-/// `FailureTarget` and `SuccessCriteriaMet` are surfaced too, mapped the same
-/// way `col_job_status` maps them for the Jobs table: a Job can sit in that
-/// delay for a while, and the search must see a failure the moment the
-/// controller commits to it rather than wait for pod cleanup to finish.
+// `Complete` or `Failed` from a Job's conditions.
+//
+// Searched by type rather than by position: the job controller holds the
+// terminal condition back until every pod is gone and marks the outcome with
+// `SuccessCriteriaMet` or `FailureTarget` meanwhile, so on any supported
+// Kubernetes the first true condition is not the one that says how it ended.
+//
+// `FailureTarget` and `SuccessCriteriaMet` are surfaced too, mapped the same
+// way `col_job_status` maps them for the Jobs table: a Job can sit in that
+// delay for a while, and the search must see a failure the moment the
+// controller commits to it rather than wait for pod cleanup to finish.
 fn job_state(obj: &DynamicObject) -> Option<&str> {
     let conditions = obj
         .data
@@ -999,48 +904,45 @@ fn job_state(obj: &DynamicObject) -> Option<&str> {
     }
 }
 
-/// Whether `app` lists this object in `status.resources[]`.
-///
-/// Two Argo CD instances in one cluster can hold same-named Applications, and
-/// the tracking metadata rarely says which namespace to look in.
+// Whether `app` lists this object in `status.resources[]`.
+//
+// Two Argo CD instances in one cluster can hold same-named Applications, and
+// the tracking metadata rarely says which namespace to look in.
 pub fn manages(app: &DynamicObject, kind: &str, group: &str, namespace: &str, name: &str) -> bool {
-    // Reads `status.resources[]` in place: an Application can list hundreds of
-    // resources, and this only needs to know whether one of them is ours.
     app.data
         .pointer("/status/resources")
         .and_then(Value::as_array)
         .is_some_and(|rs| {
             rs.iter().any(|r| {
                 let f = |k: &str| r.get(k).and_then(Value::as_str).unwrap_or_default();
-                f("kind") == kind && f("group") == group && f("name") == name
-                    // Cluster-scoped objects carry no namespace on either side.
+                f("kind") == kind
+                    && f("group") == group
+                    && f("name") == name
                     && f("namespace") == namespace
             })
         })
 }
 
-/// Split Argo's instance name into namespace and name.
-///
-/// Argo writes `<namespace>_<name>` for an Application outside its own
-/// namespace, a bare `<name>` otherwise. Kubernetes forbids underscores in both
-/// names and namespaces, so the first one is unambiguously the separator.
-fn parse_instance(instance: &str, exact: bool) -> OwnerRef {
+// Split Argo's instance name into namespace and name.
+//
+// Argo writes `<namespace>_<name>` for an Application outside its own
+// namespace, a bare `<name>` otherwise. Kubernetes forbids underscores in both
+// names and namespaces, so the first one is unambiguously the separator.
+fn parse_instance(instance: &str, source: TrackingSource) -> OwnerRef {
     match instance.split_once('_') {
         Some((ns, name)) if !ns.is_empty() && !name.is_empty() => OwnerRef {
             name: name.to_string(),
             namespace: Some(ns.to_string()),
-            exact,
+            source,
         },
         _ => OwnerRef {
             name: instance.to_string(),
             namespace: None,
-            exact,
+            source,
         },
     }
 }
 
-/// The condition that best explains the Application's state, by
-/// [`CONDITION_PRIORITY`], falling back to the first condition present.
 fn primary_condition(app: &DynamicObject) -> Option<(String, String)> {
     let conds = app
         .data
@@ -1071,15 +973,11 @@ fn primary_condition(app: &DynamicObject) -> Option<(String, String)> {
     None
 }
 
-// ----- findings -------------------------------------------------------------
-
-/// Render the Application into ranked findings with jump targets.
 pub fn describe(ev: &Evidence, now: i64) -> Vec<Finding> {
     let mut out = Vec::new();
 
     let Some(app) = &ev.app else {
         return match (&ev.via, &ev.owner) {
-            // Opened from an object carrying no Argo CD tracking at all.
             (Some(via), None) => vec![
                 finding(0, Level::Info, format!("{via} is not managed by Argo CD")),
                 finding(
@@ -1088,9 +986,7 @@ pub fn describe(ev: &Evidence, now: i64) -> Vec<Finding> {
                     "no tracking-id annotation or instance label found",
                 ),
             ],
-            // The tracking annotation is written only by Argo, so one that
-            // names a missing Application is a genuinely broken reference.
-            (Some(via), Some(owner)) if owner.exact => vec![
+            (Some(via), Some(owner)) if owner.is_annotation() => vec![
                 finding(
                     0,
                     Level::Warn,
@@ -1105,10 +1001,6 @@ pub fn describe(ev: &Evidence, now: i64) -> Vec<Finding> {
                     },
                 ),
             ],
-            // Only an instance label matched, and no Application by that name
-            // claims the object. Helm stamps the same label on everything it
-            // installs, so this reads as "not Argo's" rather than as a broken
-            // Argo reference.
             (Some(via), Some(owner)) => vec![
                 finding(0, Level::Info, format!("{via} is not managed by Argo CD")),
                 finding(
@@ -1134,7 +1026,6 @@ pub fn describe(ev: &Evidence, now: i64) -> Vec<Finding> {
         headline(ev, app, display_sync, health, now),
     ));
 
-    // Application block.
     out.push(finding(0, Level::Heading, "Application"));
     let project = project(app);
     if !project.is_empty() {
@@ -1158,8 +1049,6 @@ pub fn describe(ev: &Evidence, now: i64) -> Vec<Finding> {
         format!("auto-sync: {}", auto.detail()),
     ));
     let sources = sources(app);
-    // Shown per source when they each carry one, so it would only be repeated
-    // here. Without them this is the only place a revision appears at all.
     let per_source_revisions = sources.len() > 1 && sources.iter().any(|s| !s.revision.is_empty());
     let rev = revision(app);
     if !per_source_revisions && !rev.is_empty() {
@@ -1172,7 +1061,6 @@ pub fn describe(ev: &Evidence, now: i64) -> Vec<Finding> {
 
     out.extend(operation_findings(ev, app, now));
 
-    // Source block.
     out.push(finding(0, Level::Heading, "Source"));
     if sources.is_empty() {
         out.push(finding(1, Level::Info, "no source in spec"));
@@ -1180,8 +1068,6 @@ pub fn describe(ev: &Evidence, now: i64) -> Vec<Finding> {
     for source in &sources {
         out.push(finding(1, Level::Info, short(&source.repo_url)));
         let mut detail = source.detail.clone();
-        // With one source the revision is already on the Application block. With
-        // several there is no single deployed revision, so each carries its own.
         if sources.len() > 1 && !source.revision.is_empty() {
             if !detail.is_empty() {
                 detail.push_str(" · ");
@@ -1193,7 +1079,6 @@ pub fn describe(ev: &Evidence, now: i64) -> Vec<Finding> {
         }
     }
 
-    // Managed resources.
     out.push(finding(
         0,
         Level::Heading,
@@ -1202,8 +1087,6 @@ pub fn describe(ev: &Evidence, now: i64) -> Vec<Finding> {
     if ev.resources.is_empty() {
         out.push(finding(1, Level::Info, "none reported"));
     }
-    // Two managed resources can differ only by API group, and would otherwise
-    // be two identical-looking rows.
     let mut seen: HashMap<(&str, &str, &str), usize> = HashMap::new();
     for r in &ev.resources {
         *seen
@@ -1228,7 +1111,6 @@ pub fn describe(ev: &Evidence, now: i64) -> Vec<Finding> {
         ));
     }
 
-    // What's blocking, or that nothing is.
     out.push(finding(0, Level::Heading, "Blocking"));
     for (level, text) in sync_summary(ev, app, sync, health) {
         out.push(finding(1, level, text));
@@ -1238,8 +1120,6 @@ pub fn describe(ev: &Evidence, now: i64) -> Vec<Finding> {
 }
 
 fn headline(ev: &Evidence, app: &DynamicObject, sync: &str, health: &str, now: i64) -> String {
-    // Opened from a managed object, the useful headline is the relationship,
-    // not the Application alone.
     let subject = match &ev.via {
         Some(via) => format!("{via} is managed by {}", ev.subject),
         None => ev.subject.clone(),
@@ -1250,30 +1130,22 @@ fn headline(ev: &Evidence, app: &DynamicObject, sync: &str, health: &str, now: i
         ("", h) => format!("{subject}: {h}"),
         (s, h) => format!("{subject}: {s} / {h}"),
     };
-    // A degraded Application that just broke and one that has sat broken for
-    // a week look identical without this — Argo updates the timestamp on
-    // every health transition, healthy or not, so it always names how long
-    // the *current* state has held.
     match health_since(app, now) {
         Some(since) if !health.is_empty() => format!("{base} (since {since})"),
         _ => base,
     }
 }
 
-/// How long an Application has held its current health, from
-/// `status.health.lastTransitionTime`. `None` when Argo hasn't written the
-/// field (older versions may not), it doesn't parse, or it is somehow ahead
-/// of `now` (clock skew, not a real case worth reporting as negative).
+// How long an Application has held its current health, from
+// `status.health.lastTransitionTime`. `None` when Argo hasn't written the
+// field (older versions may not), it doesn't parse, or it is somehow ahead
+// of `now` (clock skew, not a real case worth reporting as negative).
 pub fn health_since(app: &DynamicObject, now: i64) -> Option<String> {
     ago(app, "/status/health/lastTransitionTime", now)
 }
 
-/// How many failed or running sync results to list before summarising the rest.
 const MAX_SYNC_RESULTS: usize = 10;
 
-/// The current sync, or the last one: its phase, message, and the objects it
-/// failed on or is still running hooks for. Empty for an Application no
-/// operation has ever synced.
 fn operation_findings(ev: &Evidence, app: &DynamicObject, now: i64) -> Vec<Finding> {
     let requested = operation_requested(app);
     let phase = operation_phase(app);
@@ -1365,8 +1237,6 @@ fn operation_findings(ev: &Evidence, app: &DynamicObject, now: i64) -> Vec<Findi
     out
 }
 
-/// How long ago the timestamp at `pointer` was, or `None` when it is absent,
-/// unparseable, or ahead of `now`.
 fn ago(app: &DynamicObject, pointer: &str, now: i64) -> Option<String> {
     let secs = str_at(&app.data, pointer)
         .parse::<Timestamp>()
@@ -1378,14 +1248,12 @@ fn ago(app: &DynamicObject, pointer: &str, now: i64) -> Option<String> {
 fn headline_level(sync: &str, health: &str) -> Level {
     match health {
         "Degraded" | "Missing" | "Unknown" => Level::Critical,
-        // A rollout in flight is not a fault.
         "Progressing" => Level::Info,
         "Healthy" if sync == "Synced" => Level::Good,
         _ => Level::Warn,
     }
 }
 
-/// `path` / `chart` plus `targetRevision`, whichever the source declares.
 fn source_detail(source: &Value) -> String {
     let mut parts = Vec::new();
     for (label, field) in [
@@ -1405,22 +1273,16 @@ fn source_detail(source: &Value) -> String {
     parts.join(" · ")
 }
 
-/// Whether the Application is unhealthy and nothing in its own status says why.
-///
-/// True is the case worth searching the cluster for: with
-/// `controller.resource.health.persist` off, which is the Argo CD default,
-/// `status.resources[].health` is never written and the health rolled up to the
-/// Application is all there is.
+// Whether the Application is unhealthy and nothing in its own status says why.
+//
+// True is the case worth searching the cluster for: with
+// `controller.resource.health.persist` off, which is the Argo CD default,
+// `status.resources[].health` is never written and the health rolled up to the
+// Application is all there is.
 pub fn health_unexplained(app: &DynamicObject, resources: &[ManagedResource]) -> bool {
     matches!(health_status(app), "Degraded" | "Missing") && health_causes(app, resources).is_empty()
 }
 
-/// The causes that account for an Application being unhealthy, most serious
-/// first. Empty when its status names none.
-///
-/// Drift is left out: an OutOfSync resource says the cluster differs from git,
-/// which is not a reason anything is Degraded, and treating it as one hides the
-/// real fault. Suspension is left out for the same reason.
 fn health_causes(app: &DynamicObject, resources: &[ManagedResource]) -> Vec<(Level, String)> {
     let mut out = Vec::new();
 
@@ -1460,9 +1322,6 @@ fn health_causes(app: &DynamicObject, resources: &[ManagedResource]) -> Vec<(Lev
     out
 }
 
-/// Why the Application will not reconcile on its own. Kept apart from
-/// [`health_causes`] because a suspended sync policy explains why nothing is
-/// being fixed, never why something is broken.
 fn policy_causes(app: &DynamicObject) -> Vec<(Level, String)> {
     if auto_sync(app) == AutoSync::Suspended {
         return vec![(
@@ -1473,12 +1332,12 @@ fn policy_causes(app: &DynamicObject) -> Vec<(Level, String)> {
     Vec::new()
 }
 
-/// Managed resources the cluster no longer matches, each with the way it
-/// differs. The field-level diff is computed by Argo CD's controller and never
-/// written to the Application, so a resource that exists on both sides can only
-/// be pointed at `argocd app diff`. Per-resource health is only there when
-/// `controller.resource.health.persist` is on, so without it a resource that
-/// was never created can't be told apart from one that differs.
+// Managed resources the cluster no longer matches, each with the way it
+// differs. The field-level diff is computed by Argo CD's controller and never
+// written to the Application, so a resource that exists on both sides can only
+// be pointed at `argocd app diff`. Per-resource health is only there when
+// `controller.resource.health.persist` is on, so without it a resource that
+// was never created can't be told apart from one that differs.
 fn drift_causes(app: &DynamicObject, resources: &[ManagedResource]) -> Vec<(Level, String)> {
     let mut out = Vec::new();
     let drifted: Vec<&ManagedResource> =
@@ -1517,8 +1376,6 @@ fn drift_causes(app: &DynamicObject, resources: &[ManagedResource]) -> Vec<(Leve
     out
 }
 
-/// What is stopping this Application from being synced and healthy, most
-/// serious first, or a single line saying nothing is.
 fn sync_summary(
     ev: &Evidence,
     app: &DynamicObject,
@@ -1583,7 +1440,6 @@ fn finding(indent: u8, level: Level, text: impl Into<String>) -> Finding {
     }
 }
 
-/// Join a label and a message, dropping the message when empty.
 fn join(label: &str, message: &str) -> String {
     if message.is_empty() {
         label.to_string()
@@ -1592,12 +1448,10 @@ fn join(label: &str, message: &str) -> String {
     }
 }
 
-/// Trim to something that fits on a line.
 fn short(s: &str) -> String {
     crate::text::ellipsize(s.trim(), 80)
 }
 
-/// Abbreviate a git SHA, leaving chart versions and branch names alone.
 fn short_revision(rev: &str) -> String {
     let rev = rev.trim();
     if rev.len() >= 40 && rev.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -1628,7 +1482,6 @@ mod tests {
         serde_json::from_value(value).expect("valid Application")
     }
 
-    /// A Synced/Healthy Application with one managed Deployment.
     fn healthy() -> DynamicObject {
         app(json!({
             "apiVersion": "argoproj.io/v1alpha1",
@@ -1680,9 +1533,6 @@ mod tests {
         findings.iter().map(|f| f.text.clone()).collect()
     }
 
-    /// Argo CD only fills in `status.resources[].health` when
-    /// `controller.resource.health.persist` is turned on, which it is not by
-    /// default, so an unhealthy Application usually says nothing about why.
     #[test]
     fn degraded_health_with_a_silent_resource_list_is_unexplained() {
         let mut obj = healthy();
@@ -1743,7 +1593,6 @@ mod tests {
                 self_heal: true
             }
         );
-        // The column stays at the three states; the flags live in the view.
         let on = AutoSync::On {
             prune: true,
             self_heal: true,
@@ -1752,8 +1601,6 @@ mod tests {
         assert_eq!(on.detail(), "on (prune, selfHeal)");
     }
 
-    /// A missing `automated` block is only "suspended" when sofka stashed it;
-    /// otherwise the Application is simply synced by hand.
     #[test]
     fn missing_automated_is_manual_unless_sofka_stashed_it() {
         let mut obj = healthy();
@@ -1799,8 +1646,6 @@ mod tests {
         );
     }
 
-    /// Argo computes some health from live state without publishing it per
-    /// resource, so the summary must say that rather than restate the headline.
     #[test]
     fn a_degraded_application_no_resource_explains_says_so() {
         let mut obj = healthy();
@@ -1834,8 +1679,6 @@ mod tests {
         );
     }
 
-    /// The status says which way a resource drifted even though it never
-    /// carries the diff itself.
     #[test]
     fn out_of_sync_resources_say_how_they_drifted() {
         let mut obj = healthy();
@@ -1859,15 +1702,12 @@ mod tests {
                 .any(|t| t == "Service/new is OutOfSync: in git but not created in the cluster"),
             "{texts:?}"
         );
-        // Both differences are fully explained; there is no diff to go look at.
         assert!(
             !texts.iter().any(|t| t.starts_with("field-level diff")),
             "{texts:?}"
         );
     }
 
-    /// Argo CD does not persist per-resource health by default, so an
-    /// OutOfSync resource without it may never have been created.
     #[test]
     fn out_of_sync_without_resource_health_does_not_claim_a_live_object() {
         let mut obj = healthy();
@@ -1893,7 +1733,6 @@ mod tests {
         );
     }
 
-    /// A rollout in flight is not a fault, an unknown health is.
     #[test]
     fn headline_level_follows_the_sync_health_pair() {
         let at = |sync: &str, health: &str| {
@@ -1910,9 +1749,6 @@ mod tests {
         }
     }
 
-    /// `status.health.lastTransitionTime` is the same field regardless of
-    /// which way health changed, so age reads the same for a recovery as for
-    /// a fresh break.
     #[test]
     fn health_since_reads_the_health_transition_timestamp() {
         let mut obj = healthy();
@@ -1921,8 +1757,6 @@ mod tests {
         assert_eq!(health_since(&obj, now).as_deref(), Some("4m"));
     }
 
-    /// Older Argo CD versions may not write the field at all, and a clock
-    /// skewed ahead of ours must not report a negative age.
     #[test]
     fn health_since_is_none_without_a_usable_timestamp() {
         let missing = healthy();
@@ -1937,8 +1771,6 @@ mod tests {
         assert_eq!(health_since(&future, 1_700_000_000 - 300), None);
     }
 
-    /// The headline separates something that just broke from something
-    /// that's been sitting broken for a week — the whole point of nr5.
     #[test]
     fn the_headline_names_how_long_the_current_health_has_held() {
         let now = 1_700_000_000;
@@ -1952,16 +1784,12 @@ mod tests {
         );
     }
 
-    /// No timestamp, no guess: the headline reads exactly as it did before
-    /// this field existed.
     #[test]
     fn the_headline_omits_staleness_without_a_timestamp() {
         let out = describe(&evidence(healthy(), Destination::Current), now_secs());
         assert_eq!(out[0].text, "Application/guestbook: Synced / Healthy");
     }
 
-    /// A failed operation is the immediate cause and outranks the conditions
-    /// Argo leaves behind it.
     #[test]
     fn a_failed_operation_is_reported_before_conditions() {
         let mut obj = healthy();
@@ -1986,7 +1814,6 @@ mod tests {
         assert!(operation < condition, "{summary:?}");
     }
 
-    /// `ComparisonError` outranks the warnings Argo reports alongside it.
     #[test]
     fn comparison_error_wins_over_a_shared_resource_warning() {
         let mut obj = healthy();
@@ -2021,8 +1848,6 @@ mod tests {
         );
     }
 
-    /// A destination name matches a context by its own name, by its cluster
-    /// entry, or by the last `/` segment of that entry (the EKS ARN shape).
     #[test]
     fn destination_name_resolves_by_context_cluster_or_arn_tail() {
         let arn = |c: &str| format!("arn:aws:eks:us-east-1:1:cluster/{c}");
@@ -2035,8 +1860,6 @@ mod tests {
         ];
         let resolve = |n: &str| context_for_name(n, &contexts);
 
-        // An exact context name wins over an alias sharing the cluster,
-        // whichever of the two the kubeconfig lists first.
         assert_eq!(
             resolve("eks-dev-general").as_deref(),
             Some("eks-dev-general")
@@ -2046,22 +1869,17 @@ mod tests {
             Some("eks-prod-general")
         );
         assert_eq!(resolve("prod").as_deref(), Some("prod"));
-        // The cluster entry name.
         assert_eq!(resolve("staging-cluster").as_deref(), Some("staging"));
-        // The ARN tail, when only an alias serves the cluster.
         let alias_only = vec![("prod".to_string(), arn("eks-prod-general"))];
         assert_eq!(
             context_for_name("eks-prod-general", &alias_only).as_deref(),
             Some("prod")
         );
-        // Not a suffix match: `general` is not the tail of the ARN.
         assert_eq!(resolve("general"), None);
         assert_eq!(resolve("nowhere"), None);
         assert_eq!(resolve(""), None);
     }
 
-    /// The same bare cluster name in two accounts is not a match: guessing
-    /// would switch to the wrong cluster. Two contexts on one entry are fine.
     #[test]
     fn ambiguous_arn_tail_does_not_resolve() {
         let contexts = vec![
@@ -2079,8 +1897,6 @@ mod tests {
             ),
         ];
         assert_eq!(context_for_name("eks-general", &contexts), None);
-        // Drop the second account and the tail is unique again, with the
-        // first of the two contexts on that entry.
         let unique = vec![contexts[0].clone(), contexts[2].clone()];
         assert_eq!(
             context_for_name("eks-general", &unique).as_deref(),
@@ -2088,9 +1904,6 @@ mod tests {
         );
     }
 
-    /// Argo's reserved local name is only claimed by a context called exactly
-    /// that; a cluster entry called `in-cluster` under another context name
-    /// leaves the convention to decide.
     #[test]
     fn in_cluster_matches_an_exact_context_only() {
         let by_entry = vec![("local".to_string(), "in-cluster".to_string())];
@@ -2100,15 +1913,12 @@ mod tests {
             context_for_name("in-cluster", &by_context).as_deref(),
             Some("in-cluster")
         );
-        // Other names still match through the entry.
         assert_eq!(
             context_for_name("kind-local", &by_context).as_deref(),
             Some("in-cluster")
         );
     }
 
-    /// The whole point of [`Destination`]: a managed resource in another
-    /// cluster must not offer a jump that would resolve here.
     #[test]
     fn remote_destination_yields_no_jump_targets() {
         let ev = evidence(healthy(), Destination::Context("sandbox-east".into()));
@@ -2165,13 +1975,9 @@ mod tests {
                 .iter()
                 .any(|t| t == "path app · targetRevision v1.2.3")
         );
-        // One source, so the revision stays on the Application block.
         assert!(texts.iter().any(|t| t.starts_with("revision ")));
     }
 
-    /// Mid-sync Argo records the revisions only in the operation result, and
-    /// reading one field without the other shows the first source's revision
-    /// and none of the others'.
     #[test]
     fn sources_read_revisions_from_the_sync_result_too() {
         let mut obj = healthy();
@@ -2194,9 +2000,6 @@ mod tests {
         );
     }
 
-    /// Argo does not always publish per-source revisions. When it has not, the
-    /// Application-level one is the only revision there is, so dropping it
-    /// would leave none at all.
     #[test]
     fn multi_source_without_per_source_revisions_keeps_the_application_one() {
         let mut obj = healthy();
@@ -2214,7 +2017,6 @@ mod tests {
         );
     }
 
-    /// An empty `sources` list is not a declaration that there are none.
     #[test]
     fn an_empty_source_list_falls_back_to_the_single_source() {
         let mut obj = healthy();
@@ -2227,8 +2029,6 @@ mod tests {
         );
     }
 
-    /// A chart plus the repository holding its values is the common shape, and
-    /// showing only the first hides where the values came from.
     #[test]
     fn every_source_is_shown_with_the_revision_deployed_from_it() {
         let mut obj = healthy();
@@ -2265,7 +2065,6 @@ mod tests {
                 .any(|t| t == "ref values · targetRevision master · revision 9f7a301"),
             "{texts:?}"
         );
-        // No single deployed revision to put on the Application block.
         assert!(
             !texts.iter().any(|t| t.starts_with("revision ")),
             "{texts:?}"
@@ -2289,10 +2088,6 @@ mod tests {
         assert_eq!(out[0].text, "Application/gone not found");
     }
 
-    /// Chart versions and branch names are not SHAs and must survive intact.
-    /// Most Applications in the wild are multi-source, and those record their
-    /// revisions under the plural field only. Reading the singular one alone
-    /// leaves the column blank.
     #[test]
     fn multi_source_revisions_come_from_the_plural_field() {
         let mut obj = healthy();
@@ -2302,7 +2097,6 @@ mod tests {
         });
         assert_eq!(revision(&obj), "1.2.0");
 
-        // The singular field still wins when Argo wrote it.
         obj.data["status"]["sync"]["revision"] = json!("abc1234");
         assert_eq!(revision(&obj), "abc1234");
     }
@@ -2335,13 +2129,11 @@ mod tests {
             Some(OwnerRef {
                 name: "guestbook".into(),
                 namespace: None,
-                exact: true
+                source: TrackingSource::Annotation,
             })
         );
     }
 
-    /// Argo prefixes the namespace only for Applications outside its own, and
-    /// neither names nor namespaces may contain `_`, so the split is exact.
     #[test]
     fn tracking_id_carries_the_application_namespace_when_prefixed() {
         let obj = managed(json!({
@@ -2352,7 +2144,7 @@ mod tests {
             Some(OwnerRef {
                 name: "guestbook".into(),
                 namespace: Some("team-a".into()),
-                exact: true
+                source: TrackingSource::Annotation,
             })
         );
     }
@@ -2369,7 +2161,6 @@ mod tests {
         }
     }
 
-    /// The annotation is exact; the label is truncated at 63 characters.
     #[test]
     fn the_annotation_wins_over_the_label() {
         let obj = managed(json!({
@@ -2402,8 +2193,6 @@ mod tests {
         assert_eq!(out[0].level, Level::Info);
     }
 
-    /// Tracked but dangling: the Application was deleted, or renamed, and the
-    /// label was left behind. That is a warning, not "unmanaged".
     #[test]
     fn a_dangling_tracking_reference_is_a_warning() {
         let ev = Evidence {
@@ -2412,7 +2201,7 @@ mod tests {
             owner: Some(OwnerRef {
                 name: "gone".into(),
                 namespace: Some("argocd".into()),
-                exact: true,
+                source: TrackingSource::Annotation,
             }),
             app: None,
             destination: Destination::Current,
@@ -2429,14 +2218,12 @@ mod tests {
         assert_eq!(out[1].text, "looked in namespace argocd");
     }
 
-    /// Helm stamps `app.kubernetes.io/instance` on everything it installs, so a
-    /// label that matches no Application must not be reported as a broken Argo
-    /// reference.
     #[test]
     fn a_label_only_reference_that_matches_nothing_reads_as_unmanaged() {
         let obj = managed(json!({"labels": {"app.kubernetes.io/instance": "rke2-coredns"}}));
         let owner = owner_ref(&obj).expect("label is read");
-        assert!(!owner.exact);
+        assert_eq!(owner.source, TrackingSource::InstanceLabel);
+        assert!(!owner.is_annotation());
 
         let ev = Evidence {
             subject: "Application/rke2-coredns".into(),
@@ -2459,14 +2246,13 @@ mod tests {
 
     #[test]
     fn manages_matches_on_kind_group_namespace_and_name() {
-        let a = healthy(); // manages core Service/guestbook-ui in ns guestbook
+        let a = healthy();
         assert!(manages(&a, "Service", "", "guestbook", "guestbook-ui"));
         assert!(!manages(&a, "Deployment", "", "guestbook", "guestbook-ui"));
         assert!(!manages(&a, "Service", "", "other", "guestbook-ui"));
         assert!(!manages(&a, "Service", "", "guestbook", "other"));
     }
 
-    /// Kind names collide across groups; a Knative Service is not a core one.
     #[test]
     fn manages_does_not_confuse_kinds_from_different_groups() {
         let a = healthy();
@@ -2479,7 +2265,6 @@ mod tests {
         ));
     }
 
-    /// A cluster-scoped object carries no namespace on either side.
     #[test]
     fn manages_matches_cluster_scoped_objects() {
         let mut a = healthy();
@@ -2489,8 +2274,6 @@ mod tests {
         assert!(manages(&a, "ClusterRole", "", "", "reader"));
     }
 
-    /// The group from `status.resources[]` reaches the jump target's plural
-    /// lookup; losing it is how a Knative Service opens the core one.
     #[test]
     fn managed_resources_keep_their_api_group() {
         let mut a = healthy();
@@ -2530,8 +2313,6 @@ mod tests {
         assert!(texts(&out).iter().any(|t| t == "… and 3 more"));
     }
 
-    /// A Job carries its terminal condition after the newer staging one, and
-    /// both are true at once.
     #[test]
     fn a_jobs_outcome_is_read_by_condition_type_not_by_order() {
         let failed = app(json!({
@@ -2553,9 +2334,6 @@ mod tests {
         assert_eq!(descendant_state(&complete), "Complete");
     }
 
-    /// The controller commits to `FailureTarget` or `SuccessCriteriaMet` before
-    /// it terminates the pods, and that delay can last a while. The search must
-    /// not wait for cleanup to finish before it sees the outcome.
     #[test]
     fn a_jobs_interim_condition_is_read_before_the_terminal_one_lands() {
         let failing = app(json!({
@@ -2574,8 +2352,6 @@ mod tests {
         assert_eq!(descendant_state(&succeeding), "Completing");
     }
 
-    /// A job with no interim or terminal condition yet has nothing worth
-    /// summarising.
     #[test]
     fn a_job_without_a_terminal_condition_has_no_state() {
         let running = app(json!({
@@ -2603,10 +2379,6 @@ mod tests {
         assert_eq!(applicationset_status(&error), "Error");
         assert_eq!(applicationset_error(&error), Some("bad generator"));
 
-        // The controller's own reason string for this condition is
-        // `ApplicationSetUpToDate` — easy to mistake for the `type`, which is
-        // `ResourcesUpToDate`. This is the exact shape a real ApplicationSet
-        // reports once reconciled.
         let synced = appset(json!({
             "apiVersion": "argoproj.io/v1alpha1", "kind": "ApplicationSet",
             "metadata": {"name": "team-b"},
@@ -2627,8 +2399,6 @@ mod tests {
         assert_eq!(applicationset_status(&unknown), "Unknown");
     }
 
-    /// `matrix` and `merge` generators wrap others; the names they combine
-    /// matter more than the wrapper, so those unwrap one level.
     #[test]
     fn generators_unwraps_matrix_and_merge_but_not_a_plain_generator() {
         let a = appset(json!({
@@ -2642,8 +2412,6 @@ mod tests {
         assert_eq!(generators(&a), vec!["git", "list", "clusters"]);
     }
 
-    /// A `selector` sits alongside the generator, not inside it — it must not
-    /// be read as a generator kind of its own.
     #[test]
     fn generators_skips_the_selector_key() {
         let a = appset(json!({
@@ -2656,9 +2424,6 @@ mod tests {
         assert_eq!(generators(&a), vec!["clusters"]);
     }
 
-    /// The headline, generator summary, and produced-Applications list all
-    /// come from `status.resources[]` the same way an Application's own
-    /// managed resources do, jump targets included.
     #[test]
     fn describe_applicationset_lists_generators_and_produced_apps() {
         let a = appset(json!({
@@ -2698,9 +2463,6 @@ mod tests {
         assert!(app_line.target.is_some());
     }
 
-    /// Nothing in `describe_applicationset` should assume a generator ran
-    /// cleanly — the error message is a finding of its own, not folded into
-    /// the headline.
     #[test]
     fn describe_applicationset_surfaces_the_generator_error() {
         let a = appset(json!({
@@ -2719,8 +2481,6 @@ mod tests {
         );
     }
 
-    /// What the view shows under "Sync operation", from its heading to the
-    /// next one.
     fn operation_section(findings: &[Finding]) -> Vec<(u8, Level, String)> {
         let start = findings
             .iter()
@@ -2733,8 +2493,6 @@ mod tests {
             .collect()
     }
 
-    /// A requested sync the controller has not picked up yet says so, and
-    /// does not pass off the previous operation's result as this one's.
     #[test]
     fn a_requested_sync_waits_for_the_controller() {
         let mut obj = healthy();
@@ -2755,8 +2513,6 @@ mod tests {
         );
     }
 
-    /// A running sync names how long it has run, what it is doing, and the
-    /// objects it failed on or still runs hooks for, each one a jump.
     #[test]
     fn a_running_sync_lists_failures_and_running_hooks() {
         let mut obj = healthy();
@@ -2819,8 +2575,6 @@ mod tests {
         );
     }
 
-    /// Once it is over, the last sync stays visible with when it finished,
-    /// and the Application reads its plain sync status again.
     #[test]
     fn a_finished_sync_reports_its_result() {
         let mut obj = healthy();
@@ -2852,7 +2606,6 @@ mod tests {
         );
     }
 
-    /// An Application no operation has synced has no section at all.
     #[test]
     fn no_operation_means_no_sync_operation_section() {
         let out = describe(&evidence(healthy(), Destination::Current), 1_700_000_000);
@@ -2863,8 +2616,6 @@ mod tests {
         );
     }
 
-    /// A remote destination's objects are not in this cluster, so a failed
-    /// sync result there names the object without a jump.
     #[test]
     fn a_failed_sync_result_in_a_remote_cluster_has_no_jump() {
         let mut obj = healthy();
@@ -2887,8 +2638,6 @@ mod tests {
         assert_eq!(failed.target, None);
     }
 
-    /// A hook that failed to apply is a failure whatever its phase says, and
-    /// its row says so instead of showing only the phase.
     #[test]
     fn a_hook_that_failed_to_apply_shows_the_failure() {
         let mut obj = healthy();
@@ -2975,7 +2724,6 @@ mod tests {
             "Application/child-a: Syncing / Healthy (suspended)"
         );
         assert_eq!(row.level, Level::Warn);
-        // Parent's Blocking section stays driven by the parent's own status.
         assert!(
             out.iter().any(|f| f.text.starts_with("synced and healthy")),
             "{:?}",
@@ -3013,7 +2761,6 @@ mod tests {
         }));
         let mut ev = evidence(parent, Destination::Current);
         ev.resources[0].child_state = Some(ChildAppState::from_app(&empty_child));
-        // Second child remains None (unreadable), so it falls back to parent values.
 
         let out = describe(&ev, 1_700_000_000);
         let empty_row = out
@@ -3092,7 +2839,6 @@ mod tests {
         let out = describe(&evidence(obj, Destination::Current), now_secs());
         assert_eq!(out[0].text, "Application/guestbook: Syncing / Healthy");
         assert_eq!(out[0].level, Level::Warn);
-        // Blocking stays driven by the real sync status, not the headline's Syncing label.
         assert!(
             texts(&out)
                 .iter()
@@ -3212,8 +2958,6 @@ mod tests {
         });
         assert!(operation_sync_resources(&obj).is_empty());
 
-        // When `operation` is cleared while `operationState` is still Running,
-        // the running operation's selective targets apply.
         obj.data["operation"] = Value::Null;
         obj.data["status"]["operationState"]["phase"] = json!("Running");
         let running = operation_sync_resources(&obj);

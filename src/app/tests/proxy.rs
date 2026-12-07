@@ -17,9 +17,6 @@ async fn read_headers(stream: &mut (impl tokio::io::AsyncRead + Unpin)) -> Optio
 fn proxy_exclusions_apply_on_startup_and_context_switch() {
     const CHILD: &str = "SOFKA_TEST_PROXY_CONNECTION";
     if let Ok(phase) = std::env::var(CHILD) {
-        // Run before starting the Tokio runtime in a `--test-threads=1` child
-        // process, mirroring `main`'s single-threaded startup invariant.
-        let _ = crate::k8s::check_no_proxy_env();
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -149,8 +146,6 @@ fn proxy_exclusions_apply_on_startup_and_context_switch() {
         ));
         std::fs::create_dir(&directory).unwrap();
         let config_path = directory.join("kubeconfig");
-        // Excludes the proxy itself but not the API server, which listens on
-        // another port of the same address.
         let proxy_only = proxy_url.trim_start_matches("http://");
         for (upper, lower, explicit, use_proxy) in [
             (Some("127.0.0.1"), None, false, false),
@@ -175,7 +170,6 @@ fn proxy_exclusions_apply_on_startup_and_context_switch() {
             for phase in ["startup", "context"] {
                 let mut cluster =
                     json!({"server":format!("https://{address}"), "tls-server-name":"localhost"});
-                // Cover both the standard TLS client and the configured CA transport.
                 if phase == "startup" {
                     cluster["insecure-skip-tls-verify"] = true.into();
                 } else {

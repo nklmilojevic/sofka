@@ -1,9 +1,3 @@
-//! Shared text helpers.
-
-/// Truncate to `max` characters, ending with an ellipsis when cut. Counts
-/// chars, never bytes: byte slicing panics on a multi-byte boundary, and the
-/// inputs here (API error messages, revisions, container names) can carry
-/// arbitrary UTF-8.
 pub fn ellipsize(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         return s.to_string();
@@ -18,8 +12,6 @@ pub fn ellipsize(s: &str, max: usize) -> String {
     }
 }
 
-/// Collapse every run of whitespace, line breaks included, into one space, so
-/// a multi-line API message reads as a single line that the view can wrap.
 pub fn one_line(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -53,8 +45,6 @@ mod tests {
 
     #[test]
     fn multibyte_input_never_panics() {
-        // Regression: a byte-sliced truncation panicked when byte 59 fell
-        // inside a multi-byte sequence.
         let s = "é".repeat(80);
         assert_eq!(ellipsize(&s, 60).chars().count(), 60);
         assert_eq!(ellipsize("αβγδε", 3), "αβ…");

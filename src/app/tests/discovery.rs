@@ -19,9 +19,9 @@ fn verbs(read_write: bool) -> serde_json::Value {
     }
 }
 
-/// `template.openshift.io/v1` as openshift-apiserver serves it in legacy
-/// discovery. Template is served twice: create-only as `processedtemplates`,
-/// which sorts first, and listable as `templates`.
+// `template.openshift.io/v1` as openshift-apiserver serves it in legacy
+// discovery. Template is served twice: create-only as `processedtemplates`,
+// which sorts first, and listable as `templates`.
 fn legacy_template_group() -> serde_json::Value {
     json!({
         "kind": "APIResourceList",
@@ -42,7 +42,6 @@ fn legacy_template_group() -> serde_json::Value {
     })
 }
 
-/// The same group in aggregated discovery.
 fn aggregated_template_group() -> serde_json::Value {
     let resource = |plural: &str, kind: &str, scope: &str, read_write: bool| {
         json!({

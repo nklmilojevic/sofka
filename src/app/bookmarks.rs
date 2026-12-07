@@ -1,7 +1,6 @@
 use super::*;
 
 impl App {
-    /// Try to trigger a bookmark bound to `key`. Returns whether one matched.
     pub(super) fn try_bookmark_key(&mut self, key: KeyEvent) -> bool {
         let Some(bm) = self
             .bookmarks
@@ -20,8 +19,6 @@ impl App {
         true
     }
 
-    /// Apply a bookmark by name (from the command palette). Returns whether a
-    /// bookmark with that name exists.
     pub(super) fn apply_bookmark_named(&mut self, name: &str) -> bool {
         let Some(bm) = self.bookmarks.iter().find(|b| b.name == name).cloned() else {
             return false;
@@ -30,26 +27,17 @@ impl App {
         true
     }
 
-    /// Apply a bookmark. A context change is asynchronous, so the rest of the
-    /// bookmark is stashed and applied once the switch lands
-    /// ([`Self::apply_pending_bookmark`]).
     pub(super) fn apply_bookmark(&mut self, bm: crate::config::Bookmark) {
         if let Some(ctx) = bm.context.clone()
             && ctx != self.cluster.context
         {
             self.switch_context(ctx);
-            self.pending_resource_query = None;
-            self.pending_workspace = None;
-            self.pending_argocd_target = None;
-            self.pending_argocd_return = None;
-            self.pending_bookmark = Some(bm);
+            self.pending_switch = Some(PendingSwitchDestination::Bookmark(Box::new(bm)));
             return;
         }
         self.apply_bookmark_local(bm);
     }
 
-    /// Apply a bookmark against the current cluster: namespace, resource,
-    /// filter, sort, then an optional view. Return false if validation fails.
     pub(super) fn apply_bookmark_local(&mut self, bm: crate::config::Bookmark) -> bool {
         if bm.resource.trim().is_empty() {
             self.flash_warn("bookmark has no resource");
@@ -95,14 +83,6 @@ impl App {
         true
     }
 
-    /// Apply a stashed bookmark once its context switch has connected.
-    pub(super) fn apply_pending_bookmark(&mut self) {
-        if let Some(bm) = self.pending_bookmark.take() {
-            self.apply_bookmark_local(bm);
-        }
-    }
-
-    /// Set the active sort from a `COLUMN[:asc|:desc]` spec (bookmark sort).
     fn apply_sort_spec(&mut self, spec: &str) {
         let (name, desc) = match spec.rsplit_once(':') {
             Some((col, "desc")) => (col.trim(), true),

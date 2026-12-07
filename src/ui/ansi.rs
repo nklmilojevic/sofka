@@ -1,5 +1,3 @@
-//! ECMA-48 ANSI escape parsing, grapheme width measurement, wrapping, and text slicing.
-
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -8,8 +6,8 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::theme;
 
-/// Display width of a non-control grapheme in terminal cells, matching
-/// ratatui-core's adjustment for halfwidth katakana sound marks.
+// Display width of a non-control grapheme in terminal cells, matching
+// ratatui-core's adjustment for halfwidth katakana sound marks.
 fn grapheme_cell_width(grapheme: &str) -> usize {
     if grapheme.len() == 1 {
         1
@@ -124,9 +122,9 @@ fn append_cell_symbol<'a>(
     cell.set_symbol(&combined)
 }
 
-/// Display width of a single extended grapheme cluster in terminal columns.
-/// Control-only graphemes (such as `\t`) take 0 columns, matching ratatui's
-/// `Span::render` skipping control graphemes.
+// Display width of a single extended grapheme cluster in terminal columns.
+// Control-only graphemes (such as `\t`) take 0 columns, matching ratatui's
+// `Span::render` skipping control graphemes.
 pub(super) fn grapheme_width(g: &str) -> usize {
     if g.chars().all(char::is_control) {
         0
@@ -135,11 +133,11 @@ pub(super) fn grapheme_width(g: &str) -> usize {
     }
 }
 
-/// Display rows `s` (already free of ANSI escapes) occupies when
-/// grapheme-wrapped to `width` columns. Must match [`wrap_line`].
-pub(super) fn wrapped_height_plain(s: &str, width: usize) -> usize {
-    // Fast path: printable ASCII wraps at exactly `width` bytes, and ASCII
-    // controls have zero display width.
+pub(super) fn should_wrap_before(col: usize, w: usize, width: usize) -> bool {
+    w > 0 && col + w > width && col > 0
+}
+
+fn wrapped_height_plain(s: &str, width: usize) -> usize {
     if s.is_ascii() {
         let cols = if s.bytes().any(|b| b.is_ascii_control()) {
             s.bytes().filter(|b| !b.is_ascii_control()).count()
@@ -152,7 +150,7 @@ pub(super) fn wrapped_height_plain(s: &str, width: usize) -> usize {
     let mut col = 0usize;
     for g in s.graphemes(true) {
         let w = grapheme_width(g);
-        if w > 0 && col + w > width && col > 0 {
+        if should_wrap_before(col, w, width) {
             rows += 1;
             col = 0;
         }
@@ -161,10 +159,6 @@ pub(super) fn wrapped_height_plain(s: &str, width: usize) -> usize {
     rows
 }
 
-/// Display rows `raw` occupies when grapheme-wrapped to `width` columns: ANSI
-/// escapes are zero-width (they're stripped at render time) and East-Asian
-/// wide glyphs / emoji clusters take two columns. Must stay the exact greedy
-/// fill [`wrap_line`] performs — the scroll math depends on them agreeing.
 pub(crate) fn wrapped_height(raw: &str, width: usize) -> usize {
     let width = width.max(1);
     if memchr::memchr(0x1b, raw.as_bytes()).is_none() {
@@ -183,16 +177,11 @@ pub(crate) fn wrapped_height(raw: &str, width: usize) -> usize {
     wrapped_height_plain(&stripped, width)
 }
 
-/// Drop the first `skip` display columns of a styled line, keeping the spans'
-/// styles. A wide glyph cut in half by the boundary becomes spaces so the
-/// remaining text stays aligned.
 pub(super) fn skip_columns(line: Line<'_>, skip: usize) -> Line<'static> {
     let mut spans: Vec<Span<'static>> = Vec::new();
     let mut col = 0usize;
     for span in line.spans {
         let mut kept = String::new();
-        // Whole graphemes, measured like `Line::width` (which sets the scroll
-        // limit): a joined emoji such as 👩‍💻 is two columns, not four.
         for g in span.content.graphemes(true) {
             let w = UnicodeWidthStr::width(g);
             if col >= skip {
@@ -213,11 +202,6 @@ pub(super) fn skip_columns(line: Line<'_>, skip: usize) -> Line<'static> {
     }
 }
 
-/// Greedily split a styled line into rows of at most `width` display columns,
-/// keeping extended grapheme clusters intact and breaking spans mid-way as
-/// needed. A wide grapheme that doesn't fit in the remaining columns moves
-/// whole to the next row. Counterpart of [`wrapped_height`] — keep the fill
-/// rules identical.
 pub(super) fn wrap_line<'a>(line: Line<'a>, width: usize) -> Vec<Line<'a>> {
     let line_style = line.style;
     let alignment = line.alignment;
@@ -230,7 +214,7 @@ pub(super) fn wrap_line<'a>(line: Line<'a>, width: usize) -> Vec<Line<'a>> {
         let mut buf = String::new();
         for g in span.content.graphemes(true) {
             let w = grapheme_width(g);
-            if w > 0 && col + w > width && col > 0 {
+            if should_wrap_before(col, w, width) {
                 if !buf.is_empty() {
                     cur.push(Span::styled(std::mem::take(&mut buf), style));
                 }
@@ -252,12 +236,17 @@ pub(super) fn wrap_line<'a>(line: Line<'a>, width: usize) -> Vec<Line<'a>> {
         style: line_style,
         alignment,
         ..Line::from(cur)
-    }); // An empty line still takes one row.
+    });
     out
 }
 
-/// Append `text` to `spans` styled with `base`, highlighting case-insensitive
-/// occurrences of `needle` on top.
+fn highlight_style() -> Style {
+    Style::default()
+        .bg(theme::yellow())
+        .fg(theme::crust())
+        .add_modifier(Modifier::BOLD)
+}
+
 pub(super) fn push_highlighted(
     spans: &mut Vec<Span<'static>>,
     text: &str,
@@ -270,10 +259,7 @@ pub(super) fn push_highlighted(
         }
         return;
     }
-    let hl = Style::default()
-        .bg(theme::yellow())
-        .fg(theme::crust())
-        .add_modifier(Modifier::BOLD);
+    let hl = highlight_style();
     let mut idx = 0;
     for std::ops::Range { start, end } in match_ranges(text, needle) {
         if start > idx {
@@ -287,18 +273,12 @@ pub(super) fn push_highlighted(
     }
 }
 
-/// Byte ranges in `text` of case-insensitive, non-overlapping matches of
-/// `needle`. Lowercasing changes byte lengths per character (`K` shrinks, `İ`
-/// grows), so matching runs on a lowercased copy that maps each character
-/// back to its offset in `text`. A match that starts or ends inside one
-/// character's lowercase form is skipped rather than sliced mid-character.
 pub(super) fn match_ranges(text: &str, needle: &str) -> Vec<std::ops::Range<usize>> {
     let pat: String = needle.chars().flat_map(char::to_lowercase).collect();
     if pat.is_empty() {
         return Vec::new();
     }
     let mut hay = String::with_capacity(text.len());
-    // (offset in `hay`, offset in `text`) at each character start.
     let mut starts = Vec::with_capacity(text.len() + 1);
     for (at, c) in text.char_indices() {
         starts.push((hay.len(), at));
@@ -326,24 +306,17 @@ pub(super) fn match_ranges(text: &str, needle: &str) -> Vec<std::ops::Range<usiz
     matches
 }
 
-/// A run of text sharing one style, extracted from an ANSI-coded string.
 pub(super) struct AnsiRun {
     pub(super) text: String,
     pub(super) color: Option<Color>,
     pub(super) bold: bool,
 }
 
-/// One slice yielded by the unified ECMA-48 escape sequence parser.
 enum AnsiPart<'a> {
-    /// Visible text containing no ESC byte.
     Text(&'a str),
-    /// Standard CSI SGR parameter list (`ESC [ <params> m`, no intermediates
-    /// or private parameter prefix).
     Sgr(&'a str),
 }
 
-/// Single-pass ECMA-48 escape sequence parser shared by [`ansi_runs`],
-/// [`strip_ansi`], and [`wrapped_height`].
 struct AnsiIter<'a> {
     s: &'a str,
     pos: usize,
@@ -379,7 +352,6 @@ impl<'a> Iterator for AnsiIter<'a> {
 
             match intro {
                 b'[' => {
-                    // CSI: ESC [ <0x30..=0x3F>* <0x20..=0x2F>* <0x40..=0x7E>
                     let param_start = esc + 2;
                     let mut j = param_start;
                     while bytes.get(j).is_some_and(|&b| (0x30..=0x3f).contains(&b)) {
@@ -402,7 +374,7 @@ impl<'a> Iterator for AnsiIter<'a> {
                                 return Some(AnsiPart::Sgr(params));
                             }
                         }
-                        Some(0x18 | 0x1a) => {
+                        Some(CAN | SUB) => {
                             self.pos = j + 1;
                         }
                         None => {
@@ -414,15 +386,12 @@ impl<'a> Iterator for AnsiIter<'a> {
                     }
                 }
                 b']' => {
-                    // OSC: ESC ] ... (BEL | ST)
                     self.pos = scan_control_string(bytes, esc + 2, true);
                 }
                 b'P' | b'X' | b'^' | b'_' => {
-                    // DCS / SOS / PM / APC: ESC <intro> ... ST
                     self.pos = scan_control_string(bytes, esc + 2, false);
                 }
                 _ => {
-                    // 2-byte / nF ESC: ESC <0x20..=0x2F>* <0x30..=0x7E>
                     let mut j = esc + 1;
                     while bytes.get(j).is_some_and(|&b| (0x20..=0x2f).contains(&b)) {
                         j += 1;
@@ -431,7 +400,7 @@ impl<'a> Iterator for AnsiIter<'a> {
                         Some(b) if (0x30..=0x7e).contains(&b) => {
                             self.pos = j + 1;
                         }
-                        Some(0x18 | 0x1a) => {
+                        Some(CAN | SUB) => {
                             self.pos = j + 1;
                         }
                         None => {
@@ -448,17 +417,19 @@ impl<'a> Iterator for AnsiIter<'a> {
     }
 }
 
-/// Advance past an ECMA-48 control string (`OSC`, `DCS`, `SOS`, `PM`, `APC`)
-/// starting after its introducer. Stops on ST (`ESC \` or UTF-8 `U+009C`),
-/// BEL (`0x07`, when `allow_bel`), CAN/SUB (`0x18`/`0x1A`), before an
-/// interrupting `ESC` sequence, or at EOF.
+const BEL: u8 = 0x07;
+const CAN: u8 = 0x18;
+const SUB: u8 = 0x1a;
+const ST_UTF8_LEAD: u8 = 0xc2;
+const ST_UTF8_TRAIL: u8 = 0x9c;
+
 fn scan_control_string(bytes: &[u8], start: usize, allow_bel: bool) -> usize {
     let mut j = start;
     while j < bytes.len() {
         match bytes[j] {
-            0x07 if allow_bel => return j + 1,
-            0x18 | 0x1a => return j + 1,
-            0xc2 if bytes.get(j + 1) == Some(&0x9c) => return j + 2,
+            BEL if allow_bel => return j + 1,
+            CAN | SUB => return j + 1,
+            ST_UTF8_LEAD if bytes.get(j + 1) == Some(&ST_UTF8_TRAIL) => return j + 2,
             0x1b => {
                 return match bytes.get(j + 1) {
                     Some(b'\\') => j + 2,
@@ -472,7 +443,6 @@ fn scan_control_string(bytes: &[u8], start: usize, allow_bel: bool) -> usize {
     bytes.len()
 }
 
-/// Concatenated visible text of `s` with all ANSI escapes removed.
 pub(super) fn strip_ansi(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for part in AnsiIter::new(s) {
@@ -491,14 +461,6 @@ pub(crate) fn strip_ansi_if_present(s: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-/// Split a string into styled runs by parsing ECMA-48 escape sequences,
-/// dropping the escape bytes. Standard SGR (`\x1b[…m`, including colon
-/// subparameters) updates foreground color and bold; all other CSI, OSC,
-/// DCS/SOS/PM/APC, and 2-byte ESC sequences are swallowed cleanly. Standard
-/// 8/16 foreground colors map onto the active skin so embedded colors stay
-/// theme-consistent; 256-color (`38;5;n` / `38:5:n`) and truecolor
-/// (`38;2;r;g;b` / `38:2::r:g:b`) pass through verbatim. A string with no
-/// escapes yields a single run.
 pub(super) fn ansi_runs(s: &str) -> Vec<AnsiRun> {
     let mut runs = Vec::new();
     let mut cur = String::new();
@@ -535,11 +497,9 @@ pub(super) fn ansi_runs(s: &str) -> Vec<AnsiRun> {
     runs
 }
 
-/// Apply one SGR parameter list (digits, semicolons, and colon subparameters
-/// between `\x1b[` and `m`) to the running foreground color and bold flag.
 fn apply_sgr(params: &str, color: &mut Option<Color>, bold: &mut bool) {
     if params.is_empty() {
-        *color = None; // bare `\x1b[m` == reset
+        *color = None;
         *bold = false;
         return;
     }
@@ -615,14 +575,11 @@ fn apply_sgr(params: &str, color: &mut Option<Color>, bold: &mut bool) {
                 if let Some(c) = other.parse::<u8>().ok().and_then(ansi_16_color) {
                     *color = Some(c);
                 }
-                // background (40-49, 100-107) and other attrs are ignored
             }
         }
     }
 }
 
-/// Map a standard 8/16-color SGR foreground code onto the active skin, so
-/// embedded ANSI colors read consistently with the chosen theme.
 fn ansi_16_color(code: u8) -> Option<Color> {
     Some(match code {
         30 => theme::overlay0(),
@@ -645,30 +602,83 @@ fn ansi_16_color(code: u8) -> Option<Color> {
     })
 }
 
-/// Overlay search-match highlights on an already-styled line, preserving each
-/// span's own style for the unmatched stretches. A needle spanning two spans
-/// (e.g. across a YAML key/value boundary) is not highlighted — the line is
-/// still *shown* (filtering matches on the raw text), just not marked.
 pub(super) fn highlight_matches(line: Line<'static>, needle: &str) -> Line<'static> {
-    if needle.is_empty() {
+    if needle.is_empty() || line.spans.is_empty() {
         return line;
     }
-    let mut spans = Vec::with_capacity(line.spans.len());
-    for span in line.spans {
-        push_highlighted(&mut spans, &span.content, needle, span.style);
+    let full = line_text(&line);
+    let ranges = match_ranges(&full, needle);
+    if ranges.is_empty() {
+        return line;
     }
-    Line::from(spans)
+    let hl = highlight_style();
+    let line_style = line.style;
+    let alignment = line.alignment;
+    let mut spans = Vec::with_capacity(line.spans.len());
+    let mut offset = 0usize;
+    let mut range_idx = 0usize;
+    for span in line.spans {
+        let span_len = span.content.len();
+        if span_len == 0 {
+            continue;
+        }
+        let span_start = offset;
+        let span_end = span_start + span_len;
+        offset = span_end;
+
+        while ranges.get(range_idx).is_some_and(|r| r.end <= span_start) {
+            range_idx += 1;
+        }
+        if ranges.get(range_idx).is_none_or(|r| r.start >= span_end) {
+            spans.push(span);
+            continue;
+        }
+
+        let text: &str = span.content.as_ref();
+        let mut cursor = span_start;
+        while let Some(range) = ranges.get(range_idx) {
+            if range.start >= span_end {
+                break;
+            }
+            let hl_start = range.start.max(cursor);
+            let hl_end = range.end.min(span_end);
+            if hl_start > cursor {
+                spans.push(Span::styled(
+                    text[cursor - span_start..hl_start - span_start].to_string(),
+                    span.style,
+                ));
+            }
+            if hl_end > hl_start {
+                spans.push(Span::styled(
+                    text[hl_start - span_start..hl_end - span_start].to_string(),
+                    hl,
+                ));
+            }
+            cursor = hl_end;
+            if range.end <= span_end {
+                range_idx += 1;
+            } else {
+                break;
+            }
+        }
+        if cursor < span_end {
+            spans.push(Span::styled(
+                text[cursor - span_start..].to_string(),
+                span.style,
+            ));
+        }
+    }
+    Line {
+        style: line_style,
+        alignment,
+        ..Line::from(spans)
+    }
 }
 
-/// Concatenated plain text of a styled line, for filtering render-time-built
-/// views (help) where no raw string backs the line.
 pub(super) fn line_text(line: &Line) -> String {
     line.spans.iter().map(|s| s.content.as_ref()).collect()
 }
 
-/// Truncate to `max` terminal columns, ending with an ellipsis when cut.
-/// [`crate::text::ellipsize`] counts characters, which is the wrong unit for
-/// arbitrary file names off a volume.
 pub(super) fn clip_to_width(s: &str, max: usize) -> String {
     if s.width() <= max {
         return s.to_string();
@@ -688,4 +698,107 @@ pub(super) fn clip_to_width(s: &str, max: usize) -> String {
     }
     out.push('…');
     out
+}
+
+#[cfg(test)]
+mod wrap_parity_tests {
+    use super::*;
+
+    #[test]
+    fn wrapped_height_matches_wrap_line_across_inputs_and_widths() {
+        let samples = [
+            "",
+            "abc",
+            "hello world 1234567890",
+            "\x1b[31mred\x1b[0m plain \x1b[1;38;5;208morange\x1b[0m",
+            "日本語テスト",
+            "\x1b[32m日本語\x1b[0m + ASCII + café",
+            "a\tb\x07c",
+            "👩‍👩‍👧‍👦🎉ok",
+            "ｶﾞｷﾞｸﾞ",
+        ];
+        for raw in samples {
+            let line = Line::from(
+                ansi_runs(raw)
+                    .into_iter()
+                    .map(|run| {
+                        let mut style = Style::default();
+                        if let Some(color) = run.color {
+                            style = style.fg(color);
+                        }
+                        if run.bold {
+                            style = style.add_modifier(Modifier::BOLD);
+                        }
+                        Span::styled(run.text, style)
+                    })
+                    .collect::<Vec<_>>(),
+            );
+            for width in 0..=16 {
+                assert_eq!(
+                    wrapped_height(raw, width),
+                    wrap_line(line.clone(), width).len(),
+                    "mismatch for {raw:?} at width {width}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod highlight_tests {
+    use super::*;
+    use ratatui::layout::Alignment;
+
+    #[test]
+    fn highlight_matches_spans_across_styled_and_multibyte_boundaries() {
+        let red = Style::default().fg(Color::Red);
+        let green = Style::default().fg(Color::Green);
+        let blue = Style::default().fg(Color::Blue);
+        let line_style = Style::default().bg(Color::Black);
+        let hl = highlight_style();
+
+        let line = Line {
+            style: line_style,
+            alignment: Some(Alignment::Right),
+            ..Line::from(vec![
+                Span::styled("ab", red),
+                Span::styled("cd", green),
+                Span::styled("ef", blue),
+            ])
+        };
+        let highlighted = highlight_matches(line, "BCDE");
+        assert_eq!(highlighted.style, line_style);
+        assert_eq!(highlighted.alignment, Some(Alignment::Right));
+        let got: Vec<(&str, Style)> = highlighted
+            .spans
+            .iter()
+            .map(|s| (s.content.as_ref(), s.style))
+            .collect();
+        assert_eq!(
+            got,
+            vec![("a", red), ("b", hl), ("cd", hl), ("e", hl), ("f", blue),]
+        );
+
+        let utf8 = Line::from(vec![
+            Span::styled("日本語", red),
+            Span::styled("Café", green),
+            Span::styled("テスト", blue),
+        ]);
+        let highlighted_utf8 = highlight_matches(utf8, "語caféテ");
+        let got_utf8: Vec<(&str, Style)> = highlighted_utf8
+            .spans
+            .iter()
+            .map(|s| (s.content.as_ref(), s.style))
+            .collect();
+        assert_eq!(
+            got_utf8,
+            vec![
+                ("日本", red),
+                ("語", hl),
+                ("Café", hl),
+                ("テ", hl),
+                ("スト", blue),
+            ]
+        );
+    }
 }

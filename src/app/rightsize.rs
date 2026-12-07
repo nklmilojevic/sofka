@@ -3,7 +3,6 @@ use super::*;
 use crate::columns::{fmt_cpu, fmt_mem, parse_cpu_milli, parse_mem_bytes};
 use crate::rightsize::{ContainerRec, PatchTarget, Quantiles, patch_preview, suggest};
 
-/// One container's spec pulled off the selected object before the gather.
 struct ContainerSpec {
     name: String,
     cpu_request: Option<f64>,
@@ -11,9 +10,6 @@ struct ContainerSpec {
 }
 
 impl App {
-    /// `:rightsize` — estimate right-sized requests for the selected workload
-    /// (or pod) from historical usage in a Prometheus/VictoriaMetrics backend,
-    /// and preview the patch. Never mutates.
     pub(super) fn open_rightsize(&mut self) {
         let Some(obj) = self.selected_ref() else {
             self.flash_warn("no selection to right-size");
@@ -40,7 +36,6 @@ impl App {
             return;
         }
 
-        // Zero-config: with no [providers.metrics], autodiscover in-cluster.
         let provider = self.metrics_provider.clone().unwrap_or_default();
         let client = self.cluster.client.clone();
         let tx = self.tx.clone();
@@ -54,7 +49,6 @@ impl App {
 
         tokio::spawn(async move {
             let title = format!("right-size — {kind_name}/{name}");
-            // Resolve the transport (autodiscover) on first use.
             let provider = if provider.needs_discovery() {
                 match crate::providers::discover_metrics(client, &provider).await {
                     Ok(p) => p,
@@ -79,8 +73,6 @@ impl App {
             let step = provider.step.clone();
             let headroom = provider.headroom;
 
-            // All containers (and all eight queries within each) gathered
-            // concurrently — serialized this was 8N round trips.
             let results = futures_util::future::join_all(containers.iter().map(|c| {
                 gather_container(&provider, &ns, &pod_matcher, c, &window, &step, headroom)
             }))
@@ -115,9 +107,6 @@ impl App {
     }
 }
 
-/// Query the eight PromQL series for one container (concurrently) and
-/// assemble its rec, plus any query errors. A failed query yields `None` —
-/// never a zero the report would then present as measured usage.
 async fn gather_container(
     provider: &crate::providers::MetricsProvider,
     ns: &str,
@@ -195,7 +184,6 @@ async fn gather_container(
     (rec, errors)
 }
 
-/// Render the recommendation report as document lines.
 fn render_report(
     location: &str,
     window: &str,
@@ -265,9 +253,6 @@ fn render_report(
     lines
 }
 
-/// Extract each container's name and current CPU/memory requests from the pod
-/// spec at `path` (`/spec/containers` for pods, `/spec/template/spec/containers`
-/// for workloads).
 fn container_specs(obj: &DynamicObject, path: &str) -> Vec<ContainerSpec> {
     obj.data
         .pointer(path)

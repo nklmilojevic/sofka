@@ -10,6 +10,7 @@ mod api_resources;
 #[cfg(unix)]
 mod clipboard;
 mod cluster_ops;
+mod comment_lint;
 mod config_apply;
 mod context_badge;
 mod credentials;
@@ -55,7 +56,6 @@ mod update;
 mod watch_status;
 mod workloads;
 
-/// Commands omitted from `docs/keys.md`, each with a reason.
 const UNDOCUMENTED_COMMANDS: &[&str] = &[];
 
 fn table_view_commands(doc: &str) -> Vec<&str> {
@@ -192,8 +192,6 @@ fn every_keymap_scope_and_action_is_in_keybindings_doc() {
     let mut expected: BTreeMap<String, BTreeMap<String, Vec<KeyChord>>> = BTreeMap::new();
     let default_map = Keymap::default();
     for (scope, action, chords) in default_map.entries() {
-        // Intro-documented shared actions live in the prose header rather than
-        // repeating across every per-scope table.
         if matches!(
             action,
             Action::Quit
@@ -207,9 +205,6 @@ fn every_keymap_scope_and_action_is_in_keybindings_doc() {
         ) {
             continue;
         }
-        // Omit auto-generated shifted navigation aliases when the unshifted
-        // key is already in the same action's bindings (preserving explicit
-        // local defaults like table's `range_up = shift-up`).
         let local: Vec<KeyChord> = chords
             .iter()
             .copied()
@@ -346,8 +341,6 @@ fn test_app() -> (App, Receiver<Msg>) {
     crate::theme::reset_for_test();
     let (tx, rx) = mpsc::channel(1024);
     let mut app = App::new(Cluster::fake(), tx);
-    // Stub the native port-forward spawner so tests don't bind sockets or
-    // contact a cluster.
     app.pf_spawner = std::sync::Arc::new(|req| {
         let spec = crate::k8s::portforward::PortSpec::parse(&req.ports)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
@@ -377,8 +370,6 @@ fn test_app() -> (App, Receiver<Msg>) {
     (app, rx)
 }
 
-/// The claim the operation that just started owns, for tests that hand-build
-/// the result message it is waiting for.
 fn current_claim(app: &App) -> crate::store::StatusClaim {
     app.status_claim
         .as_ref()
@@ -398,9 +389,6 @@ fn alt(code: KeyCode) -> KeyEvent {
     KeyEvent::new(code, KeyModifiers::ALT)
 }
 
-/// A stand-in API server for the nodes view's pod counter: the *watch* is
-/// refused, the plain *list* succeeds. That is the RBAC shape — `list` granted,
-/// `watch` not — the poll fallback exists for. Records every request path.
 async fn mock_pods_api() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -475,11 +463,6 @@ async fn mock_pods_api() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
     (format!("http://{addr}"), requests)
 }
 
-/// A stand-in API server that serves a real list *and* a real watch stream, so
-/// the incremental counting path can be driven event by event. `lists` supplies
-/// one body per list attempt (the last repeats), which is what lets a resync
-/// return a different pod set. The returned sender pushes raw watch frames;
-/// dropping it ends the stream.
 async fn mock_pods_stream_api(
     lists: Vec<&'static str>,
 ) -> (
@@ -534,16 +517,11 @@ async fn mock_pods_stream_api(
                 };
 
                 if path.contains("watch=true") {
-                    // Chunked, so the connection stays open and `watcher` reads
-                    // newline-delimited frames off it as they are pushed.
                     let _ = w
                         .write_all(
                             b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\n\r\n",
                         )
                         .await;
-                    // Only the first watch is scripted. A re-watch after the
-                    // scripted stream ends just parks, so the test observes the
-                    // resync rather than a reconnect loop.
                     let scripted = frames.lock().await.take();
                     match scripted {
                         Some(mut rx) => {
@@ -573,8 +551,6 @@ async fn mock_pods_stream_api(
     (format!("http://{addr}"), frame_tx, requests)
 }
 
-/// A stand-in API server whose pod list always fails with a 500, recording when
-/// each attempt arrived so the retry pacing can be measured.
 async fn mock_pods_failing_api() -> (String, Arc<std::sync::Mutex<Vec<Instant>>>) {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -621,9 +597,6 @@ fn pod_counts(loads: &HashMap<String, NodeLoad>) -> std::collections::HashMap<St
     loads.iter().map(|(n, l)| (n.clone(), l.pods)).collect()
 }
 
-/// Wait for a `Msg::NodePods` carrying exactly `want`. Publications are
-/// coalesced to one a second, so intermediate states can be skipped — the test
-/// drives one change at a time and waits for each to land.
 async fn await_counts(rx: &mut Receiver<Msg>, want: &[(&str, usize)]) {
     let want: std::collections::HashMap<String, usize> =
         want.iter().map(|(n, c)| ((*n).to_string(), *c)).collect();
@@ -640,7 +613,6 @@ async fn await_counts(rx: &mut Receiver<Msg>, want: &[(&str, usize)]) {
     assert!(seen.is_ok(), "never saw counts {want:?}");
 }
 
-/// Serve compressed lists and one watch, with one gzip member per event when requested.
 async fn mock_gzip_api() -> (
     String,
     Arc<std::sync::Mutex<Vec<String>>>,
@@ -742,11 +714,8 @@ async fn mock_gzip_api() -> (
     (format!("http://{addr}"), headers, frame_tx)
 }
 
-/// A `Cluster` whose client talks to `url` instead of a real API server.
 async fn mock_cluster(url: &str) -> Cluster {
     let mut config = kube::Config::new(url.parse().expect("mock url"));
-    // The client's own retry policy would turn each 403 into a long stall;
-    // this test is about the app's fallback, not the client's retries.
     config.default_retry = false;
     let mut cluster = Cluster::fake();
     cluster.client = crate::k8s::build_client(config, false, false)
@@ -756,10 +725,10 @@ async fn mock_cluster(url: &str) -> Cluster {
     cluster
 }
 
-/// RBAC granting `list` but not `watch`. The first list seeds counts, then the
-/// refused watch must switch to periodic lists: kube's watcher retries only
-/// the watch from the same resourceVersion, so it cannot provide that fallback
-/// itself. The mock changes its list response to prove counts remain fresh.
+// RBAC granting `list` but not `watch`. The first list seeds counts, then the
+// refused watch must switch to periodic lists: kube's watcher retries only
+// the watch from the same resourceVersion, so it cannot provide that fallback
+// itself. The mock changes its list response to prove counts remain fresh.
 #[tokio::test]
 async fn node_pods_survives_a_forbidden_watch_without_hammering_the_api() {
     let (url, seen) = mock_pods_api().await;
@@ -784,8 +753,6 @@ async fn node_pods_survives_a_forbidden_watch_without_hammering_the_api() {
     .expect("periodic-list fallback did not publish refreshed counts");
     assert_eq!(counts.len(), 1, "counts: {counts:?}");
 
-    // Now let the fallback hold for a while. It must neither retry the refused
-    // watch nor start polling faster than its 10-second interval.
     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     let requests = seen.lock().unwrap();
     let watch_attempts = requests.iter().filter(|p| p.contains("watch=true")).count();
@@ -794,9 +761,6 @@ async fn node_pods_survives_a_forbidden_watch_without_hammering_the_api() {
     assert_eq!(list_attempts, 2, "fallback should wait 10s between lists");
 }
 
-/// The incremental path end to end: initial sync, a new pod, a pod moving to a
-/// different node, and a delete. Each step is awaited before the next is
-/// pushed, because publications are coalesced to one a second.
 #[tokio::test]
 async fn node_pods_counts_follow_the_watch_incrementally() {
     const INITIAL: &str = concat!(
@@ -812,8 +776,6 @@ async fn node_pods_counts_follow_the_watch_incrementally() {
     let mut app = App::new(mock_cluster(&url).await, tx);
     app.spawn_node_pods_poll();
 
-    // Nothing is published until `InitDone`: a partial initial list would walk
-    // the PODS column up from zero on every resync.
     await_counts(&mut rx, &[("node-a", 2), ("node-b", 1)]).await;
 
     frames
@@ -822,16 +784,12 @@ async fn node_pods_counts_follow_the_watch_incrementally() {
         .expect("push add");
     await_counts(&mut rx, &[("node-a", 2), ("node-b", 2)]).await;
 
-    // Reassignment: the same pod key reported on a different node has to
-    // decrement the old one as well as increment the new one.
     frames
         .send(r#"{"type":"MODIFIED","object":{"apiVersion":"v1","kind":"Pod","metadata":{"name":"a","namespace":"default","resourceVersion":"11"},"spec":{"nodeName":"node-b"},"status":{"phase":"Running"}}}"#.into())
         .await
         .expect("push move");
     await_counts(&mut rx, &[("node-a", 1), ("node-b", 3)]).await;
 
-    // A node's last pod leaving drops the node from the map rather than
-    // leaving a zero behind.
     frames
         .send(r#"{"type":"DELETED","object":{"apiVersion":"v1","kind":"Pod","metadata":{"name":"b","namespace":"default","resourceVersion":"12"},"spec":{"nodeName":"node-a"},"status":{"phase":"Running"}}}"#.into())
         .await
@@ -839,9 +797,6 @@ async fn node_pods_counts_follow_the_watch_incrementally() {
     await_counts(&mut rx, &[("node-b", 3)]).await;
 }
 
-/// A 410 desyncs the watch, so `watcher` re-lists and replays `Init` ->
-/// `InitApply` -> `InitDone`. The counts must be rebuilt from that list alone:
-/// merging into the old ones would strand nodes that no longer have pods.
 #[tokio::test]
 async fn node_pods_rebuilds_counts_after_a_desync_resync() {
     const INITIAL: &str = concat!(
@@ -869,14 +824,13 @@ async fn node_pods_rebuilds_counts_after_a_desync_resync() {
         .expect("push desync");
     drop(frames);
 
-    // node-a is gone entirely, not left at its old count.
     await_counts(&mut rx, &[("node-c", 1)]).await;
 }
 
-/// A persistently failing initial list must back off. `watcher` emits
-/// `Ok(Event::Init)` before *every* list attempt and `StreamBackoff` resets on
-/// any `Ok`, so leaving the pacing to `.default_backoff()` pins the retry at
-/// the 800ms minimum forever — worse than the 10s poll this replaced.
+// A persistently failing initial list must back off. `watcher` emits
+// `Ok(Event::Init)` before *every* list attempt and `StreamBackoff` resets on
+// any `Ok`, so leaving the pacing to `.default_backoff()` pins the retry at
+// the 800ms minimum forever — worse than the 10s poll this replaced.
 #[tokio::test]
 async fn node_pods_backs_off_when_the_initial_list_keeps_failing() {
     let (url, attempts) = mock_pods_failing_api().await;
@@ -913,7 +867,6 @@ async fn node_pods_backs_off_when_the_initial_list_keeps_failing() {
     );
 }
 
-/// List requests still negotiate and decode gzip through the production client.
 #[tokio::test]
 async fn the_client_negotiates_and_inflates_gzip() {
     let (url, headers, _frames) = mock_gzip_api().await;
@@ -922,7 +875,6 @@ async fn the_client_negotiates_and_inflates_gzip() {
 
     app.spawn_node_pods_poll();
 
-    // Counts can only be right if the compressed body round-tripped.
     await_counts(&mut rx, &[("node-a", 1), ("node-b", 1)]).await;
 
     let seen = headers.lock().unwrap();
@@ -1004,14 +956,9 @@ async fn refresh_keeps_pod_updates_and_deletes_working_with_gzip_available() {
     );
 }
 
-/// The row cache's cleanup pass runs at the end of a rebuild; it must both
-/// drop stale entries and hand the memory back. `retain` on its own keeps the
-/// peak allocation, which is the whole point of the bound.
 #[tokio::test]
 async fn row_cache_releases_capacity_after_a_large_view_contracts() {
     let (mut app, _rx) = test_app();
-    // A filter is what fills `cells`: every object it tests gets an entry,
-    // including the ones it rejects.
     app.filter = "zzz-matches-nothing".into();
     for i in 0..2_000 {
         apply(
@@ -1055,8 +1002,6 @@ async fn row_cache_releases_capacity_after_a_large_view_contracts() {
     let settled = cache.cells.capacity();
     drop(cache);
 
-    // ...and then hold still. Shrinking to a capacity that immediately trips
-    // the same check again would rehash the table on every single rebuild.
     for _ in 0..3 {
         app.invalidate_rows();
         app.row_count();
@@ -1068,7 +1013,6 @@ async fn row_cache_releases_capacity_after_a_large_view_contracts() {
     );
 }
 
-/// Inject a watched object as the current generation would.
 fn apply(app: &mut App, v: serde_json::Value) {
     let o = obj(v);
     app.handle_msg(Msg::Applied {
@@ -1078,9 +1022,6 @@ fn apply(app: &mut App, v: serde_json::Value) {
     });
 }
 
-/// A Helm release storage Secret, encoded exactly like the real thing
-/// (base64 -> base64 -> gzip -> JSON — see `crate::helm`), for exercising the
-/// helm/helmhistory views without a live cluster.
 fn helm_release_secret(release: &str, ns: &str, revision: i64, status: &str) -> serde_json::Value {
     helm_release_secret_deployed_at(release, ns, revision, status, "2024-01-15T10:30:00Z")
 }
@@ -1223,15 +1164,12 @@ async fn discovered_short_names_select_resources_in_the_palette() {
 #[tokio::test]
 async fn exact_alias_outranks_fuzzy_suggestions() {
     let (mut app, _rx) = test_app();
-    // `hr` fuzzy-matches horizontalpodautoscalers too; the alias target
-    // must still be the first suggestion.
     app.command = "hr".into();
     app.update_suggestions();
     let first = app.cmd_suggestions.first().expect("has suggestions");
     assert_eq!(first.label, "helmreleases");
     assert!(first.kind == SuggestKind::Resource);
 
-    // A full plural typed exactly stays on top as well.
     app.command = "pods".into();
     app.update_suggestions();
     assert_eq!(app.cmd_suggestions[0].label, "pods");
@@ -1239,8 +1177,6 @@ async fn exact_alias_outranks_fuzzy_suggestions() {
 
 #[tokio::test]
 async fn palette_enter_runs_the_highlight_over_an_exact_crd_alias() {
-    // Issue #752: `hr` is helmreleases' short name, so Enter used to open
-    // helmreleases even after tab moved the highlight off it.
     let (mut app, _rx) = test_app();
     app.handle_key(press(KeyCode::Char(':'))).unwrap();
     type_in_palette(&mut app, "hr");
@@ -1267,7 +1203,6 @@ async fn palette_enter_runs_the_highlight_over_an_exact_command_name() {
     app.handle_key(press(KeyCode::Enter)).unwrap();
     assert_eq!(app.kind_plural, "helmreleases");
 
-    // Typing after moving the highlight resets it to the top suggestion.
     app.handle_key(press(KeyCode::Char(':'))).unwrap();
     type_in_palette(&mut app, "helm");
     app.handle_key(press(KeyCode::Down)).unwrap();
@@ -1288,7 +1223,6 @@ async fn palette_enter_keeps_arguments_when_the_highlight_returns_to_the_typed_c
     app.handle_key(press(KeyCode::Enter)).unwrap();
     assert_eq!(app.mode, Mode::Find, "{}", app.flash);
 
-    // A command that takes no arguments still runs by its name.
     app.handle_key(press(KeyCode::Esc)).unwrap();
     app.mode = Mode::Table;
     app.handle_key(press(KeyCode::Char(':'))).unwrap();
@@ -1301,9 +1235,6 @@ async fn palette_enter_keeps_arguments_when_the_highlight_returns_to_the_typed_c
 
 #[tokio::test]
 async fn shorter_label_wins_fuzzy_score_ties() {
-    // Issue #164: skim scores only the matched characters, so `serv` scores
-    // `services` and `serviceaccounts` identically; the alphabetical
-    // tie-break buried `services`. Shorter label (denser match) wins ties.
     let (mut app, _rx) = test_app();
     app.cluster
         .catalog
@@ -1314,7 +1245,6 @@ async fn shorter_label_wins_fuzzy_score_ties() {
     app.update_suggestions();
     assert_eq!(app.cmd_suggestions[0].label, "services");
 
-    // The empty browse list stays purely alphabetical.
     app.command.clear();
     app.update_suggestions();
     let labels: Vec<_> = app
@@ -1337,8 +1267,6 @@ async fn explicit_palette_search_bypasses_rbac_filter() {
     app.cluster.catalog.dedup();
     app.rbac_allowed = Some(HashSet::from(["nbgroups".to_string()]));
 
-    // Explicit group and shorthand queries search discovery even when a rules
-    // review omits a resource that the authorizer still lets the user open.
     for query in ["netbird", "nb"] {
         app.command = query.into();
         app.update_suggestions();
@@ -1357,7 +1285,6 @@ async fn explicit_palette_search_bypasses_rbac_filter() {
         );
     }
 
-    // The empty browse list remains RBAC-filtered.
     app.command.clear();
     app.update_suggestions();
     let labels: Vec<_> = app
@@ -1378,17 +1305,17 @@ fn list_step_clamps_both_ends() {
     list_step(&mut s, 3, true);
     assert_eq!(s.selected(), Some(1));
     list_step(&mut s, 3, true);
-    list_step(&mut s, 3, true); // would be 3, clamps to 2
+    list_step(&mut s, 3, true);
     assert_eq!(s.selected(), Some(2));
     list_step(&mut s, 3, false);
     assert_eq!(s.selected(), Some(1));
     list_step(&mut s, 3, false);
-    list_step(&mut s, 3, false); // clamps at 0
+    list_step(&mut s, 3, false);
     assert_eq!(s.selected(), Some(0));
 
     let mut empty = ListState::default();
     list_step(&mut empty, 0, true);
-    assert_eq!(empty.selected(), None); // no-op on empty list
+    assert_eq!(empty.selected(), None);
 }
 
 #[test]
@@ -1399,7 +1326,7 @@ fn scrollable_scroll_clamps() {
         ..Default::default()
     };
     s.scroll_by(100);
-    assert_eq!(s.scroll, 2); // last line index
+    assert_eq!(s.scroll, 2);
     s.scroll_by(-100);
     assert_eq!(s.scroll, 0);
 }
@@ -1412,7 +1339,7 @@ fn scrollable_hscroll_clamps_to_widest_line() {
         ..Default::default()
     };
     s.scroll_h(100);
-    assert_eq!(s.hscroll, "a much longer line".len() - 1); // widest line - 1
+    assert_eq!(s.hscroll, "a much longer line".len() - 1);
     s.scroll_h(-100);
     assert_eq!(s.hscroll, 0);
 }
@@ -1426,11 +1353,11 @@ fn scrollable_wrap_disables_hscroll_and_resets_offset() {
     };
     s.scroll_h(5);
     assert_eq!(s.hscroll, 5);
-    assert!(s.toggle_wrap()); // wrap on
-    assert_eq!(s.hscroll, 0); // snapped back to the left margin
-    s.scroll_h(5); // no-op while wrapping
+    assert!(s.toggle_wrap());
     assert_eq!(s.hscroll, 0);
-    assert!(!s.toggle_wrap()); // wrap off again
+    s.scroll_h(5);
+    assert_eq!(s.hscroll, 0);
+    assert!(!s.toggle_wrap());
 }
 
 #[tokio::test]
@@ -1444,8 +1371,8 @@ async fn move_selection_from_none_lands_on_first_row_not_second() {
                    "metadata": {"name": n, "namespace": "default"}}),
         );
     }
-    app.table_state.select(None); // simulate no selection at all
-    app.move_selection(1); // Down, with nothing selected yet
+    app.table_state.select(None);
+    app.move_selection(1);
     assert_eq!(app.table_state.selected(), Some(0), "must not skip row 0");
 }
 
@@ -1486,7 +1413,6 @@ async fn ctrl_f_and_ctrl_b_page_by_the_drawn_viewport_height() {
     app.handle_key(ctrl(KeyCode::Char('f'))).unwrap();
     assert_eq!(app.table_state.selected(), Some(20));
 
-    // ctrl-alt-f is a distinct chord left to plugins, not a page move.
     let ctrl_alt_f = KeyEvent::new(
         KeyCode::Char('f'),
         KeyModifiers::CONTROL | KeyModifiers::ALT,
@@ -1518,7 +1444,6 @@ async fn ctrl_f_and_ctrl_b_page_document_views() {
         assert_eq!(app.detail.scroll, 0);
     }
 
-    // Keep ctrl-alt-f distinct from the exact ctrl-f built-in.
     let ctrl_alt_f = KeyEvent::new(
         KeyCode::Char('f'),
         KeyModifiers::CONTROL | KeyModifiers::ALT,
@@ -1551,7 +1476,6 @@ async fn context_picker_pages_by_the_drawn_list_height() {
     }
     assert_eq!(app.ctx_state.selected(), Some(39), "clamps at the end");
 
-    // Paging also works while typing a filter.
     app.handle_key(press(KeyCode::Char('/'))).unwrap();
     for c in "ctx-".chars() {
         app.handle_key(press(KeyCode::Char(c))).unwrap();
@@ -1650,8 +1574,6 @@ async fn document_scroll_keeps_the_last_page_filled() {
         ..Default::default()
     };
 
-    // A 24-row terminal leaves 13 content rows after the standard header,
-    // footer, prompt, and document border.
     let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
     term.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
 
@@ -1675,9 +1597,6 @@ async fn document_scroll_keeps_the_last_page_filled() {
     app.handle_key(press(KeyCode::Char('j'))).unwrap();
     assert_eq!(app.detail.scroll, 0, "a short document never scrolls");
 
-    // A single source line may occupy more display rows than the viewport.
-    // ANSI sequences consume zero columns in both the cached layout and the
-    // rendered rows, so they cannot hide the line's tail from navigation.
     app.detail = Scrollable {
         title: "wrapped document".into(),
         lines: vec![format!(
@@ -1741,7 +1660,7 @@ async fn switching_kind_resets_stale_selection_to_top() {
                    "metadata": {"name": n, "namespace": "default"}}),
         );
     }
-    app.table_state.select(Some(2)); // simulate cursor left on row 2
+    app.table_state.select(Some(2));
 
     app.switch_kind("deployments");
     assert_eq!(
@@ -1767,13 +1686,10 @@ async fn namespace_filter_selects_best_match_not_all() {
     for c in "sys".chars() {
         app.handle_key(press(KeyCode::Char(c))).unwrap();
     }
-    // "kube-system" is the only real match — it should be under the
-    // cursor, not the pinned "<all>" at index 0.
     let filtered = app.filtered_namespaces().to_vec();
     let selected = app.ns_state.selected().and_then(|i| filtered.get(i));
     assert_eq!(selected.map(String::as_str), Some("kube-system"));
 
-    // Clearing back to an empty filter returns the default to <all>.
     app.handle_key(press(KeyCode::Backspace)).unwrap();
     app.handle_key(press(KeyCode::Backspace)).unwrap();
     app.handle_key(press(KeyCode::Backspace)).unwrap();
@@ -1783,16 +1699,15 @@ async fn namespace_filter_selects_best_match_not_all() {
 #[tokio::test]
 async fn filter_match_indices_highlight_matched_chars() {
     let (mut app, _rx) = test_app();
-    assert_eq!(app.filter_match_indices("kube-httpcache-0"), None); // no filter
+    assert_eq!(app.filter_match_indices("kube-httpcache-0"), None);
 
     app.filter = "~khc".into();
     let idx = app.filter_match_indices("kube-httpcache-0").unwrap();
-    // "k", "h", "c" fuzzy-match in order somewhere in the name.
     assert_eq!(idx.len(), 3);
     assert!(idx.is_sorted());
 
     app.filter = "zzz".into();
-    assert_eq!(app.filter_match_indices("kube-httpcache-0"), None); // no match
+    assert_eq!(app.filter_match_indices("kube-httpcache-0"), None);
 }
 
 #[tokio::test]
@@ -1875,9 +1790,6 @@ async fn pods_view_reads_ready_from_the_spec() {
     app.kind_plural = "pods".into();
     app.refresh_view_spec();
 
-    // Pending and unscheduled: the kubelet has published no container
-    // statuses, and the READY cell still has to say how many containers the
-    // pod is waiting on.
     apply(
         &mut app,
         json!({
@@ -1887,8 +1799,6 @@ async fn pods_view_reads_ready_from_the_spec() {
             "status": {"phase": "Pending"}
         }),
     );
-    // Serving, with a native sidecar next to the app container and an init
-    // container that has already exited.
     apply(
         &mut app,
         json!({
@@ -1940,7 +1850,6 @@ async fn pods_view_reads_ready_from_the_spec() {
 async fn palette_merges_commands_with_resources() {
     let (mut app, _rx) = test_app();
 
-    // Empty query lists resources only, so `:`⏎ never fires a command.
     app.command.clear();
     app.update_suggestions();
     assert!(
@@ -1949,8 +1858,6 @@ async fn palette_merges_commands_with_resources() {
             .all(|s| s.kind == SuggestKind::Resource)
     );
 
-    // Typing a command name surfaces it (this was the reported bug: `ctx`
-    // used to show nothing).
     app.command = "ctx".into();
     app.update_suggestions();
     assert!(
@@ -1959,7 +1866,6 @@ async fn palette_merges_commands_with_resources() {
             .any(|s| s.kind == SuggestKind::Command && s.label == "ctx")
     );
 
-    // Aliases fuzzy-match too, but the canonical label is shown.
     app.command = "dash".into();
     app.update_suggestions();
     assert!(
@@ -1972,31 +1878,27 @@ async fn palette_merges_commands_with_resources() {
 #[tokio::test]
 async fn palette_command_dispatch() {
     let (mut app, _rx) = test_app();
-    assert!(app.run_palette_command("q")); // alias for quit
+    assert!(app.run_palette_command("q"));
     assert!(app.should_quit);
 
     let (mut app, _rx) = test_app();
-    assert!(app.run_palette_command("contexts")); // alias resolves
-    assert!(!app.run_palette_command("pods")); // resource kind, not a command
-    assert!(!app.run_palette_command("")); // empty is never a command
+    assert!(app.run_palette_command("contexts"));
+    assert!(!app.run_palette_command("pods"));
+    assert!(!app.run_palette_command(""));
 }
 
 #[tokio::test]
 async fn palette_opens_from_document_views() {
-    // Issue #148: `:` in a describe/YAML view did nothing — the palette was
-    // only bound in the table.
     let (mut app, _rx) = test_app();
     app.switch_kind("pods");
     app.set_return_mode();
     app.mode = Mode::Detail;
 
-    // `:` opens the palette; esc returns to the detail view, not the table.
     app.handle_key(press(KeyCode::Char(':'))).unwrap();
     assert_eq!(app.mode, Mode::Command);
     app.handle_key(press(KeyCode::Esc)).unwrap();
     assert_eq!(app.mode, Mode::Detail);
 
-    // Dispatching a kind switch leaves the detail view for the new table.
     app.handle_key(press(KeyCode::Char(':'))).unwrap();
     for c in "deployments".chars() {
         app.handle_key(press(KeyCode::Char(c))).unwrap();
@@ -2005,7 +1907,6 @@ async fn palette_opens_from_document_views() {
     assert_eq!(app.mode, Mode::Table);
     assert_eq!(app.kind_plural, "deployments");
 
-    // Logs view binds `:` too, and esc from the palette lands back on it.
     app.mode = Mode::Logs;
     app.handle_key(press(KeyCode::Char(':'))).unwrap();
     assert_eq!(app.mode, Mode::Command);
@@ -2167,7 +2068,6 @@ async fn skin_picker_previews_selection_and_restores_on_escape() {
         &app.skin_list[..2],
         ["catppuccin-mocha", "catppuccin-latte"]
     );
-    // An alias of the first entry: the picker still starts on its row.
     app.session_skin = Some("mocha".into());
     app.active_skin = Some("mocha".into());
 
@@ -2216,7 +2116,6 @@ async fn skin_preview_survives_palette_visits_and_restores_when_a_command_leaves
     app.handle_key(press(KeyCode::Char('j'))).unwrap();
     assert_eq!(crate::theme::snapshot(), latte);
 
-    // `:` then `esc` returns to the picker with the preview intact.
     app.handle_key(press(KeyCode::Char(':'))).unwrap();
     assert_eq!(app.mode, Mode::Command);
     assert_eq!(crate::theme::snapshot(), latte);
@@ -2224,7 +2123,6 @@ async fn skin_preview_survives_palette_visits_and_restores_when_a_command_leaves
     assert_eq!(app.mode, Mode::Skins);
     assert_eq!(crate::theme::snapshot(), latte);
 
-    // Reopening `:skin` mid-preview keeps the original to restore.
     app.handle_key(press(KeyCode::Char(':'))).unwrap();
     for c in "skin".chars() {
         app.handle_key(press(KeyCode::Char(c))).unwrap();
@@ -2236,7 +2134,6 @@ async fn skin_preview_survives_palette_visits_and_restores_when_a_command_leaves
     assert_eq!(crate::theme::snapshot(), mocha);
     assert_eq!(app.active_skin.as_deref(), Some("catppuccin-mocha"));
 
-    // A command that leaves the picker abandons the preview.
     assert!(app.run_palette_command("skin"));
     app.handle_key(press(KeyCode::Char('j'))).unwrap();
     app.handle_key(press(KeyCode::Char(':'))).unwrap();
@@ -2311,7 +2208,6 @@ async fn diff_falls_back_to_session_previous_revision() {
             .iter()
             .any(|l| l.starts_with('+') && l.contains("replicas: 3"))
     );
-    // resourceVersion churn must not appear as diff noise.
     assert!(
         !app.detail
             .lines
@@ -2415,8 +2311,6 @@ async fn recurring_dashboard_poll_can_warn_after_an_initial_success() {
     assert!(app.flash_err);
     assert!(app.flash.contains("pulse is incomplete"), "{}", app.flash);
 
-    // The next complete poll clears the warning while retaining the recurring
-    // claim for future polls.
     app.handle_msg(Msg::PulseData {
         generation: app.generation,
         claim,
@@ -2486,7 +2380,6 @@ async fn saved_forwards_show_as_stopped_until_running() {
         .collect();
     assert_eq!(stopped, ["argocd", "db"]);
 
-    // A live forward linked by name moves the entry out of the stopped tail.
     app.port_forwards.push(mock_port_forward(
         &app.cluster.context,
         &app.cluster.cluster_url,
@@ -2507,8 +2400,6 @@ async fn saved_forwards_show_as_stopped_until_running() {
         .collect();
     assert_eq!(stopped, ["db"]);
 
-    // The :pf list is running + stopped; x on the running entry stops it and
-    // the entry reappears in the stopped tail.
     app.open_port_forwards();
     assert_eq!(app.pf_state.selected(), Some(0));
     app.handle_key(press(KeyCode::Char('x'))).unwrap();
@@ -2596,7 +2487,6 @@ async fn port_forward_picker_filters_non_tcp_ports() {
     );
     app.table_state.select(Some(0));
     app.request_port_forward();
-    // UDP port filtered, TCP (explicit and default) kept + Custom…
     assert_eq!(app.pf_picker_items.len(), 3);
     assert!(!app.pf_picker_items.iter().any(|i| i.contains("udp")));
     assert!(app.pf_picker_items[0].contains("53:53"));
@@ -2654,9 +2544,9 @@ const LOOPBACKS: [std::net::IpAddr; 2] = [
     std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
 ];
 
-/// Stubs the port-forward preflight with local addresses the test marks as
-/// taken. Real sockets would make these tests flaky: a released port stays
-/// bound while a child spawned by a sibling test still holds its copy.
+// Stubs the port-forward preflight with local addresses the test marks as
+// taken. Real sockets would make these tests flaky: a released port stays
+// bound while a child spawned by a sibling test still holds its copy.
 fn stub_busy_ports(app: &mut App) -> BusyPorts {
     let busy = BusyPorts::default();
     let taken = busy.clone();
@@ -3184,7 +3074,7 @@ async fn port_forward_picker_jk_navigation() {
     app.handle_key(press(KeyCode::Char('j'))).unwrap();
     assert_eq!(app.pf_picker_state.selected(), Some(2));
     app.handle_key(press(KeyCode::Char('j'))).unwrap();
-    assert_eq!(app.pf_picker_state.selected(), Some(2)); // clamps
+    assert_eq!(app.pf_picker_state.selected(), Some(2));
 
     app.handle_key(press(KeyCode::Char('k'))).unwrap();
     assert_eq!(app.pf_picker_state.selected(), Some(1));
@@ -3268,7 +3158,7 @@ async fn port_forward_picker_dedups_identical_ports() {
     );
     app.table_state.select(Some(0));
     app.request_port_forward();
-    assert_eq!(app.pf_picker_items.len(), 3); // 2 unique labels + Custom…
+    assert_eq!(app.pf_picker_items.len(), 3);
 }
 
 #[tokio::test]
@@ -3289,26 +3179,20 @@ async fn has_port_forward_matches_context_cluster_url_and_kind() {
         },
     ));
 
-    // Matching kind + ns + name → match.
     assert!(app.has_port_forward("default", "web", "services"));
 
-    // Wrong kind (pod instead of service) → no match.
     assert!(!app.has_port_forward("default", "web", "pods"));
 
-    // Different cluster URL → no match.
     app.cluster.cluster_url = "https://cluster-b".into();
     assert!(!app.has_port_forward("default", "web", "services"));
     app.cluster.cluster_url = "https://cluster-a".into();
 
-    // Different context → no match.
     app.cluster.context = "ctx-b".into();
     assert!(!app.has_port_forward("default", "web", "services"));
     app.cluster.context = "ctx-a".into();
 
-    // Wrong namespace → no match.
     assert!(!app.has_port_forward("other", "web", "services"));
 
-    // Wrong name → no match.
     assert!(!app.has_port_forward("default", "other", "services"));
 }
 
@@ -3327,16 +3211,13 @@ async fn has_port_forward_pod_target_no_prefix() {
             remote_port: 5432,
         },
     ));
-    // Pod target matches via pod/db spelling.
     assert!(app.has_port_forward("default", "db", "pods"));
-    // Service with same name should NOT match.
     assert!(!app.has_port_forward("default", "db", "services"));
 }
 
 #[tokio::test]
 async fn has_port_forward_matches_saved_pod_target_spelling() {
     let (mut app, _rx) = test_app();
-    // Saved forwards use the documented `pod/name` spelling.
     app.port_forwards.push(mock_port_forward(
         &app.cluster.context,
         &app.cluster.cluster_url,
@@ -3376,7 +3257,7 @@ async fn port_forward_picker_skips_terminated_ephemeral_container_ports() {
     );
     app.table_state.select(Some(0));
     app.request_port_forward();
-    assert_eq!(app.pf_picker_items.len(), 2); // app port + Custom…
+    assert_eq!(app.pf_picker_items.len(), 2);
     assert!(app.pf_picker_items[0].contains("8080:8080"));
     assert!(!app.pf_picker_items.iter().any(|i| i.contains("2222")));
 }
@@ -3407,7 +3288,6 @@ async fn port_forward_marker_renders_in_table() {
     );
     app.table_state.select(Some(0));
 
-    // Start a forward on the first row (alpha) so it gets the marker.
     app.request_port_forward();
     app.handle_key(press(KeyCode::Enter)).unwrap();
     assert_eq!(app.port_forwards.len(), 1);
@@ -3425,7 +3305,6 @@ async fn port_forward_marker_renders_in_table() {
         .collect::<Vec<_>>()
         .join("\n");
 
-    // The forwarded row "alpha" should have a ● before its name.
     let alpha_line = screen
         .lines()
         .find(|l| l.contains("alpha"))
@@ -3435,7 +3314,6 @@ async fn port_forward_marker_renders_in_table() {
         "expected ● marker on forwarded row, got: {alpha_line}"
     );
 
-    // The non-forwarded row "beta" should NOT have a ●.
     let beta_line = screen
         .lines()
         .find(|l| l.contains("beta"))
@@ -3475,7 +3353,7 @@ fn forward_context_matching_and_validation() {
             ..f.clone()
         },
         f.clone(),
-        f.clone(), // duplicate name
+        f.clone(),
     ]);
     assert_eq!(warnings.len(), 3, "{warnings:?}");
     assert!(warnings.iter().any(|w| w.contains("empty name")));
@@ -3534,11 +3412,12 @@ async fn pod_status_changes_keep_column_positions_stable() {
                 .iter()
                 .position(|header| header == "STATUS")
                 .unwrap();
-            let &(start, end, _) = hit
+            let col = hit
                 .cols
                 .iter()
-                .find(|(_, _, index)| *index == status_index)
+                .find(|c| c.header_idx == status_index)
                 .unwrap();
+            let (start, end) = (col.start_x, col.end_x);
             assert_eq!(end - start, 26, "status width at terminal width {width}");
             let status_cell: String = (start..end)
                 .map(|x| terminal.backend().buffer()[(x, hit.rows_y)].symbol())
@@ -3598,7 +3477,6 @@ async fn cordoned_node_statuses_keep_readiness_colors() {
     apply(&mut app, node("b-not-ready", Some("False")));
     apply(&mut app, node("c-unknown", None));
 
-    // Select the last row so the first two retain their semantic foregrounds.
     app.handle_key(press(KeyCode::End)).unwrap();
     let mut terminal = Terminal::new(TestBackend::new(160, 24)).unwrap();
     terminal
@@ -3610,8 +3488,8 @@ async fn cordoned_node_statuses_keep_readiness_colors() {
         let index = headers.iter().position(|h| h == header).unwrap();
         hit.cols
             .iter()
-            .find(|(_, _, i)| *i == index)
-            .map(|&(start, end, _)| (start, end))
+            .find(|c| c.header_idx == index)
+            .map(|c| (c.start_x, c.end_x))
             .unwrap()
     };
     let (name_start, name_end) = column_range("NAME");
@@ -3654,7 +3532,6 @@ async fn cordoned_node_statuses_keep_readiness_colors() {
         theme::red()
     );
 
-    // Move selection away from Unknown and redraw before checking its colors.
     app.handle_key(press(KeyCode::Home)).unwrap();
     terminal
         .draw(|frame| crate::ui::draw(frame, &mut app))
@@ -3711,9 +3588,6 @@ async fn narrow_header_drops_the_logo_before_the_key_hints() {
 
 #[tokio::test]
 async fn header_logo_gives_way_when_the_info_would_be_cut_off() {
-    // At 130 columns the hints and the logo both fit and leave the info 56
-    // columns, of which the field labels take 12. At 80 columns the hints sit
-    // on the footer and the info gets 52 columns beside the logo.
     fn header(width: u16, setup: impl FnOnce(&mut App)) -> String {
         let (mut app, _rx) = test_app();
         app.handle_key(press(KeyCode::Char(':'))).unwrap();
@@ -3964,7 +3838,6 @@ async fn mouse_click_selects_row_header_click_sorts_wheel_moves() {
     apply(&mut app, pod("b", 1));
     app.table_state.select(Some(0));
 
-    // A frame must render first — that's what records the hit geometry.
     let mut term = Terminal::new(TestBackend::new(120, 32)).unwrap();
     term.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
     let hit = app.table_hit.borrow().clone().expect("geometry recorded");
@@ -3976,31 +3849,28 @@ async fn mouse_click_selects_row_header_click_sorts_wheel_moves() {
         modifiers: KeyModifiers::NONE,
     };
 
-    // Click the second data row → it becomes the selection.
     app.handle_mouse(click(hit.x_min + 3, hit.rows_y + 1))
         .unwrap();
     assert_eq!(app.table_state.selected(), Some(1));
 
-    // Click the RESTARTS header → sort by it; again → flip direction.
     let ridx = app
         .display_headers()
         .to_vec()
         .iter()
         .position(|h| h == "RESTARTS")
         .unwrap();
-    let (sx, _, _) = hit
+    let sx = hit
         .cols
         .iter()
-        .copied()
-        .find(|(_, _, i)| *i == ridx)
-        .unwrap();
+        .find(|c| c.header_idx == ridx)
+        .unwrap()
+        .start_x;
     app.handle_mouse(click(sx, hit.header_y)).unwrap();
     assert_eq!(app.sort_column, Some(ridx));
     assert!(!app.sort_desc);
     app.handle_mouse(click(sx, hit.header_y)).unwrap();
     assert!(app.sort_desc);
 
-    // Wheel scroll maps to the mode's own up/down keys (3 per notch).
     app.table_state.select(Some(0));
     app.handle_mouse(MouseEvent {
         kind: MouseEventKind::ScrollDown,
@@ -4011,7 +3881,6 @@ async fn mouse_click_selects_row_header_click_sorts_wheel_moves() {
     .unwrap();
     assert_eq!(app.table_state.selected(), Some(1), "clamped at the end");
 
-    // A click outside the table (e.g. the header panel) is ignored.
     app.handle_mouse(click(0, 0)).unwrap();
     assert_eq!(app.table_state.selected(), Some(1));
 }
@@ -4051,7 +3920,7 @@ async fn horizontal_scroll_keeps_names_and_moves_content_without_resizing() {
         assert!(title(&term).contains('→'));
         assert!(!title(&term).contains('←'));
         let anchored = usize::from(all_namespaces) + 1;
-        let frozen_end = hit.cols[anchored].0;
+        let frozen_end = hit.cols[anchored].start_x;
         app.handle_key(press(KeyCode::Left)).unwrap();
         assert_eq!(app.col_offset, 0);
         app.handle_key(press(KeyCode::Right)).unwrap();
@@ -4080,7 +3949,8 @@ async fn horizontal_scroll_keeps_names_and_moves_content_without_resizing() {
         assert_eq!(term.backend().buffer(), &initial);
         app.handle_key(press(KeyCode::Right)).unwrap();
         term.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
-        let &(start, _, index) = moved.cols.last().unwrap();
+        let last = moved.cols.last().unwrap();
+        let (start, index) = (last.start_x, last.header_idx);
         app.handle_mouse(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             column: start,
@@ -4104,7 +3974,7 @@ async fn horizontal_scroll_keeps_names_and_moves_content_without_resizing() {
                 .cols
                 .last()
                 .unwrap()
-                .2,
+                .header_idx,
             app.display_headers().len() - 1
         );
         assert!(title(&term).contains('←'));
@@ -4179,7 +4049,8 @@ async fn horizontal_scroll_clips_wide_characters_at_both_edges() {
             .buffer
             .clone();
         let hit = app.table_hit.borrow().clone().unwrap();
-        let &(start, end, _) = hit.cols.iter().find(|c| c.2 == 1).unwrap();
+        let col = hit.cols.iter().find(|c| c.header_idx == 1).unwrap();
+        let (start, end) = (col.start_x, col.end_x);
         for x in start..end {
             let source = app.col_offset + usize::from(x - start);
             let expected = if source.is_multiple_of(2) && x + 1 < end {
@@ -4214,7 +4085,6 @@ async fn huge_service_ports_renders_and_scrolls_without_panicking() {
     }
     app.handle_key(press(KeyCode::Enter)).unwrap();
 
-    // 7,000 ports produces >70,000 display columns in PORTS (exceeding u16::MAX).
     let ports: Vec<_> = (10000..17000)
         .map(|port| json!({"port": port, "protocol": "TCP"}))
         .collect();
@@ -4230,7 +4100,6 @@ async fn huge_service_ports_renders_and_scrolls_without_panicking() {
     let mut term = Terminal::new(TestBackend::new(100, 24)).unwrap();
     term.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
 
-    // Flex scroll cap keeps trailing columns (AGE) reachable rather than 65k cells away.
     assert!(
         app.col_scroll_max > 0 && app.col_scroll_max < 500,
         "unexpected col_scroll_max: {}",
@@ -4246,11 +4115,10 @@ async fn huge_service_ports_renders_and_scrolls_without_panicking() {
     let age_idx = headers.iter().position(|h| h == "AGE").unwrap();
     let hit = app.table_hit.borrow().clone().unwrap();
     assert!(
-        hit.cols.iter().any(|&(_, _, idx)| idx == age_idx),
+        hit.cols.iter().any(|c| c.header_idx == age_idx),
         "AGE column should be visible at max horizontal scroll"
     );
 
-    // Filtering still matches ports deep in the full cell text.
     app.handle_key(press(KeyCode::Char('/'))).unwrap();
     for ch in "16500/TCP".chars() {
         app.handle_key(press(KeyCode::Char(ch))).unwrap();
@@ -4355,7 +4223,6 @@ async fn document_views_release_mouse_capture_for_text_selection() {
         assert!(!app.wants_mouse_capture(), "{mode:?} releases capture");
     }
 
-    // Interactive pickers and dashboards still want clicks/wheel captured.
     for mode in [Mode::Table, Mode::Namespaces, Mode::Pulse, Mode::Confirm] {
         app.mode = mode;
         assert!(app.wants_mouse_capture(), "{mode:?} keeps capture");
@@ -4378,7 +4245,6 @@ async fn notify_toggles_a_background_watch_per_object() {
     assert!(app.notify_tasks.contains_key("pods/default/web"));
     assert!(app.flash.contains("notify on"), "{}", app.flash);
 
-    // Same command on the same row toggles it off.
     assert!(app.run_palette_command("notify"));
     assert!(app.notify_tasks.is_empty());
     assert!(app.flash.contains("notify off"), "{}", app.flash);
@@ -4418,14 +4284,11 @@ async fn notify_note_prefixes_messages_and_replaces_without_toggling_off() {
         Some("look at this - pod/web: Ready True → False")
     );
 
-    // A new note on a watched row replaces the note and keeps the watch;
-    // whitespace inside the note is kept.
     run(&mut app, ":notify rollout  done?");
     assert_eq!(app.notify_tasks.len(), 1);
     let noted = deliver(&mut app).unwrap();
     assert_eq!(noted, "rollout  done? - pod/web: Ready True → False");
 
-    // The configured notifier command gets the same noted text as $MESSAGE.
     let cfg = crate::config::NotifyConfig {
         command: vec!["notify-send".into(), "sofka".into(), "$MESSAGE".into()],
         ..crate::config::NotifyConfig::default()
@@ -4435,13 +4298,10 @@ async fn notify_note_prefixes_messages_and_replaces_without_toggling_off() {
         Some(vec!["notify-send".into(), "sofka".into(), noted.clone()])
     );
 
-    // A long note is capped so the change itself still fits the message.
     run(&mut app, &format!(":notify {}", "x".repeat(400)));
     let long = deliver(&mut app).unwrap();
     assert!(long.ends_with("pod/web: Ready True → False"), "{long}");
 
-    // Bare :notify still toggles it off, drops late messages from the stopped
-    // watch, and forgets the note when re-enabled.
     run(&mut app, ":notify");
     assert!(app.notify_tasks.is_empty());
     assert!(app.notify_notes.is_empty());
@@ -4468,8 +4328,6 @@ async fn notify_survives_view_switches() {
     assert_eq!(app.notify_tasks.len(), 1);
     let epoch = app.notify_epoch;
 
-    // bump_generation (any view switch) aborts self.tasks — the notify watch
-    // must not be among them.
     app.switch_kind("services");
     assert_eq!(app.notify_tasks.len(), 1);
     assert!(!app.notify_tasks["pods/default/web"].is_finished());
@@ -4641,13 +4499,11 @@ fn notification_sequences_follow_the_configured_protocol() {
     };
     assert!(notification_sequence("hi", &off).is_empty());
 
-    // Control characters in object-derived text can't smuggle sequences.
     assert_eq!(
         notification_sequence("a\x1b]0;evil\x07b", &osc777),
         "\x1b]777;notify;sofka;a]0;evilb\x07"
     );
 
-    // Unknown protocol behaves as the default (it warned at config load).
     let bad = NotifyConfig {
         bell: false,
         desktop: "growl".into(),
@@ -4663,11 +4519,9 @@ fn notify_command_resolution_prefers_explicit_then_herdr() {
     use super::notify::notification_command;
     use crate::config::{NotifyConfig, notify_warnings};
 
-    // No command, not in herdr → nothing to run.
     let dflt = NotifyConfig::default();
     assert_eq!(notification_command(&dflt, false, "hi"), None);
 
-    // In a herdr pane, notifications auto-route through herdr's toast CLI.
     assert_eq!(
         notification_command(&dflt, true, "pod/web: Ready"),
         Some(vec![
@@ -4680,8 +4534,6 @@ fn notify_command_resolution_prefers_explicit_then_herdr() {
         ])
     );
 
-    // An explicit command wins over herdr; $MESSAGE substitutes as a whole
-    // argument (never spliced into a shell string).
     let explicit = NotifyConfig {
         command: vec!["notify-send".into(), "sofka".into(), "$MESSAGE".into()],
         ..NotifyConfig::default()
@@ -4695,7 +4547,6 @@ fn notify_command_resolution_prefers_explicit_then_herdr() {
         ])
     );
 
-    // Without a $MESSAGE placeholder, the message appends as the last arg.
     let bare = NotifyConfig {
         command: vec!["terminal-notifier".into(), "-title".into(), "sofka".into()],
         ..NotifyConfig::default()
@@ -4703,8 +4554,6 @@ fn notify_command_resolution_prefers_explicit_then_herdr() {
     let argv = notification_command(&bare, false, "hi").unwrap();
     assert_eq!(argv.last().map(String::as_str), Some("hi"));
 
-    // An empty executable is invalid: warned at load, ignored at delivery
-    // (herdr auto-detection still applies).
     let empty = NotifyConfig {
         command: vec!["".into()],
         ..NotifyConfig::default()
@@ -4719,7 +4568,6 @@ async fn find_opens_picker_and_enter_navigates_to_the_object() {
     let (mut app, _rx) = test_app();
     app.switch_kind("services");
 
-    // Bare :find is a usage hint, not a search.
     assert!(app.run_palette_command("find"));
     assert!(app.flash.contains("usage"), "{}", app.flash);
 
@@ -4753,8 +4601,6 @@ async fn find_opens_picker_and_enter_navigates_to_the_object() {
     assert_eq!(app.kind_plural, "pods");
     assert_eq!(app.fields.as_deref(), Some("metadata.name=web-1"));
 
-    // Incomplete sweeps say so instead of pretending the list is exhaustive.
-    // A fresh sweep, because navigating away retired the first one's claim.
     assert!(app.run_palette_command("find web"));
     app.handle_msg(Msg::FindResults {
         generation: app.generation,
@@ -4812,8 +4658,6 @@ async fn find_keeps_the_newest_search_when_results_arrive_out_of_order() {
     }
 }
 
-// ----- adjacent view ------------------------------------------------------
-
 fn adjacent_item(
     direction: crate::adjacent::Direction,
     relation: &str,
@@ -4845,8 +4689,6 @@ async fn jump_owner_uses_owner_scope_and_restores_child_view() {
         for (api_version, owner_kind, owner_plural, expected_namespace) in [
             ("v1", "Node", "nodes", ""),
             ("apps/v1", "Deployment", "deployments", "kube-system"),
-            // A CRD sharing the core `Service` kind name, as discovery leaves
-            // the bare `service` key to the core group.
             ("example.com/v1", "Service", "services", "kube-system"),
         ] {
             let (mut app, _rx) = test_app();
@@ -4900,7 +4742,6 @@ async fn jump_owner_uses_owner_scope_and_restores_child_view() {
     }
 }
 
-/// A pod with an owner, a node, and a claim, opened in the adjacent view.
 fn open_adjacent_on_a_pod(app: &mut App) {
     app.cluster
         .register_kind("", "PersistentVolumeClaim", "persistentvolumeclaims", true);
@@ -4968,8 +4809,6 @@ async fn u_opens_the_adjacent_view_and_enter_lands_on_the_object() {
     assert_eq!(app.adjacent_items.len(), 3);
     assert_eq!(app.adjacent_state.selected(), Some(0));
 
-    // Down to the claim, then ⏎: its own kind's view, name-filtered, so
-    // every action there applies to it.
     app.handle_key(press(KeyCode::Char('j'))).unwrap();
     app.handle_key(press(KeyCode::Enter)).unwrap();
     assert_eq!(app.mode, Mode::Table);
@@ -4982,7 +4821,6 @@ async fn u_opens_the_adjacent_view_and_enter_lands_on_the_object() {
         "navigating away cancels the gather"
     );
 
-    // esc pops the frame back to the pods table.
     app.handle_key(press(KeyCode::Esc)).unwrap();
     assert_eq!(app.kind_plural, "pods");
     assert!(app.stack.is_empty());
@@ -5014,7 +4852,6 @@ async fn adjacent_esc_returns_to_the_table_and_cancels_the_gather() {
     assert_ne!(app.adjacent_request, request, "esc retires the request");
     assert!(app.adjacent_claim.is_none());
 
-    // The late result is dropped, not shown over the table.
     app.handle_msg(Msg::Adjacent {
         generation: app.generation,
         request,
@@ -5110,7 +4947,6 @@ async fn adjacent_opens_from_the_palette_and_refuses_helm_rows() {
         app.flash
     );
 
-    // A namespace's neighbourhood is everything in it: `enter` covers that.
     app.switch_kind("namespaces");
     apply(
         &mut app,
@@ -5708,7 +5544,7 @@ async fn adjacent_source_reply_is_dropped_after_leaving_or_refreshing() {
 #[tokio::test]
 async fn panic_msg_flashes_regardless_of_generation() {
     let (mut app, _rx) = test_app();
-    app.generation = 7; // a Panic has no generation tag and must never be dropped as stale
+    app.generation = 7;
     app.handle_msg(Msg::Panic("boom".into()));
     assert!(app.flash_err);
     assert!(app.flash.contains("boom"), "{}", app.flash);
@@ -5728,8 +5564,6 @@ async fn state_write_failure_stays_out_of_watch_health() {
         app.last_state_write_error.as_deref(),
         Some("sort.toml: Permission denied")
     );
-    // `:info` files `last_error` under watch health; a disk problem there
-    // would read as a broken watch.
     assert_eq!(app.last_error, None);
 }
 
@@ -5777,19 +5611,15 @@ async fn logs_pause_freezes_and_survives_new_lines() {
         generation: app.log_gen,
         lines: (0..100).map(|i| format!("initial {i}")).collect(),
     });
-    // Simulate a drawn frame: 100 display rows, 40-high viewport → the
-    // follow anchor (and deepest offset) is row 60.
     app.logs.follow = true;
     app.logs.view.scroll = 60;
     app.logs.viewport_rows = 100;
     app.logs.viewport_h = 40;
 
-    // Scroll up → autoscroll stops and the offset steps back by one row.
     app.handle_key(press(KeyCode::Char('k'))).unwrap();
     assert!(!app.logs.follow);
     assert_eq!(app.logs.view.scroll, 59);
 
-    // Lines keep streaming while paused; the frozen offset must not drift.
     for i in 0..500 {
         app.handle_msg(Msg::LogLines {
             generation: app.log_gen,
@@ -5799,18 +5629,14 @@ async fn logs_pause_freezes_and_survives_new_lines() {
     assert!(!app.logs.follow);
     assert_eq!(app.logs.view.scroll, 59);
 
-    // `g` goes to the top and stays there (no snap-back to the bottom).
     app.handle_key(press(KeyCode::Char('g'))).unwrap();
     assert!(!app.logs.follow);
     assert_eq!(app.logs.view.scroll, 0);
 
-    // `G` re-arms autoscroll and anchors to the current bottom (600 - 40).
     app.handle_key(press(KeyCode::Char('G'))).unwrap();
     assert!(app.logs.follow);
     assert_eq!(app.logs.view.scroll, 560);
 
-    // Down-scroll at the bottom stays clamped to the deepest offset
-    // (rows - height = 560) and keeps autoscroll active.
     app.handle_key(press(KeyCode::Char('j'))).unwrap();
     assert!(app.logs.follow);
     assert_eq!(app.logs.view.scroll, 560);
@@ -5832,7 +5658,6 @@ async fn logs_scroll_down_to_bottom_resumes_autoscroll_and_trims() {
     app.logs.viewport_rows = 50;
     app.logs.viewport_h = 40;
 
-    // Scrolling down while already following at the bottom keeps autoscroll on.
     for key in [
         press(KeyCode::Down),
         press(KeyCode::Char('j')),
@@ -5844,8 +5669,6 @@ async fn logs_scroll_down_to_bottom_resumes_autoscroll_and_trims() {
         assert_eq!(app.logs.view.scroll, 10);
     }
 
-    // Scrolling down while following after new lines arrive (before a redraw)
-    // stays in follow mode instead of pausing against the stale scroll offset.
     app.logs_cfg.buffer = 60;
     app.handle_msg(Msg::LogLines {
         generation: app.log_gen,
@@ -5860,22 +5683,17 @@ async fn logs_scroll_down_to_bottom_resumes_autoscroll_and_trims() {
     app.logs.viewport_rows = 50;
     app.logs.view.scroll = 10;
 
-    // Scroll up two rows → paused at 8 (old bottom was 10).
     app.handle_key(press(KeyCode::Up)).unwrap();
     app.handle_key(press(KeyCode::Up)).unwrap();
     assert!(!app.logs.follow);
     assert_eq!(app.logs.view.scroll, 8);
 
-    // Append 30 lines while paused without redrawing: buffer is now 80 lines
-    // (actual bottom is 40, stale `viewport_rows` is still 50 / bottom 10).
     app.handle_msg(Msg::LogLines {
         generation: app.log_gen,
         lines: (0..30).map(|i| format!("paused {i}")).collect(),
     });
     assert_eq!(app.logs.view.lines.len(), 80);
 
-    // Stepping across the stale bottom (10) must keep autoscroll paused and
-    // leave the paused buffer untrimmed until the actual bottom (40).
     for expected in 9..40 {
         app.handle_key(press(KeyCode::Down)).unwrap();
         assert!(!app.logs.follow, "must stay paused at row {expected}");
@@ -5883,16 +5701,12 @@ async fn logs_scroll_down_to_bottom_resumes_autoscroll_and_trims() {
         assert_eq!(app.logs.view.lines.len(), 80);
     }
 
-    // Reaching the actual bottom (40) resumes autoscroll, trims back to 50,
-    // and anchors to the post-trim bottom (50 - 40 = 10).
     app.handle_key(press(KeyCode::Down)).unwrap();
     assert!(app.logs.follow);
     assert_eq!(app.logs.view.lines.len(), 50);
     assert_eq!(app.logs.viewport_rows, 50);
     assert_eq!(app.logs.view.scroll, 10);
 
-    // Reaching the actual bottom via PageDown and HalfPageDown also stays
-    // paused above the appended lines and resumes + trims once it lands.
     app.handle_key(press(KeyCode::Up)).unwrap();
     assert!(!app.logs.follow);
     assert_eq!(app.logs.view.scroll, 9);
@@ -5901,12 +5715,10 @@ async fn logs_scroll_down_to_bottom_resumes_autoscroll_and_trims() {
         lines: (0..30).map(|i| format!("half {i}")).collect(),
     });
     assert_eq!(app.logs.view.lines.len(), 80);
-    // HalfPageDown (20 rows): 9 -> 29 < 40 stays paused and untrimmed.
     app.handle_key(ctrl(KeyCode::Char('d'))).unwrap();
     assert!(!app.logs.follow);
     assert_eq!(app.logs.view.scroll, 29);
     assert_eq!(app.logs.view.lines.len(), 80);
-    // Next HalfPageDown reaches 40 -> resumes and trims.
     app.handle_key(ctrl(KeyCode::Char('d'))).unwrap();
     assert!(app.logs.follow);
     assert_eq!(app.logs.view.lines.len(), 50);
@@ -5919,14 +5731,11 @@ async fn logs_scroll_down_to_bottom_resumes_autoscroll_and_trims() {
         generation: app.log_gen,
         lines: (0..30).map(|i| format!("page {i}")).collect(),
     });
-    // PageDown (40 rows): 0 -> 40 reaches actual bottom -> resumes and trims.
     app.handle_key(press(KeyCode::PageDown)).unwrap();
     assert!(app.logs.follow);
     assert_eq!(app.logs.view.lines.len(), 50);
     assert_eq!(app.logs.view.scroll, 10);
 
-    // Jumping back to the bottom with `G` or toggling follow back on with `s`
-    // anchors scroll so an immediate Down before the next draw keeps follow on.
     for resume_key in [press(KeyCode::Char('G')), press(KeyCode::Char('s'))] {
         app.handle_key(press(KeyCode::Char('g'))).unwrap();
         assert!(!app.logs.follow);
@@ -5940,7 +5749,6 @@ async fn logs_scroll_down_to_bottom_resumes_autoscroll_and_trims() {
         assert_eq!(app.logs.view.scroll, 10);
     }
 
-    // Buffer shorter than the viewport (`max == 0`): Up pauses, Down resumes.
     app.logs.clear_lines();
     app.handle_msg(Msg::LogLines {
         generation: app.log_gen,
@@ -5957,10 +5765,10 @@ async fn logs_scroll_down_to_bottom_resumes_autoscroll_and_trims() {
     assert_eq!(app.logs.view.scroll, 0);
 }
 
-/// A fast wheel-down burst in the log view reaches us as alternate-scroll
-/// escape sequences, split at the `ESC` byte when a read boundary lands there.
-/// Repaired (as the run loop does) they must stay Down keys clamped to the
-/// bottom of the buffer, never a stray Esc that closes the view (#152).
+// A fast wheel-down burst in the log view reaches us as alternate-scroll
+// escape sequences, split at the `ESC` byte when a read boundary lands there.
+// Repaired (as the run loop does) they must stay Down keys clamped to the
+// bottom of the buffer, never a stray Esc that closes the view (#152).
 #[tokio::test]
 async fn rapid_log_wheel_down_clamps_without_leaving_logs() {
     let (mut app, _rx) = test_app();
@@ -6111,9 +5919,6 @@ async fn machinedeployment_drill_resolves_qualified_machine_group() {
     );
     app.cluster
         .register_kind("cluster.x-k8s.io", "Machine", "machines", true);
-    // A competing CRD with the same plural but a different group. The bare
-    // `machines` key in the registry is last-write-wins, so it now resolves
-    // to the wrong kind. The drill must use the qualified name to avoid this.
     app.cluster
         .register_kind("other.example.com", "Machine", "machines", true);
 
@@ -6157,8 +5962,6 @@ async fn non_capi_machinedeployments_falls_through_to_yaml() {
     );
     app.table_state.select(Some(0));
 
-    // Enter on a non-CAPI machinedeployments opens YAML, not Cluster API
-    // Machines — the group guard prevents the CAPI drill from firing.
     app.handle_key(press(KeyCode::Enter)).unwrap();
     assert_eq!(app.mode, Mode::Detail, "opens YAML, not machines");
     assert_eq!(
@@ -6183,7 +5986,6 @@ async fn o_on_pod_scopes_to_its_host_node() {
     assert_eq!(app.kind_plural, "nodes");
     assert_eq!(app.fields.as_deref(), Some("metadata.name=node-1"));
     assert_eq!(app.scope_label.as_deref(), Some("node of pod/web"));
-    // The same flash a configured drill gives: one action, one feedback.
     assert_eq!(app.flash, "↳ drilled into nodes");
     assert!(!app.flash_err);
 
@@ -6191,15 +5993,12 @@ async fn o_on_pod_scopes_to_its_host_node() {
     assert_eq!(app.kind_plural, "pods");
 }
 
-/// One `[views."<key>"]` stanza, compiled, asserting it compiled cleanly.
 fn views_for(key: &str, cfg: crate::config::ViewConfig) -> HashMap<String, crate::views::View> {
     let (views, warnings) = crate::views::compile(&HashMap::from([(key.to_string(), cfg)]));
     assert!(warnings.is_empty(), "{warnings:?}");
     views
 }
 
-/// The `[views."<key>"].node` a user writes to teach sofka where a kind the
-/// built-in table doesn't list keeps its node name.
 fn views_with_node(key: &str, pointer: &str) -> HashMap<String, crate::views::View> {
     views_for(
         key,
@@ -6210,7 +6009,6 @@ fn views_with_node(key: &str, pointer: &str) -> HashMap<String, crate::views::Vi
     )
 }
 
-/// The `[views."<key>"].drill` that sends `enter` to another kind.
 fn views_with_drill(key: &str, kind: &str, labels: &str) -> HashMap<String, crate::views::View> {
     views_for(
         key,
@@ -6236,8 +6034,6 @@ async fn enter_on_nodeclaim_scopes_to_its_node() {
         "status": {"nodeName": "ip-10-0-1-2", "providerID": "aws:///us-west-2b/i-0123"}
     });
 
-    // `enter` and `o` are the same jump, and esc unwinds either. No config:
-    // the nodeclaims row ships in the built-in table.
     for key in [KeyCode::Enter, KeyCode::Char('o')] {
         let (mut app, _rx) = test_app();
         app.cluster
@@ -6269,7 +6065,6 @@ async fn unregistered_nodeclaim_warns_instead_of_navigating() {
     app.cluster
         .register_kind("karpenter.sh", "NodeClaim", "nodeclaims", false);
     app.switch_kind("nodeclaims");
-    // Launched but not yet registered: no status.nodeName to jump to.
     apply(
         &mut app,
         json!({
@@ -6303,7 +6098,6 @@ async fn o_on_a_kind_that_names_no_node_warns() {
     assert!(app.flash_err);
     assert!(app.flash.contains("names no node"), "{}", app.flash);
 
-    // `enter` still falls through to the detail view.
     app.handle_key(press(KeyCode::Enter)).unwrap();
     assert_eq!(app.mode, Mode::Detail);
     assert_eq!(app.kind_plural, "secrets");
@@ -6312,8 +6106,6 @@ async fn o_on_a_kind_that_names_no_node_warns() {
 #[tokio::test]
 async fn a_node_pointer_that_lands_on_a_non_name_says_so() {
     let (mut app, _rx) = test_app();
-    // Points at an object, not a name — a config mistake, distinct from a
-    // row whose node isn't assigned yet.
     app.user_views = views_with_node("certificates", "/status");
 
     app.switch_kind("certificates");
@@ -6333,8 +6125,6 @@ async fn a_node_pointer_that_lands_on_a_non_name_says_so() {
     assert!(app.flash.contains("is not a node name"), "{}", app.flash);
 }
 
-/// A kind the built-in table has never heard of jumps to its node once
-/// `[views."…"].node` says where the name lives.
 #[tokio::test]
 async fn configured_node_pointer_makes_any_kind_jump() {
     let (mut app, _rx) = test_app();
@@ -6364,7 +6154,6 @@ async fn enter_on_nodepool_drills_into_its_nodeclaims() {
         .register_kind("karpenter.sh", "NodePool", "nodepools", false);
     app.cluster
         .register_kind("karpenter.sh", "NodeClaim", "nodeclaims", false);
-    // Built in: no `[views."karpenter.sh/v1/nodepools"].drill` needed.
     assert!(app.user_views.is_empty());
     app.switch_kind("nodepools");
     apply(
@@ -6396,7 +6185,6 @@ async fn enter_on_nodepool_drills_into_its_nodeclaims() {
 #[tokio::test]
 async fn configured_drill_keeps_a_namespaced_target_in_the_rows_namespace() {
     let (mut app, _rx) = test_app();
-    // A drill target may be named by alias; `{namespace}` is filled too.
     app.user_views = views_with_drill("certificates", "secret", "cert={name},ns={namespace}");
     app.switch_kind("certificates");
     apply(
@@ -6416,8 +6204,6 @@ async fn configured_drill_keeps_a_namespaced_target_in_the_rows_namespace() {
 #[tokio::test]
 async fn enter_on_externalsecret_opens_the_secret_it_writes() {
     let (mut app, _rx) = test_app();
-    // The target Secret shares the ExternalSecret's name and namespace and
-    // carries no label naming it, so this is a field selector, not a label.
     app.user_views = views_for(
         "externalsecrets",
         crate::config::ViewConfig {
@@ -6445,10 +6231,6 @@ async fn enter_on_externalsecret_opens_the_secret_it_writes() {
     assert_eq!(app.scope_label.as_deref(), Some("externalsecret/db-creds"));
 }
 
-/// `views::BUILTIN_DRILLS` is what `compile` warns from, so a plural listed
-/// there must really have a built-in arm: a drill smuggled past `compile` for
-/// each listed kind the fixture knows must never be honoured. (Kinds the
-/// fixture can't switch to are skipped rather than faked.)
 #[tokio::test]
 async fn builtin_drill_list_matches_the_enter_arms() {
     for plural in crate::views::BUILTIN_DRILLS {
@@ -6592,7 +6374,6 @@ async fn configured_drill_wins_over_node_on_enter_but_o_still_jumps() {
     app.handle_key(press(KeyCode::Esc)).unwrap();
     assert_eq!(app.kind_plural, "certificates");
 
-    // Rows arrive from the watch after a pop; feed the same one back.
     apply(&mut app, cert);
     app.table_state.select(Some(0));
     app.handle_key(press(KeyCode::Char('o'))).unwrap();
@@ -6810,10 +6591,8 @@ async fn root_switch_clears_drill_stack() {
                "metadata": {"name": "p", "namespace": "default"},
                "spec": {}}),
     );
-    // Manually push a frame to simulate having drilled in.
     app.push_frame();
     assert_eq!(app.stack.len(), 1);
-    // A fresh `:resource` switch must reset the breadcrumb.
     app.switch_kind("services");
     assert_eq!(app.kind_plural, "services");
     assert!(app.stack.is_empty());
@@ -6840,7 +6619,6 @@ async fn filter_narrows_rows_via_cache() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].metadata.name.as_deref(), Some("alpha"));
 
-    // Clearing the filter restores all rows (cache re-derived).
     app.handle_key(press(KeyCode::Esc)).unwrap();
     assert_eq!(app.rows().len(), 3);
 }
@@ -7182,7 +6960,6 @@ async fn space_marks_rows_for_bulk_delete() {
     assert_eq!(app.rows().len(), 3);
     assert_eq!(app.table_state.selected(), Some(0));
 
-    // Mark the first two rows; SPACE leaves the cursor in place, like k9s.
     app.handle_key(press(KeyCode::Char(' '))).unwrap();
     assert_eq!(app.table_state.selected(), Some(0));
     app.handle_key(press(KeyCode::Down)).unwrap();
@@ -7191,7 +6968,6 @@ async fn space_marks_rows_for_bulk_delete() {
     assert_eq!(app.marked.len(), 2);
     assert_eq!(app.table_state.selected(), Some(2));
 
-    // A bulk action targets exactly the marked rows.
     let mut targets = app.action_targets();
     targets.sort();
     assert_eq!(
@@ -7202,7 +6978,6 @@ async fn space_marks_rows_for_bulk_delete() {
         ]
     );
 
-    // ctrl-d opens a confirm for the marked set…
     app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL))
         .unwrap();
     assert_eq!(app.mode, Mode::Confirm);
@@ -7212,7 +6987,6 @@ async fn space_marks_rows_for_bulk_delete() {
         app.confirm_label
     );
 
-    // …and confirming clears the marks.
     app.handle_key(press(KeyCode::Char('y'))).unwrap();
     assert!(app.marked.is_empty());
     assert_eq!(app.mode, Mode::Table);
@@ -7361,7 +7135,6 @@ async fn cursor_row_tint_keeps_status_colors_and_filter_highlights() {
         );
     }
 
-    // Apply `[skin] cursor = "tint"` through `:reload` via the command palette.
     app.handle_key(press(KeyCode::Char(':'))).unwrap();
     for ch in "reload".chars() {
         app.handle_key(press(KeyCode::Char(ch))).unwrap();
@@ -7422,7 +7195,6 @@ async fn cursor_row_tint_keeps_status_colors_and_filter_highlights() {
         assert!((hit.x_min..hit.x_max).all(|x| buf[(x, other)].bg != tint_bg));
     }
 
-    // Filter match highlights stay visible on the cursor row.
     app.handle_key(press(KeyCode::Char('/'))).unwrap();
     for ch in "broken".chars() {
         app.handle_key(press(KeyCode::Char(ch))).unwrap();
@@ -7440,7 +7212,6 @@ async fn cursor_row_tint_keeps_status_colors_and_filter_highlights() {
     assert_eq!(buf[(match_x, y)].fg, theme::yellow());
     assert_eq!(buf[(match_x, y)].bg, tint_bg);
 
-    // Marking the cursor row still uses the solid mark bar.
     app.handle_key(press(KeyCode::Char(' '))).unwrap();
     term.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
     let buf = term.backend().buffer();
@@ -7595,7 +7366,6 @@ async fn delete_confirm_cascade_can_cycle() {
     app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL))
         .unwrap();
     assert_eq!(app.mode, Mode::Confirm);
-    // Background is the default and doesn't clutter the label.
     assert!(!app.confirm_label.contains("cascade"));
     assert!(matches!(
         app.confirm_action,
@@ -7631,7 +7401,6 @@ async fn delete_confirm_cascade_can_cycle() {
         })
     ));
 
-    // Cascade and force compose in the label.
     app.handle_key(press(KeyCode::Char('f'))).unwrap();
     assert!(
         app.confirm_label
@@ -7640,7 +7409,6 @@ async fn delete_confirm_cascade_can_cycle() {
         app.confirm_label
     );
 
-    // Full circle back to background.
     app.handle_key(press(KeyCode::Char('c'))).unwrap();
     assert!(
         app.confirm_label
@@ -7704,7 +7472,6 @@ async fn restart_key_opens_confirm() {
             if targets == &vec![("web".into(), "default".into())]
     ));
 
-    // Cancelling leaves the workload untouched.
     app.handle_key(press(KeyCode::Char('n'))).unwrap();
     assert_eq!(app.mode, Mode::Table);
     assert!(app.confirm_action.is_none());
@@ -7724,7 +7491,6 @@ async fn detail_arrival_clears_progress_flash() {
     assert_eq!(app.mode, Mode::Detail);
     assert!(app.flash.is_empty(), "{}", app.flash);
 
-    // A fallback warning still replaces the progress flash.
     let claim = app.claim_status("describing web…");
     app.handle_msg(Msg::Detail {
         generation: app.generation,
@@ -7748,8 +7514,6 @@ async fn welcome_flash_does_not_expire() {
     assert_eq!(app.flash, WELCOME_FLASH);
     assert!(!app.flash_err);
 
-    // Stickiness rides on a flag rather than on matching the constant, and the
-    // first real flash to land clears it.
     app.flash = "deleted web".into();
     app.expire_flash();
     assert!(!app.flash_sticky);
@@ -7790,14 +7554,11 @@ async fn progress_flash_outlives_the_expiry_window() {
     let (mut app, _rx) = test_app();
     let claim = app.claim_status("draining 3 nodes…");
 
-    // A drain or a bulk delete easily runs past 8s; blanking the bar
-    // mid-flight would read as though nothing were happening.
     app.expire_flash();
     app.flash_since = std::time::Instant::now() - std::time::Duration::from_secs(30);
     app.expire_flash();
     assert_eq!(app.flash, "draining 3 nodes…");
 
-    // The result replaces it, and that one does expire on schedule.
     app.handle_msg(Msg::Flash {
         generation: app.generation,
         claim,
@@ -7818,15 +7579,10 @@ async fn refreshing_mid_action_drops_the_orphaned_progress_flash() {
     let claim = app.claim_status("deleting 3 pods…");
     let stale = app.generation;
 
-    // `r` restarts the watch, which bumps the generation, so the delete's
-    // `Msg::Flash` can no longer land. Nothing would replace the progress
-    // message and `expire_flash` won't time a `…` one out — hence the bump
-    // clears it itself.
     app.handle_key(press(KeyCode::Char('r'))).unwrap();
     assert_ne!(app.generation, stale);
     assert!(app.flash.is_empty(), "{}", app.flash);
 
-    // The orphaned result is still dropped, not shown late.
     app.handle_msg(Msg::Flash {
         generation: stale,
         claim,
@@ -7958,9 +7714,6 @@ async fn a_late_secret_edit_reports_failure_without_reloading_the_document() {
 
 #[tokio::test]
 async fn action_progress_flashes_keep_the_ellipsis_convention() {
-    // `expire_flash` reads the trailing `…` as "still running". An action that
-    // forgets it gets its progress message blanked out mid-flight, which is
-    // exactly the failure the ellipsis guard exists to prevent.
     let (mut app, _rx) = test_app();
     app.switch_kind("deployments");
     let targets = vec![("web".to_string(), "default".to_string())];
@@ -8001,8 +7754,6 @@ async fn explain_findings_clear_the_progress_flash() {
     let (mut app, _rx) = test_app();
     let claim = app.claim_status("explaining web…");
 
-    // Nothing else replaces this one, and `expire_flash` won't time a `…` out,
-    // so the handler has to clear it — as the `Msg::Gitops` arm does.
     app.handle_msg(Msg::Explain {
         epoch: app.context_epoch,
         generation: app.generation,
@@ -8025,8 +7776,6 @@ async fn an_action_with_no_targets_claims_nothing() {
     app.switch_kind("deployments");
     app.flash.clear();
 
-    // `request_flux_menu` guards this, but the menu stays open across watch
-    // updates — the selected row can be gone by the time Enter lands.
     app.do_flux_suspend(Vec::new(), true);
     assert!(app.flash.is_empty(), "{}", app.flash);
     app.do_flux_reconcile(Vec::new(), false);
@@ -8037,8 +7786,6 @@ async fn an_action_with_no_targets_claims_nothing() {
 async fn a_finished_report_only_clears_its_own_status_claim() {
     let (mut app, _rx) = test_app();
 
-    // A describe and a delete share a generation. The delete claims the bar
-    // after describe; the older report must not clear that in-flight progress.
     let describe_claim = app.claim_status("describing web…");
     let delete_claim = app.claim_status("deleting 3 pods…");
     app.handle_msg(Msg::Detail {
@@ -8058,8 +7805,6 @@ async fn a_finished_report_only_clears_its_own_status_claim() {
     });
     assert_eq!(app.flash, "deleted 3 pods");
 
-    // Same for an error, which no longer expires on its own — losing it here
-    // would lose it for good.
     let explain_claim = app.claim_status("explaining web…");
     let delete_claim = app.claim_status("deleting web…");
     app.handle_msg(Msg::Flash {
@@ -8106,7 +7851,6 @@ async fn an_older_action_result_cannot_overwrite_a_newer_action() {
     assert!(app.flash_err);
     assert!(app.flash.contains("scale web failed"), "{}", app.flash);
 
-    // An older error also cannot erase a newer successful result.
     let old = app.claim_status("deleting api…");
     let new = app.claim_status("scaling worker → 2…");
     app.handle_msg(Msg::Flash {
@@ -8129,9 +7873,6 @@ async fn an_older_action_result_cannot_overwrite_a_newer_action() {
 async fn an_action_failure_is_never_silently_dropped() {
     let (mut app, _rx) = test_app();
 
-    // A delete fails after a describe has claimed the bar. The failure is not
-    // this operation's to show, but the bar only holds an unresolved `…`, so
-    // borrowing it costs nothing and losing the failure costs a lot.
     let delete = app.claim_status("deleting web…");
     let describe = app.claim_status("describing api…");
     app.handle_msg(Msg::Flash {
@@ -8147,8 +7888,6 @@ async fn an_action_failure_is_never_silently_dropped() {
         Some("delete web failed: forbidden")
     );
 
-    // Borrowing does not take ownership: the describe still reports normally,
-    // but completing that report must not erase the sticky action failure.
     app.handle_msg(Msg::Detail {
         generation: app.generation,
         claim: describe,
@@ -8161,8 +7900,6 @@ async fn an_action_failure_is_never_silently_dropped() {
     assert!(app.flash_err);
     assert!(app.status_claim.is_none());
 
-    // A failure that cannot even borrow the bar — a newer operation has
-    // already put a finished result there — is still recorded for `:debug`.
     let stale = app.claim_status("draining node-1…");
     let newer = app.claim_status("scaling web → 3…");
     app.handle_msg(Msg::Flash {
@@ -8194,9 +7931,6 @@ async fn an_action_failure_is_never_silently_dropped() {
 
 #[tokio::test]
 async fn every_async_result_is_scoped_to_its_own_operation() {
-    // The claim plumbing has to reach *every* operation that writes the bar,
-    // not just the action ones — an unclaimed handler overwrites whatever the
-    // user started later.
     let (mut app, _rx) = test_app();
 
     type_resource_query(&mut app, "find foo");
@@ -8214,7 +7948,6 @@ async fn every_async_result_is_scoped_to_its_own_operation() {
         warn: None,
     });
     assert_eq!(app.flash, "deleting 3 pods…");
-    // The results still land, only the status is scoped.
     assert_eq!(app.find_query, "foo");
     assert_eq!(app.find_items.len(), 1);
     assert_eq!(app.find_items[0].name, "foo-1");
@@ -8294,7 +8027,6 @@ async fn every_async_result_is_scoped_to_its_own_operation() {
     });
     assert_eq!(app.flash, "deleting 3 pods…");
 
-    // And the owner still reports when it lands.
     app.handle_msg(Msg::Flash {
         generation: app.generation,
         claim: delete,
@@ -8309,9 +8041,6 @@ async fn an_unclaimed_status_update_invalidates_the_current_claim() {
     let (mut app, _rx) = test_app();
     let claim = app.claim_status("deleting api…");
 
-    // Most existing synchronous status updates assign `flash` directly. The
-    // expected-text half of ownership makes those safe without migrating every
-    // call site in this fix.
     app.flash = "namespace: prod".into();
     app.handle_msg(Msg::Flash {
         generation: app.generation,
@@ -8361,8 +8090,6 @@ async fn background_status_borrows_the_bar_without_orphaning_an_action() {
     });
     assert!(app.flash.starts_with('🔔'), "{}", app.flash);
 
-    // A transient notification may expire before the action. The pending
-    // owner still retains its claim against the now-empty bar.
     app.flash_since = std::time::Instant::now() - std::time::Duration::from_secs(9);
     app.expire_flash();
     assert!(app.flash.is_empty(), "{}", app.flash);
@@ -8479,9 +8206,6 @@ async fn can_i_overview_displays_rule_evaluation_errors() {
 #[tokio::test]
 async fn can_i_verdict_arrives_as_a_flash() {
     let (mut app, _rx) = test_app();
-    // `:can-i` shares `Msg::Flash` with the action results. A denial is an
-    // answer, not a failure, so it doesn't go through `Msg::Error` — but it
-    // still reads as an error and sticks around like one.
     let claim = app.claim_status("can-i delete pods…");
     app.handle_msg(Msg::Flash {
         generation: app.generation,
@@ -8502,13 +8226,9 @@ async fn repeating_an_action_restarts_the_expiry_timer() {
     let (mut app, _rx) = test_app();
     app.set_flash("namespace: prod");
 
-    // 7s on, the same command runs again. The text is identical, so the
-    // `flash_seen` diff can't tell a repeat from a flash that has been sitting
-    // there all along — only going through the setter can.
     app.flash_since = std::time::Instant::now() - std::time::Duration::from_secs(7);
     app.set_flash("namespace: prod");
 
-    // 14s since the first showing, 7s since the repeat: still up.
     app.flash_since -= std::time::Duration::from_secs(7);
     app.expire_flash();
     assert_eq!(app.flash, "namespace: prod");
@@ -8622,13 +8342,11 @@ async fn flux_menu_rejects_non_flux_kinds() {
     app.request_flux_menu();
     assert!(app.flash_err);
     assert!(app.flash.contains("Flux"), "{}", app.flash);
-    assert_eq!(app.mode, Mode::Table); // never opens the menu
+    assert_eq!(app.mode, Mode::Table);
 }
 
 #[tokio::test]
 async fn flux_tables_show_suspended_before_the_long_message() {
-    // Issue #978: SUSPENDED sat after MESSAGE, so a long message pushed it
-    // off the right edge.
     let (mut app, _rx) = test_app();
     app.cluster.register_kind(
         "fluxcd.controlplane.io",
@@ -8705,20 +8423,17 @@ async fn flux_menu_requires_explicit_choice_not_a_single_key() {
         }),
     );
 
-    // `t` opens the menu — nothing is patched yet.
     app.handle_key(press(KeyCode::Char('t'))).unwrap();
     assert_eq!(app.mode, Mode::FluxMenu);
-    assert_eq!(app.flux_menu_state.selected(), Some(0)); // "Suspend"
+    assert_eq!(app.flux_menu_state.selected(), Some(0));
 
-    // Esc backs out without doing anything.
     app.handle_key(press(KeyCode::Esc)).unwrap();
     assert_eq!(app.mode, Mode::Table);
     assert!(!app.flash.contains("suspending"));
 
-    // Re-open, navigate to "Resume", confirm.
     app.handle_key(press(KeyCode::Char('t'))).unwrap();
     app.handle_key(press(KeyCode::Char('j'))).unwrap();
-    assert_eq!(app.flux_menu_state.selected(), Some(1)); // "Resume"
+    assert_eq!(app.flux_menu_state.selected(), Some(1));
     app.handle_key(press(KeyCode::Enter)).unwrap();
     assert_eq!(app.mode, Mode::Table);
     assert!(app.flash.contains("resuming"), "{}", app.flash);
@@ -8742,7 +8457,7 @@ async fn flux_menu_cancel_item_does_nothing() {
     app.flux_menu_state.select(Some(cancel));
     app.handle_key(press(KeyCode::Enter)).unwrap();
     assert_eq!(app.mode, Mode::Table);
-    assert_eq!(app.flash, flash_before); // no suspend/resume side effect
+    assert_eq!(app.flash, flash_before);
 }
 
 #[tokio::test]
@@ -8762,13 +8477,13 @@ async fn flux_menu_suspend_acts_on_marked_rows() {
     app.marked.insert("default/apps".into());
 
     app.request_flux_menu();
-    app.handle_key(press(KeyCode::Enter)).unwrap(); // "Suspend" (default selection)
+    app.handle_key(press(KeyCode::Enter)).unwrap();
     assert!(
         app.flash.contains("suspending 2 kustomizations"),
         "{}",
         app.flash
     );
-    assert!(app.marked.is_empty()); // cleared after the bulk action
+    assert!(app.marked.is_empty());
 }
 
 #[tokio::test]
@@ -8826,7 +8541,7 @@ async fn cronjob_menu_opens_with_trigger_first() {
     app.handle_key(press(KeyCode::Char('t'))).unwrap();
     assert_eq!(app.mode, Mode::FluxMenu);
     assert_eq!(app.action_menu_items(), CRONJOB_MENU_ITEMS);
-    assert_eq!(app.flux_menu_state.selected(), Some(0)); // "Trigger now"
+    assert_eq!(app.flux_menu_state.selected(), Some(0));
 
     app.handle_key(press(KeyCode::Enter)).unwrap();
     assert_eq!(app.mode, Mode::Table);
@@ -8871,9 +8586,9 @@ async fn cronjob_trigger_acts_on_marked_rows() {
     app.marked.insert("default/cleanup".into());
 
     app.handle_key(press(KeyCode::Char('t'))).unwrap();
-    app.handle_key(press(KeyCode::Enter)).unwrap(); // "Trigger now"
+    app.handle_key(press(KeyCode::Enter)).unwrap();
     assert!(app.flash.contains("triggering 2 cronjobs"), "{}", app.flash);
-    assert!(app.marked.is_empty()); // cleared after the bulk action
+    assert!(app.marked.is_empty());
 }
 
 fn argocd_app(name: &str) -> serde_json::Value {
@@ -8898,7 +8613,7 @@ async fn argocd_menu_opens_with_sync_items() {
     app.handle_key(press(KeyCode::Char('t'))).unwrap();
     assert_eq!(app.mode, Mode::FluxMenu);
     assert_eq!(app.action_menu_items(), ARGOCD_MENU_ITEMS);
-    assert_eq!(app.flux_menu_state.selected(), Some(0)); // "Suspend"
+    assert_eq!(app.flux_menu_state.selected(), Some(0));
 }
 
 #[tokio::test]
@@ -8908,7 +8623,7 @@ async fn argocd_menu_suspend() {
     apply(&mut app, argocd_app("guestbook"));
 
     app.handle_key(press(KeyCode::Char('t'))).unwrap();
-    app.handle_key(press(KeyCode::Enter)).unwrap(); // "Suspend"
+    app.handle_key(press(KeyCode::Enter)).unwrap();
     assert_eq!(app.mode, Mode::Table);
     assert!(app.flash.contains("suspending guestbook"), "{}", app.flash);
 }
@@ -8948,9 +8663,6 @@ async fn argocd_menu_sync_now() {
 
 type PatchLog = Arc<std::sync::Mutex<Vec<Value>>>;
 
-/// An ArgoCD Applications view whose client serves GET from the live map,
-/// records every PATCH (path and body), and answers it with the patched
-/// Application.
 fn argocd_patch_app_with(apps: Vec<Value>) -> (App, Receiver<Msg>, PatchLog, MockObjectStore) {
     use http_body_util::BodyExt;
     let (mut app, rx) = test_app();
@@ -9018,8 +8730,6 @@ fn argocd_patch_app_with(apps: Vec<Value>) -> (App, Receiver<Msg>, PatchLog, Moc
     (app, rx, log, store)
 }
 
-/// An ArgoCD Applications view whose client serves GET and records every PATCH
-/// (path and body) for default Applications named `names`.
 fn argocd_patch_app(names: &[&str]) -> (App, Receiver<Msg>, PatchLog) {
     let (app, rx, log, _) = argocd_patch_app_with(names.iter().map(|n| argocd_app(n)).collect());
     (app, rx, log)
@@ -9228,7 +8938,6 @@ async fn argocd_bulk_sync_uses_each_applications_own_sync_policy() {
 #[tokio::test]
 async fn argocd_sync_reads_live_spec_from_server_not_stale_watch_cache() {
     let (mut app, mut rx, log, store) = argocd_patch_app_with(vec![argocd_app("guestbook")]);
-    // Update the live object on the mock server after the table watch saw it.
     store.lock().unwrap().get_mut("guestbook").unwrap()["spec"]["syncPolicy"] = json!({
         "syncOptions": ["SkipDryRunOnMissingResource=true"],
         "retry": {"limit": 2}
@@ -9274,7 +8983,6 @@ async fn argocd_sync_reports_error_when_get_fails() {
 #[tokio::test]
 async fn argocd_sync_refuses_an_application_with_an_operation_in_progress() {
     let (mut app, mut rx, log, store) = argocd_patch_app_with(vec![argocd_app("guestbook")]);
-    // Someone else started a sync after the table watch saw the Application.
     store.lock().unwrap().get_mut("guestbook").unwrap()["operation"] =
         json!({"sync": {"prune": true}});
 
@@ -9386,7 +9094,6 @@ async fn argocd_sync_retries_on_conflict_and_uses_updated_sync_policy() {
                         let mut guard = live_ref.lock().unwrap();
                         let snapshot = guard.clone();
                         if count == 0 {
-                            // Another actor updates syncPolicy between GET and PATCH.
                             guard["metadata"]["resourceVersion"] = json!("2");
                             guard["spec"]["syncPolicy"] = json!({
                                 "syncOptions": ["CreateNamespace=true"]
@@ -9594,7 +9301,6 @@ async fn argocd_sync_does_not_retry_non_conflict_patch_errors() {
     assert_eq!(patches.load(Ordering::SeqCst), 1);
 }
 
-/// The SYNC cell of the first Application row.
 fn argocd_sync_cell(app: &mut App) -> String {
     let rows = app.rows();
     app.ensure_table_cell_cache(&rows);
@@ -9604,9 +9310,6 @@ fn argocd_sync_cell(app: &mut App) -> String {
     cells[1].to_string()
 }
 
-/// After `t` → Sync now, an Application that was already `Synced` would look
-/// exactly the same in the list. While the operation is in flight the SYNC
-/// cell reads `Syncing`, and goes back to the sync status when it is done.
 #[tokio::test]
 async fn argocd_sync_reads_syncing_in_the_list_until_it_finishes() {
     let (mut app, _rx) = test_app();
@@ -9838,7 +9541,7 @@ async fn argocd_menu_suspend_acts_on_marked_rows() {
     app.marked.insert("argocd/frontend".into());
 
     app.request_flux_menu();
-    app.handle_key(press(KeyCode::Enter)).unwrap(); // "Suspend"
+    app.handle_key(press(KeyCode::Enter)).unwrap();
     assert!(
         app.flash.contains("suspending 2 applications"),
         "{}",
@@ -9850,10 +9553,6 @@ async fn argocd_menu_suspend_acts_on_marked_rows() {
 #[tokio::test]
 async fn argocd_menu_rejects_non_argocd_applications() {
     let (mut app, _rx) = test_app();
-    // "applications" from a non-argoproj group should not get the ArgoCD menu.
-    // The fake cluster only registers argoproj.io/applications, so a different
-    // group would need its own registration — here we verify that a known
-    // non-ArgoCD kind is rejected.
     app.switch_kind("pods");
     apply(
         &mut app,
@@ -9888,12 +9587,10 @@ async fn argocd_menu_requires_explicit_choice_not_a_single_key() {
     app.switch_kind("applications");
     apply(&mut app, argocd_app("guestbook"));
 
-    // `t` opens the menu — nothing is patched yet.
     app.handle_key(press(KeyCode::Char('t'))).unwrap();
     assert_eq!(app.mode, Mode::FluxMenu);
-    assert_eq!(app.flux_menu_state.selected(), Some(0)); // "Suspend"
+    assert_eq!(app.flux_menu_state.selected(), Some(0));
 
-    // Esc backs out without doing anything.
     app.handle_key(press(KeyCode::Esc)).unwrap();
     assert_eq!(app.mode, Mode::Table);
     assert!(!app.flash.contains("suspending"));
@@ -10086,7 +9783,6 @@ fn argocd_sync_patch_refuses_while_an_operation_is_pending() {
         Err(ARGOCD_OPERATION_IN_PROGRESS)
     );
 
-    // A cleared operation (`null`) no longer blocks a new sync.
     let mut done = argocd_app("guestbook");
     done["operation"] = Value::Null;
     assert!(argocd_sync_patch(&obj(done), false, &[]).is_ok());
@@ -10170,7 +9866,6 @@ async fn argocd_appset_menu_opens_without_sync() {
     app.handle_key(press(KeyCode::Char('t'))).unwrap();
     assert_eq!(app.mode, Mode::FluxMenu);
     assert_eq!(app.action_menu_items(), ARGOCD_APPSET_MENU_ITEMS);
-    // No "Sync now" in the menu.
     assert!(!ARGOCD_APPSET_MENU_ITEMS.contains(&"Sync now"));
 }
 
@@ -10181,7 +9876,7 @@ async fn argocd_appset_menu_suspend() {
     apply(&mut app, argocd_appset("guestbook-set"));
 
     app.handle_key(press(KeyCode::Char('t'))).unwrap();
-    app.handle_key(press(KeyCode::Enter)).unwrap(); // "Suspend"
+    app.handle_key(press(KeyCode::Enter)).unwrap();
     assert_eq!(app.mode, Mode::Table);
     assert!(
         app.flash.contains("suspending guestbook-set"),
@@ -10220,7 +9915,7 @@ async fn argocd_appset_suspend_acts_on_marked_rows() {
     app.marked.insert("argocd/set-b".into());
 
     app.request_flux_menu();
-    app.handle_key(press(KeyCode::Enter)).unwrap(); // "Suspend"
+    app.handle_key(press(KeyCode::Enter)).unwrap();
     assert!(
         app.flash.contains("suspending 2 applicationsets"),
         "{}",
@@ -10241,14 +9936,11 @@ fn cronjob_manual_job_matches_kubectl_create_job_from() {
         job["metadata"]["annotations"]["cronjob.kubernetes.io/instantiate"],
         "manual"
     );
-    // jobTemplate metadata carries over alongside the instantiate marker.
     assert_eq!(job["metadata"]["annotations"]["team"], "platform");
     assert_eq!(job["metadata"]["labels"]["app"], "backup");
-    // Owner reference points back at the CronJob (non-controller, like kubectl).
     assert_eq!(job["metadata"]["ownerReferences"][0]["kind"], "CronJob");
     assert_eq!(job["metadata"]["ownerReferences"][0]["name"], "backup");
     assert_eq!(job["metadata"]["ownerReferences"][0]["uid"], "cj-uid-1");
-    // The Job spec is the jobTemplate's spec, verbatim.
     assert_eq!(
         job["spec"]["template"]["spec"]["containers"][0]["image"],
         "busybox"
@@ -10334,20 +10026,17 @@ async fn filter_edit_chords_delete_word_and_clear_line() {
         app.handle_key(press(KeyCode::Char(c))).unwrap();
     }
 
-    // option+delete (alt-backspace) kills the last word…
     app.handle_key(alt(KeyCode::Backspace)).unwrap();
     assert_eq!(app.filter, "hello ");
-    // …ctrl-w does the same, eating the separator first…
     app.handle_key(ctrl(KeyCode::Char('w'))).unwrap();
     assert_eq!(app.filter, "");
 
-    // …and cmd+delete (ctrl-u) clears the whole line.
     for c in "app=nginx running".chars() {
         app.handle_key(press(KeyCode::Char(c))).unwrap();
     }
     app.handle_key(ctrl(KeyCode::Char('u'))).unwrap();
     assert_eq!(app.filter, "");
-    assert_eq!(app.mode, Mode::Filter); // still typing, not kicked out
+    assert_eq!(app.mode, Mode::Filter);
 }
 
 #[tokio::test]
@@ -10384,7 +10073,6 @@ fn edit_chord_leaves_plain_keys_alone() {
     assert!(!edit_action(None, &mut buf));
     assert!(!edit_action(Some(Action::Backspace), &mut buf));
     assert_eq!(buf, "abc");
-    // Word rubout trims trailing spaces before the word, readline-style.
     let mut buf = "one two   ".to_string();
     assert!(edit_action(Some(Action::DeleteWord), &mut buf));
     assert_eq!(buf, "one ");
@@ -10436,8 +10124,6 @@ async fn pf_palette_command_opens_the_view() {
 #[tokio::test]
 async fn crd_plural_outranks_builtin_command() {
     let (mut app, _rx) = test_app();
-    // The fake cluster serves snapshots.kopiur.home-operations.com, which
-    // collides with the `:snapshots` built-in — the CRD must win.
     app.mode = Mode::Command;
     for c in "snapshots".chars() {
         app.handle_key(press(KeyCode::Char(c))).unwrap();
@@ -10450,7 +10136,6 @@ async fn crd_plural_outranks_builtin_command() {
         app.flash
     );
 
-    // `:kind namespace` still works for the shadowed plural.
     app.mode = Mode::Command;
     for c in "snapshots media".chars() {
         app.handle_key(press(KeyCode::Char(c))).unwrap();
@@ -10531,7 +10216,6 @@ async fn palette_completion_keys_are_rebindable() {
     assert!(app.cmd_suggestions.len() > 1);
     assert_eq!(app.cmd_sel, 0);
 
-    // ctrl-n / ctrl-p move the highlight; the overridden tab/arrows don't.
     app.handle_key(ctrl(KeyCode::Char('n'))).unwrap();
     assert_eq!(app.cmd_sel, 1);
     app.handle_key(press(KeyCode::Tab)).unwrap();
@@ -10540,7 +10224,6 @@ async fn palette_completion_keys_are_rebindable() {
     app.handle_key(ctrl(KeyCode::Char('p'))).unwrap();
     assert_eq!(app.cmd_sel, 0);
 
-    // ctrl-y runs the command line exactly like enter does by default.
     for c in "snapshots media".chars() {
         app.handle_key(press(KeyCode::Char(c))).unwrap();
     }
@@ -10548,7 +10231,6 @@ async fn palette_completion_keys_are_rebindable() {
     assert_eq!(app.mode, Mode::Table);
     assert_eq!(app.namespace, "media");
 
-    // Enter stays usable because the config listed it too.
     app.mode = Mode::Command;
     for c in "pods".chars() {
         app.handle_key(press(KeyCode::Char(c))).unwrap();
@@ -10602,7 +10284,6 @@ async fn palette_right_replaces_only_the_word_it_completes() {
     app.handle_key(press(KeyCode::Right)).unwrap();
     assert_eq!(app.command, "ctx gke-west");
 
-    // Nothing to fill leaves the line alone.
     app.command.clear();
     type_in_palette(&mut app, "zzzzqqq");
     assert!(app.cmd_suggestions.is_empty());
@@ -10681,7 +10362,6 @@ async fn palette_complete_is_rebindable() {
     type_in_palette(&mut app, "deploy");
     app.handle_key(press(KeyCode::Right)).unwrap();
     assert_eq!(app.command, "deploy", "right was overridden away");
-    // An explicit completion key wins over delete-word.
     app.handle_key(ctrl(KeyCode::Char('w'))).unwrap();
     assert_eq!(app.command, "deployments");
 }
@@ -10690,8 +10370,6 @@ async fn palette_complete_is_rebindable() {
 async fn qualified_names_surface_without_doubling_the_list() {
     let (mut app, _rx) = test_app();
 
-    // A group fragment finds the CRD by its qualified name even though the
-    // bare plural doesn't match.
     app.command = "kopiur".into();
     app.update_suggestions();
     assert_eq!(
@@ -10699,8 +10377,6 @@ async fn qualified_names_surface_without_doubling_the_list() {
         "snapshots.kopiur.home-operations.com"
     );
 
-    // When the bare plural matches and means the same kind, the qualified
-    // twin stays hidden.
     app.command = "deploy".into();
     app.update_suggestions();
     let labels: Vec<_> = app.cmd_suggestions.iter().map(|s| &s.label).collect();
@@ -10710,7 +10386,6 @@ async fn qualified_names_surface_without_doubling_the_list() {
         "{labels:?}"
     );
 
-    // Browsing with `:` lists each kind once, under its bare plural.
     app.command.clear();
     app.update_suggestions();
     assert!(
@@ -10742,9 +10417,6 @@ async fn typed_qualified_name_opens_the_kind() {
 #[tokio::test]
 async fn shadowed_builtin_stays_reachable_via_alias() {
     let (mut app, _rx) = test_app();
-    // `snapshots` now resolves to the CRD; the snapshot browser keeps its
-    // `dumps` alias. Depending on the machine's state dir it either opens
-    // the browser or warns that none are saved — both are the built-in.
     assert!(app.run_palette_command("dumps"));
     assert!(
         app.mode == Mode::Snapshots || app.flash.contains("no snapshots yet"),
@@ -10885,9 +10557,8 @@ async fn stopping_a_forward_kills_only_that_one() {
     assert!(!*shutdown2.borrow(), "other forward must keep running");
     assert_eq!(app.port_forwards.len(), 1);
     assert_eq!(app.port_forwards[0].target, "pod/b");
-    assert_eq!(app.pf_state.selected(), Some(0)); // cursor stays in range
+    assert_eq!(app.pf_state.selected(), Some(0));
 
-    // Esc closes the view without touching the remaining forward.
     app.handle_key(press(KeyCode::Esc)).unwrap();
     assert_eq!(app.mode, Mode::Table);
     assert_eq!(app.port_forwards.len(), 1);
@@ -10945,7 +10616,6 @@ async fn port_forward_state_transitions_render_in_pf_view_and_status_bar() {
         handle,
     });
 
-    // Open :pf via palette keystrokes.
     for ch in [':', 'p', 'f'] {
         app.handle_key(press(KeyCode::Char(ch))).unwrap();
     }
@@ -10966,14 +10636,12 @@ async fn port_forward_state_transitions_render_in_pf_view_and_status_bar() {
             .join("\n")
     };
 
-    // Active state shows mapped pod:port, `active`, and status bar pill.
     let screen = render(&mut app);
     assert!(screen.contains("→ api-v1:8081"), "{screen}");
     assert!(screen.contains("active"), "{screen}");
     assert!(screen.contains("pf:1 active"), "{screen}");
     assert!(app.has_port_forward("prod", "api", "services"));
 
-    // Transition to Reconnecting -> flash warns, :pf & status bar show reconnecting.
     state_tx
         .send(ForwardState::Reconnecting {
             attempt: 1,
@@ -10990,7 +10658,6 @@ async fn port_forward_state_transitions_render_in_pf_view_and_status_bar() {
     );
     assert!(screen.contains("pf:1 reconnecting"), "{screen}");
 
-    // Recover onto new pod -> flash reports reconnection, UI shows api-v2.
     state_tx
         .send(ForwardState::Active {
             pod: "api-v2".into(),
@@ -11004,7 +10671,6 @@ async fn port_forward_state_transitions_render_in_pf_view_and_status_bar() {
     assert!(screen.contains("→ api-v2:8081"), "{screen}");
     assert!(screen.contains("pf:1 active"), "{screen}");
 
-    // Transition to Error -> flash warns, :pf & status bar show error, table indicator clears.
     state_tx
         .send(ForwardState::Error("forbidden: 403".into()))
         .unwrap();
@@ -11040,13 +10706,11 @@ async fn port_forward_tears_down_on_context_switch_and_handles_suspend_resume() 
         handle,
     });
 
-    // Suspend/resume forward control signals.
     app.suspend_port_forwards();
     assert_eq!(ctrl_rx.try_recv().ok(), Some(ControlMsg::Suspend));
     app.resume_port_forwards();
     assert_eq!(ctrl_rx.try_recv().ok(), Some(ControlMsg::Resume));
 
-    // Sleep wake also triggers resume on active forwards.
     app.detect_resume_at(crate::app::resume::Clock {
         awake: Duration::from_secs(10),
         total: Duration::from_secs(10),
@@ -11057,8 +10721,6 @@ async fn port_forward_tears_down_on_context_switch_and_handles_suspend_resume() 
     });
     assert_eq!(ctrl_rx.try_recv().ok(), Some(ControlMsg::Resume));
 
-    // Context switch cancels all previous-context forwards cleanly and starts
-    // any autostart forwards matching the new context.
     let mut new_cluster = Cluster::fake();
     new_cluster.context = "prod".into();
     new_cluster.cluster_url = "https://prod.example".into();
@@ -11149,13 +10811,12 @@ async fn crd_drill_builds_kind_from_spec() {
         }
     }));
     app.kind_plural = "customresourcedefinitions".into();
-    // Not in the (fake) discovery registry → built straight from the spec.
     app.drill_into_crd(&crd);
     assert_eq!(app.kind_plural, "widgets");
     let k = app.kind.as_ref().unwrap();
     assert_eq!(k.ar.kind, "Widget");
     assert_eq!(k.ar.group, "example.com");
-    assert_eq!(k.ar.version, "v1"); // storage version preferred
+    assert_eq!(k.ar.version, "v1");
     assert_eq!(k.ar.api_version, "example.com/v1");
     assert!(k.namespaced);
     assert!(
@@ -11169,7 +10830,6 @@ async fn crd_drill_builds_kind_from_spec() {
 #[tokio::test]
 async fn log_lines_expand_tabs_and_strip_cr() {
     let (mut app, _rx) = test_app();
-    // Caddy-style tab-separated line (level would be color-wrapped too).
     app.handle_msg(Msg::LogLines {
         generation: app.log_gen,
         lines: vec!["2026/07/01 09:21:14.062\tINFO\tProvisioning WAF\r".into()],
@@ -11191,7 +10851,6 @@ async fn log_buffer_is_capped() {
         });
     }
     assert_eq!(app.logs.view.lines.len(), cap);
-    // Oldest lines dropped; newest retained.
     assert_eq!(
         app.logs.view.lines.back().unwrap(),
         &format!("line {}", cap + 49)
@@ -11234,21 +10893,17 @@ async fn log_filter_supports_regex_inverse_and_clear() {
         ],
     });
 
-    // Regex: keep 5xx.
     app.logs.set_filter("/5\\d\\d/".into());
     assert_eq!(app.filtered_log_text(), "GET /api 503");
     assert!(!app.logs.matcher.is_error());
 
-    // Inverse substring: hide health checks.
     app.logs.set_filter("!healthz".into());
     assert_eq!(app.filtered_log_text(), "GET /api 200\nGET /api 503");
 
-    // Bad regex: flagged, matches nothing.
     app.logs.set_filter("/[bad/".into());
     assert!(app.logs.matcher.is_error());
     assert_eq!(app.filtered_log_text(), "");
 
-    // `z` clears the buffer (stream keeps running underneath).
     app.logs.set_filter(String::new());
     app.handle_key(press(KeyCode::Char('z'))).unwrap();
     assert!(app.logs.view.lines.is_empty());
@@ -11259,7 +10914,6 @@ async fn log_filter_supports_regex_inverse_and_clear() {
 async fn log_save_result_survives_leaving_logs() {
     let (mut app, _rx) = test_app();
     let claim = app.claim_status("saving logs…");
-    // Leaving Logs invalidates its stream but not the independent file write.
     app.log_gen += 1;
     app.handle_msg(Msg::Saved {
         generation: app.generation,
@@ -11341,8 +10995,6 @@ async fn sort_by_numeric_column_and_invert() {
     apply(&mut app, pod("b", 1));
     apply(&mut app, pod("c", 9));
 
-    // RESTARTS is the 4th pod column; sort by it numerically (not "1,5,9"
-    // as strings, which happens to agree here, but parsing is what matters).
     assert_eq!(app.display_headers().to_vec()[3], "RESTARTS");
     app.sort_column = Some(3);
     app.invalidate_rows();
@@ -11351,7 +11003,7 @@ async fn sort_by_numeric_column_and_invert() {
         .iter()
         .map(|o| o.metadata.name.clone().unwrap())
         .collect();
-    assert_eq!(names, ["b", "a", "c"]); // 1, 5, 9 ascending
+    assert_eq!(names, ["b", "a", "c"]);
 
     app.sort_desc = true;
     app.invalidate_rows();
@@ -11360,9 +11012,8 @@ async fn sort_by_numeric_column_and_invert() {
         .iter()
         .map(|o| o.metadata.name.clone().unwrap())
         .collect();
-    assert_eq!(names, ["c", "a", "b"]); // descending
+    assert_eq!(names, ["c", "a", "b"]);
 
-    // Switching kinds resets the sort (columns differ).
     app.switch_kind("services");
     assert_eq!(app.sort_column, None);
     assert!(!app.sort_desc);
@@ -11422,9 +11073,6 @@ fn natural_comparison_handles_leading_zeroes_and_large_numbers() {
 
 #[tokio::test]
 async fn sorted_order_updates_when_an_object_changes() {
-    // Sort keys are cached per resourceVersion; an update must invalidate the
-    // changed row's cached key (via invalidate_row) and re-sort with the new
-    // value, while unchanged rows reuse theirs.
     let (mut app, _rx) = test_app();
     app.switch_kind("pods");
     let pod = |name: &str, rv: &str, restarts: i64| {
@@ -11451,12 +11099,11 @@ async fn sorted_order_updates_when_an_object_changes() {
             .map(|o| o.metadata.name.clone().unwrap())
             .collect()
     };
-    assert_eq!(names(&app), ["b", "a", "c"]); // 1, 5, 9
+    assert_eq!(names(&app), ["b", "a", "c"]);
 
     apply(&mut app, pod("b", "2", 20));
-    assert_eq!(names(&app), ["a", "c", "b"]); // 5, 9, 20
+    assert_eq!(names(&app), ["a", "c", "b"]);
 
-    // Changing the sort column must not reuse keys computed for the old one.
     assert_eq!(app.display_headers().to_vec()[0], "NAME");
     app.sort_column = Some(0);
     app.invalidate_rows();
@@ -11465,9 +11112,6 @@ async fn sorted_order_updates_when_an_object_changes() {
 
 #[tokio::test]
 async fn age_sort_new_pod_not_lost_among_stale_cached_keys() {
-    // AGE sort keys are cached by (header, resourceVersion), but depend on
-    // `now`. A new pod triggers a rebuild at a later `now`; unchanged pods
-    // reuse stale keys with a smaller age, so the new pod sorts after them.
     let (mut app, _rx) = test_app();
     app.switch_kind("pods");
     let age_idx = app
@@ -11488,14 +11132,12 @@ async fn age_sort_new_pod_not_lost_among_stale_cached_keys() {
         })
     };
 
-    // Two pods created years ago.
     apply(&mut app, pod("old-a", "2020-01-01T00:00:00Z", "1"));
     apply(&mut app, pod("old-b", "2021-01-01T00:00:00Z", "1"));
     app.sort_column = Some(age_idx);
     app.invalidate_rows();
     assert_eq!(row_names(&app), ["old-b", "old-a"]);
 
-    // Inject stale sort keys: simulate a cache built at an earlier `now`.
     {
         let mut cache = app.rows_cache.borrow_mut();
         cache.sort_keys.insert(
@@ -11516,21 +11158,15 @@ async fn age_sort_new_pod_not_lost_among_stale_cached_keys() {
         );
     }
 
-    // A new pod created 30 s ago: its fresh age (30) is larger than the stale
-    // cached age (10), so with the bug it sorts after the old pods.
     let now = Timestamp::now().as_second();
     let created = Timestamp::from_second(now - 30).unwrap().to_string();
     apply(&mut app, pod("new-pod", &created, "1"));
 
-    // Correct ascending order: new-pod (30 s) before old-b (5 y) before
-    // old-a (6 y).
     assert_eq!(row_names(&app), ["new-pod", "old-b", "old-a"]);
 }
 
 #[tokio::test]
 async fn age_sort_rebuilds_periodically_without_watch_events() {
-    // AGE sort keys change every second without a watch event; the cache
-    // must rebuild once per second to keep them fresh.
     let (mut app, _rx) = test_app();
     app.switch_kind("pods");
     apply(
@@ -11549,7 +11185,6 @@ async fn age_sort_rebuilds_periodically_without_watch_events() {
     app.invalidate_rows();
     let _ = row_names(&app);
 
-    // Simulate one second passing without a watch event.
     let stale;
     {
         let mut cache = app.rows_cache.borrow_mut();
@@ -11572,14 +11207,11 @@ async fn sort_picker_picks_toggles_and_clears() {
     let (mut app, _rx) = test_app();
     app.switch_kind("pods");
 
-    // `S` opens the picker: default entry pinned first and selected (no sort).
     app.handle_key(press(KeyCode::Char('S'))).unwrap();
     assert_eq!(app.mode, Mode::SortPicker);
     assert_eq!(app.filtered_sort_entries().to_vec()[0], DEFAULT_SORT_LABEL);
     assert_eq!(app.sort_picker_state.selected(), Some(0));
 
-    // Type-to-filter fuzzy-matches columns; the cursor lands on the best
-    // match (right after the pinned default) and enter selects it, ascending.
     for c in "rst".chars() {
         app.handle_key(press(KeyCode::Char(c))).unwrap();
     }
@@ -11597,21 +11229,18 @@ async fn sort_picker_picks_toggles_and_clears() {
     assert!(!app.sort_desc);
     assert!(app.flash.contains("RESTARTS") && app.flash.contains("asc"));
 
-    // Reopening lands on the active column; re-picking it inverts direction.
     app.handle_key(press(KeyCode::Char('S'))).unwrap();
     assert_eq!(app.sort_picker_state.selected(), restarts.map(|i| i + 1));
     app.handle_key(press(KeyCode::Enter)).unwrap();
     assert_eq!(app.sort_column, restarts);
     assert!(app.sort_desc);
 
-    // Picking a different column resets to ascending.
     app.handle_key(press(KeyCode::Char('S'))).unwrap();
-    app.sort_picker_state.select(Some(1)); // NAME (first column)
+    app.sort_picker_state.select(Some(1));
     app.handle_key(press(KeyCode::Enter)).unwrap();
     assert_eq!(app.sort_column, Some(0));
     assert!(!app.sort_desc);
 
-    // The pinned default entry clears the sort.
     app.handle_key(press(KeyCode::Char('S'))).unwrap();
     app.sort_picker_state.select(Some(0));
     app.handle_key(press(KeyCode::Enter)).unwrap();
@@ -11624,7 +11253,6 @@ async fn sort_choice_is_remembered_per_kind_across_view_switches() {
     let (mut app, _rx) = test_app();
     app.switch_kind("pods");
 
-    // Pick RESTARTS via the picker, then invert with `I`.
     app.handle_key(press(KeyCode::Char('S'))).unwrap();
     for c in "rst".chars() {
         app.handle_key(press(KeyCode::Char(c))).unwrap();
@@ -11640,12 +11268,10 @@ async fn sort_choice_is_remembered_per_kind_across_view_switches() {
     assert!(app.sort_desc);
     assert_eq!(app.sort_memory.get("pods"), Some(("RESTARTS".into(), true)));
 
-    // A kind with no memory starts unsorted; the pods memory is untouched.
     app.switch_kind("deployments");
     assert_eq!(app.sort_column, None);
     assert_eq!(app.sort_memory.get("pods"), Some(("RESTARTS".into(), true)));
 
-    // Coming back restores column and direction.
     app.switch_kind("pods");
     assert_eq!(
         app.sort_column,
@@ -11656,7 +11282,6 @@ async fn sort_choice_is_remembered_per_kind_across_view_switches() {
     );
     assert!(app.sort_desc);
 
-    // A header click is remembered too.
     app.switch_kind("deployments");
     let ready = app
         .display_headers()
@@ -11672,7 +11297,6 @@ async fn sort_choice_is_remembered_per_kind_across_view_switches() {
         Some(("READY".into(), false))
     );
 
-    // Picking the pinned default forgets the kind's memory.
     app.switch_kind("pods");
     app.handle_key(press(KeyCode::Char('S'))).unwrap();
     app.sort_picker_state.select(Some(0));
@@ -12137,10 +11761,10 @@ async fn sort_can_be_selected_again_after_clearing_with_memory_disabled() {
             let mut term = Terminal::new(TestBackend::new(120, 32)).unwrap();
             term.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
             let hit = app.table_hit.borrow().clone().unwrap();
-            let (column, _, _) = hit.cols.iter().find(|(_, _, idx)| *idx == 0).unwrap();
+            let column = hit.cols.iter().find(|c| c.header_idx == 0).unwrap().start_x;
             app.handle_mouse(MouseEvent {
                 kind: MouseEventKind::Down(MouseButton::Left),
-                column: *column,
+                column,
                 row: hit.header_y,
                 modifiers: KeyModifiers::NONE,
             })
@@ -12228,8 +11852,6 @@ async fn sort_picker_esc_clears_filter_then_closes() {
     app.handle_key(press(KeyCode::Char('x'))).unwrap();
     assert_eq!(app.sort_picker_filter, "x");
 
-    // First esc clears the filter and stays open; second esc closes without
-    // touching the sort.
     app.handle_key(press(KeyCode::Esc)).unwrap();
     assert_eq!(app.mode, Mode::SortPicker);
     assert!(app.sort_picker_filter.is_empty());
@@ -12254,8 +11876,6 @@ async fn sort_picker_ctrl_n_p_navigate_without_touching_filter() {
         "ctrl-n/p must not fall through to the type-to-filter buffer"
     );
 
-    // ctrl-alt-n is a distinct chord, left to typing "n" into the filter —
-    // not a nav move (see ctrl_alt_f leaves paging alone).
     let ctrl_alt_n = KeyEvent::new(
         KeyCode::Char('n'),
         KeyModifiers::CONTROL | KeyModifiers::ALT,
@@ -12288,11 +11908,8 @@ async fn copy_picker_lists_full_row_fields_and_filters_on_values() {
         fields.contains(&("CLUSTER-IP".into(), "10.96.13.5".into())),
         "{fields:?}"
     );
-    // AGE has no creationTimestamp here — empty cells carry nothing to copy.
     assert!(fields.iter().all(|(_, v)| !v.is_empty()), "{fields:?}");
 
-    // Typing part of the *value* (not the header) finds the IP, and the
-    // cursor tracks the best match.
     for c in "96.13".chars() {
         app.handle_key(press(KeyCode::Char(c))).unwrap();
     }
@@ -12300,7 +11917,6 @@ async fn copy_picker_lists_full_row_fields_and_filters_on_values() {
     assert_eq!(entries[0], ("CLUSTER-IP".into(), "10.96.13.5".into()));
     assert_eq!(app.copy_picker_state.selected(), Some(0));
 
-    // First esc clears the filter and stays open; second esc closes.
     app.handle_key(press(KeyCode::Esc)).unwrap();
     assert_eq!(app.mode, Mode::CopyPicker);
     assert!(app.copy_picker_filter.is_empty());
@@ -12332,8 +11948,6 @@ async fn copy_picker_ctrl_n_p_navigate_without_touching_filter() {
         "ctrl-n/p must not fall through to the type-to-filter buffer"
     );
 
-    // ctrl-alt-n is a distinct chord, left to typing "n" into the filter —
-    // not a nav move (see ctrl_alt_f leaves paging alone).
     let ctrl_alt_n = KeyEvent::new(
         KeyCode::Char('n'),
         KeyModifiers::CONTROL | KeyModifiers::ALT,
@@ -12378,13 +11992,25 @@ async fn metrics_update_invalidates_metric_sorted_rows() {
         .iter()
         .map(|o| o.metadata.name.clone().unwrap())
         .collect();
-    assert_eq!(names, ["a", "b"]); // cached before metrics arrive
+    assert_eq!(names, ["a", "b"]);
 
     app.handle_msg(Msg::Metrics {
         generation: app.generation,
         data: HashMap::from([
-            ("default/a".to_string(), (10, 0)),
-            ("default/b".to_string(), (100, 0)),
+            (
+                "default/a".to_string(),
+                ResourceUsage {
+                    cpu_milli: 10,
+                    mem_bytes: 0,
+                },
+            ),
+            (
+                "default/b".to_string(),
+                ResourceUsage {
+                    cpu_milli: 100,
+                    mem_bytes: 0,
+                },
+            ),
         ]),
         containers: HashMap::new(),
     });
@@ -12399,7 +12025,6 @@ async fn metrics_update_invalidates_metric_sorted_rows() {
 #[tokio::test]
 async fn node_capacity_percent_columns_render_and_sort() {
     let (mut app, _rx) = test_app();
-    // Pods must not grow the node columns.
     app.switch_kind("pods");
     assert!(!app.display_headers().to_vec().contains(&"%CPU".to_string()));
 
@@ -12416,13 +12041,23 @@ async fn node_capacity_percent_columns_render_and_sort() {
     assert!(headers.contains(&"%CPU".to_string()), "{headers:?}");
     assert!(headers.contains(&"%MEM".to_string()), "{headers:?}");
 
-    // Same absolute usage, different allocatable → percent sort differs from
-    // absolute sort: 1000m is 25% of big (4 cores) but 50% of small (2).
     app.handle_msg(Msg::Metrics {
         generation: app.generation,
         data: HashMap::from([
-            ("big".to_string(), (1000, 0)),
-            ("small".to_string(), (1000, 0)),
+            (
+                "big".to_string(),
+                ResourceUsage {
+                    cpu_milli: 1000,
+                    mem_bytes: 0,
+                },
+            ),
+            (
+                "small".to_string(),
+                ResourceUsage {
+                    cpu_milli: 1000,
+                    mem_bytes: 0,
+                },
+            ),
         ]),
         containers: HashMap::new(),
     });
@@ -12446,14 +12081,12 @@ async fn node_capacity_percent_columns_render_and_sort() {
 #[tokio::test]
 async fn nodes_view_pods_column_counts_and_sorts() {
     let (mut app, _rx) = test_app();
-    // Pods must not grow a PODS column.
     app.switch_kind("pods");
     assert!(!app.display_headers().to_vec().contains(&"PODS".to_string()));
 
     app.switch_kind("nodes");
     let headers = app.display_headers().to_vec();
     let pods_idx = headers.iter().position(|h| *h == "PODS").unwrap();
-    // PODS sits right before the CPU/MEM usage columns, k9s-style.
     assert_eq!(headers[pods_idx + 1], "CPU", "{headers:?}");
 
     for n in ["node-a", "node-b"] {
@@ -12464,9 +12097,6 @@ async fn nodes_view_pods_column_counts_and_sorts() {
         );
     }
 
-    // Before the first pods list lands the column reads "-", not a fake 0,
-    // and the capture stays one cell per column (nodes carry PODS and
-    // %CPU/%MEM headers beyond the base spec).
     let (cols, rows) = app.snapshot_table();
     assert!(rows.iter().all(|r| r.len() == cols.len()), "{rows:?}");
     assert!(rows.iter().all(|r| r[pods_idx] == "-"), "{rows:?}");
@@ -12475,7 +12105,6 @@ async fn nodes_view_pods_column_counts_and_sorts() {
         generation: app.generation,
         loads: HashMap::from([("node-b".to_string(), NodeLoad::with_pods(7))]),
     });
-    // node-a has no entry → genuinely zero pods once data exists.
     let (_, rows) = app.snapshot_table();
     let cell = |name: &str| {
         rows.iter()
@@ -12626,9 +12255,8 @@ async fn node_pods_update_invalidates_pods_sorted_rows() {
     app.sort_column = Some(pods_idx);
     app.sort_desc = true;
     app.invalidate_rows();
-    let _ = app.rows(); // warm the sorted row cache
+    let _ = app.rows();
 
-    // A fresh count snapshot must resort without any other invalidation.
     app.handle_msg(Msg::NodePods {
         generation: app.generation,
         loads: HashMap::from([
@@ -12693,10 +12321,28 @@ async fn container_picker_reads_latest_metrics_snapshot() {
     );
     app.handle_msg(Msg::Metrics {
         generation: app.generation,
-        data: HashMap::from([("default/api".into(), (175, 80 * 1024 * 1024))]),
+        data: HashMap::from([(
+            "default/api".into(),
+            ResourceUsage {
+                cpu_milli: 175,
+                mem_bytes: 80 * 1024 * 1024,
+            },
+        )]),
         containers: HashMap::from([
-            ("default/api/app".into(), (125, 64 * 1024 * 1024)),
-            ("default/api/sidecar".into(), (50, 16 * 1024 * 1024)),
+            (
+                "default/api/app".into(),
+                ResourceUsage {
+                    cpu_milli: 125,
+                    mem_bytes: 64 * 1024 * 1024,
+                },
+            ),
+            (
+                "default/api/sidecar".into(),
+                ResourceUsage {
+                    cpu_milli: 50,
+                    mem_bytes: 16 * 1024 * 1024,
+                },
+            ),
         ]),
     });
 
@@ -12720,7 +12366,6 @@ fn container_resources_extracted_per_container() {
                 "requests": {"cpu": "250m", "memory": "64Mi"},
                 "limits": {"cpu": "500m", "memory": "128Mi"}
             }},
-            // sidecar declares only a request, no limits -> those stay None.
             {"name": "sidecar", "resources": {"requests": {"cpu": "50m"}}}
         ]}
     }));
@@ -12748,7 +12393,6 @@ fn container_resources_extracted_per_container() {
 
 #[test]
 fn qos_class_prefers_status_then_computes() {
-    // The API server's status.qosClass is authoritative when present.
     let with_status = obj(json!({
         "apiVersion": "v1", "kind": "Pod",
         "metadata": {"name": "api"},
@@ -12757,7 +12401,6 @@ fn qos_class_prefers_status_then_computes() {
     }));
     assert_eq!(qos_class(&with_status), "Burstable");
 
-    // No status: derive Guaranteed when every resource has request == limit.
     let guaranteed = obj(json!({
         "apiVersion": "v1", "kind": "Pod",
         "metadata": {"name": "api"},
@@ -12768,7 +12411,6 @@ fn qos_class_prefers_status_then_computes() {
     }));
     assert_eq!(qos_class(&guaranteed), "Guaranteed");
 
-    // Requests below limits -> Burstable.
     let burstable = obj(json!({
         "apiVersion": "v1", "kind": "Pod",
         "metadata": {"name": "api"},
@@ -12779,7 +12421,6 @@ fn qos_class_prefers_status_then_computes() {
     }));
     assert_eq!(qos_class(&burstable), "Burstable");
 
-    // No requests or limits at all -> BestEffort.
     let besteffort = obj(json!({
         "apiVersion": "v1", "kind": "Pod",
         "metadata": {"name": "api"},
@@ -12832,7 +12473,6 @@ async fn container_picker_renders_qos_and_utilization() {
                     "requests": {"cpu": "250m", "memory": "128Mi"},
                     "limits": {"cpu": "500m", "memory": "256Mi"}
                 }},
-                // istio-proxy declares a request but no memory limit -> "-".
                 {"name": "istio-proxy", "resources": {"requests": {"cpu": "100m", "memory": "128Mi"}}}
             ]},
             "status": {"qosClass": "Burstable"}
@@ -12841,13 +12481,28 @@ async fn container_picker_renders_qos_and_utilization() {
     let key = "default/mailerlite-app-horizon-mail-7dbdf476f8";
     app.handle_msg(Msg::Metrics {
         generation: app.generation,
-        data: HashMap::from([(key.into(), (175, 80 * 1024 * 1024))]),
+        data: HashMap::from([(
+            key.into(),
+            ResourceUsage {
+                cpu_milli: 175,
+                mem_bytes: 80 * 1024 * 1024,
+            },
+        )]),
         containers: HashMap::from([
             (
                 format!("{key}/mailerlite-mailerlite-app-horizon-mail"),
-                (125, 64 * 1024 * 1024),
+                ResourceUsage {
+                    cpu_milli: 125,
+                    mem_bytes: 64 * 1024 * 1024,
+                },
             ),
-            (format!("{key}/istio-proxy"), (50, 16 * 1024 * 1024)),
+            (
+                format!("{key}/istio-proxy"),
+                ResourceUsage {
+                    cpu_milli: 50,
+                    mem_bytes: 16 * 1024 * 1024,
+                },
+            ),
         ]),
     });
 
@@ -12866,19 +12521,15 @@ async fn container_picker_renders_qos_and_utilization() {
         .collect::<Vec<_>>()
         .join("\n");
 
-    // QoS is surfaced in the popup title, and the table has a labeled header.
     assert!(screen.contains("Burstable"), "missing QoS in:\n{screen}");
     assert!(
         screen.contains("NAME") && screen.contains("CPU") && screen.contains("MEM"),
         "missing column header in:\n{screen}"
     );
-    // 125m of a 250m request / 500m limit, and 64Mi of 128Mi / 256Mi.
     assert!(
         screen.contains("50%/25%"),
         "missing utilization percentages in:\n{screen}"
     );
-    // The istio-proxy's unset memory limit renders as a "-" in its pair
-    // (16Mi of a 128Mi request, no limit).
     assert!(
         screen.contains("13%/-"),
         "missing missing-limit indicator in:\n{screen}"
@@ -13217,7 +12868,13 @@ async fn container_details_keep_health_columns_and_wrap_long_images() {
     app.handle_msg(Msg::Metrics {
         generation: app.generation,
         data: HashMap::new(),
-        containers: HashMap::from([("default/api/app".into(), (50, 1024 * 1024))]),
+        containers: HashMap::from([(
+            "default/api/app".into(),
+            ResourceUsage {
+                cpu_milli: 50,
+                mem_bytes: 1024 * 1024,
+            },
+        )]),
     });
     for (width, percentages, usage, readiness) in [
         (160, true, true, true),
@@ -13264,10 +12921,6 @@ async fn container_details_keep_health_columns_and_wrap_long_images() {
 
 #[tokio::test]
 async fn narrow_window_keeps_full_external_ip_visible() {
-    // #166: with `Fill`-weighted widths, NAME hoarded padding on narrow
-    // windows while EXTERNAL-IP was silently trimmed. Content-aware widths
-    // must show the whole IP whenever the frame can fit every column's
-    // widest value.
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
@@ -13336,7 +12989,6 @@ type TestBody = http_body_util::StreamBody<
     >,
 >;
 
-/// A response body that ends after `text`.
 fn closed_body(text: impl Into<String>) -> TestBody {
     let frame = Ok(hyper::body::Frame::data(hyper::body::Bytes::from(
         text.into(),
@@ -13344,8 +12996,6 @@ fn closed_body(text: impl Into<String>) -> TestBody {
     http_body_util::StreamBody::new(futures_util::stream::iter([frame]).boxed())
 }
 
-/// A response body that stays open after `text`, as a followed container's
-/// logs and a pod watch do.
 fn open_body(text: impl Into<String>) -> TestBody {
     let frame = Ok(hyper::body::Frame::data(hyper::body::Bytes::from(
         text.into(),
@@ -13525,7 +13175,7 @@ async fn log_timestamp_toggle_keeps_chronological_order_without_restarting() {
             "[alpha/web:app] 2026-09-10T10:00:00.2Z fourth".into(),
         ],
     );
-    app.logs.refresh_index(20);
+    app.logs.refresh_index(std::num::NonZeroUsize::new(20));
     shortcut_log_lines(
         &mut app,
         vec![
@@ -13535,7 +13185,11 @@ async fn log_timestamp_toggle_keeps_chronological_order_without_restarting() {
     );
     let hidden = "[beta/web:app] first\n[beta/web:app] second\n[alpha/web:app] third\n[alpha/web:app] fourth";
     assert_eq!(app.filtered_log_text(), hidden);
-    assert_index_matches_naive(&mut app.logs, 20, "sorted batches");
+    assert_index_matches_naive(
+        &mut app.logs,
+        std::num::NonZeroUsize::new(20),
+        "sorted batches",
+    );
     for stopped in [false, true] {
         if stopped {
             app.handle_key(press(KeyCode::Char('x'))).unwrap();
@@ -13550,10 +13204,18 @@ async fn log_timestamp_toggle_keeps_chronological_order_without_restarting() {
             app.filtered_log_text(),
             "[beta/web:app] 2026-09-10T12:00:00+02:00 first\n[beta/web:app] 2026-09-10T10:00:00.1Z second\n[alpha/web:app] 2026-09-10T10:00:00.100000001Z third\n[alpha/web:app] 2026-09-10T10:00:00.2Z fourth"
         );
-        assert_index_matches_naive(&mut app.logs, 20, "visible timestamps");
+        assert_index_matches_naive(
+            &mut app.logs,
+            std::num::NonZeroUsize::new(20),
+            "visible timestamps",
+        );
         app.handle_key(press(KeyCode::Char('t'))).unwrap();
         assert_eq!(app.filtered_log_text(), hidden);
-        assert_index_matches_naive(&mut app.logs, 20, "hidden timestamps");
+        assert_index_matches_naive(
+            &mut app.logs,
+            std::num::NonZeroUsize::new(20),
+            "hidden timestamps",
+        );
     }
     assert_eq!(app.log_gen, generation + 1);
     app.handle_key(press(KeyCode::Esc)).unwrap();
@@ -13725,8 +13387,8 @@ async fn log_timestamp_order_keeps_paused_scroll_filters_and_markers() {
     app.handle_key(press(KeyCode::Enter)).unwrap();
     app.handle_key(press(KeyCode::Home)).unwrap();
     app.handle_key(press(KeyCode::Char('m'))).unwrap();
-    app.logs.last_wrap_width = 10;
-    app.logs.refresh_index(10);
+    app.logs.last_wrap_width = std::num::NonZeroUsize::new(10);
+    app.logs.refresh_index(std::num::NonZeroUsize::new(10));
     app.logs.view.scroll = app.logs.index().start_row(1);
     shortcut_log_lines(
         &mut app,
@@ -13735,7 +13397,7 @@ async fn log_timestamp_order_keeps_paused_scroll_filters_and_markers() {
             "[b] 2026-09-10T10:00:01Z keep first".into(),
         ],
     );
-    let index = app.logs.refresh_index(10);
+    let index = app.logs.refresh_index(std::num::NonZeroUsize::new(10));
     assert_eq!(index.shown, [Some(1), Some(2), Some(3), None]);
     assert_eq!(app.logs.view.scroll, app.logs.index().start_row(2));
     for _ in 0..2 {
@@ -13743,7 +13405,9 @@ async fn log_timestamp_order_keeps_paused_scroll_filters_and_markers() {
         assert!(!app.logs.follow);
         assert_eq!(app.logs.filter, "keep");
         assert_eq!(
-            app.logs.refresh_index(10).shown,
+            app.logs
+                .refresh_index(std::num::NonZeroUsize::new(10))
+                .shown,
             [Some(1), Some(2), Some(3), None]
         );
     }
@@ -13754,9 +13418,19 @@ async fn log_timestamp_order_keeps_paused_scroll_filters_and_markers() {
     app.handle_key(press(KeyCode::Char('z'))).unwrap();
     shortcut_log_lines(&mut app, vec!["2026-09-10T10:00:03Z excluded".into()]);
     app.handle_key(press(KeyCode::Char('m'))).unwrap();
-    assert_eq!(app.logs.refresh_index(10).shown, [None]);
+    assert_eq!(
+        app.logs
+            .refresh_index(std::num::NonZeroUsize::new(10))
+            .shown,
+        [None]
+    );
     shortcut_log_lines(&mut app, vec!["2026-09-10T10:00:02Z keep earlier".into()]);
-    assert_eq!(app.logs.refresh_index(10).shown, [Some(0), None]);
+    assert_eq!(
+        app.logs
+            .refresh_index(std::num::NonZeroUsize::new(10))
+            .shown,
+        [Some(0), None]
+    );
     assert_eq!(app.logs.view.scroll, app.logs.index().start_row(1));
 }
 
@@ -13791,13 +13465,13 @@ async fn marked_pod_logs_keep_the_snapshot_and_existing_controls() {
         assert_eq!(app.logs.filter, "ready");
         assert!(!app.logs.follow);
     }
-    assert_eq!(app.logs.since_anchor, Some(300));
+    assert_eq!(app.logs.since_anchor, Some(LogLookback::Since(300)));
     app.handle_key(press(KeyCode::Char('T'))).unwrap();
     for c in "24h".chars() {
         app.handle_key(press(KeyCode::Char(c))).unwrap();
     }
     app.handle_key(press(KeyCode::Enter)).unwrap();
-    assert_eq!(app.logs.since_anchor, Some(86_400));
+    assert_eq!(app.logs.since_anchor, Some(LogLookback::Since(86_400)));
     assert_eq!(app.logs.anchor_label().as_deref(), Some("1d"));
     assert_eq!(format!("{:?}", app.logs.source), snapshot);
     assert_eq!(app.log_tasks.len(), 5);
@@ -13983,7 +13657,6 @@ async fn bundle_fetches_the_owner_from_its_own_api_group() {
     let (mut app, mut rx) = app_with_pod();
     app.cluster
         .register_kind("example.com", "Service", "services", true);
-    // Discovery leaves the bare `service` key to the core group.
     app.cluster.register_kind("", "Service", "services", true);
     apply(
         &mut app,
@@ -14031,8 +13704,6 @@ async fn bundle_fetches_the_owner_from_its_own_api_group() {
     );
 }
 
-/// A pod client whose log endpoint answers `from-<container>` and records
-/// the container each log request asked for.
 fn container_log_client(pod: Value, requested: Arc<std::sync::Mutex<Vec<String>>>) -> kube::Client {
     kube::Client::new(
         tower::service_fn(move |request: http::Request<kube::client::Body>| {
@@ -14152,8 +13823,6 @@ fn annotated_sidecar_pod() -> Value {
         "spec": {"containers": [{"name": "istio-proxy"}, {"name": "app"}]}})
 }
 
-/// `l` has opened the annotated pod's logs: only `app` streams, and `a`
-/// switches to every container.
 async fn assert_annotated_logs_toggle(
     app: &mut App,
     rx: &mut Receiver<Msg>,
@@ -14435,7 +14104,6 @@ fn waiting_logs_app(code: u16, reason: &str) -> (App, Receiver<Msg>, Arc<AtomicU
     app.cluster.client = kube::Client::new(
         tower::service_fn(move |request: http::Request<kube::client::Body>| {
             let path = request.uri().path();
-            // While the container waits, the stream reads the pod as well.
             let pod_read = path == "/api/v1/namespaces/default/pods/pending";
             if !pod_read {
                 assert_eq!(path, "/api/v1/namespaces/default/pods/pending/log");
@@ -14478,15 +14146,15 @@ async fn logs_keep_view_and_restore_selection() {
                    "metadata": {"name": n, "namespace": "default"}}),
         );
     }
-    app.table_state.select(Some(1)); // "b"
+    app.table_state.select(Some(1));
     assert_eq!(app.selected().unwrap().metadata.name.as_deref(), Some("b"));
     let gen_before = app.generation;
 
-    app.handle_key(press(KeyCode::Char('l'))).unwrap(); // open logs
+    app.handle_key(press(KeyCode::Char('l'))).unwrap();
     assert_eq!(app.mode, Mode::Logs);
     assert_eq!(app.rows().len(), 3, "underlying view stays populated");
 
-    app.handle_key(press(KeyCode::Esc)).unwrap(); // back to table
+    app.handle_key(press(KeyCode::Esc)).unwrap();
     assert_eq!(app.mode, Mode::Table);
     assert_eq!(
         app.generation, gen_before,
@@ -14815,18 +14483,15 @@ async fn namespace_switcher_pins_all_and_fuzzy_filters() {
         "kube-system".into(),
         "prod".into(),
     ];
-    // No filter: <all> first, then the rest.
     assert_eq!(app.filtered_namespaces().to_vec()[0], "<all>");
     assert_eq!(app.filtered_namespaces().to_vec().len(), 4);
 
-    // Fuzzy filter (subsequence) keeps <all> pinned on top.
     app.ns_filter = "sys".into();
     let f = app.filtered_namespaces().to_vec();
     assert_eq!(f[0], "<all>");
     assert!(f.contains(&"kube-system".to_string()));
     assert!(!f.contains(&"default".to_string()));
 
-    // Typing a name that matches nothing real → Enter takes it verbatim.
     app.ns_filter = "team-x".into();
     app.mode = Mode::Namespaces;
     app.handle_key(press(KeyCode::Enter)).unwrap();
@@ -14847,7 +14512,6 @@ async fn shellouts_pin_to_active_context() {
     let Some(Suspend::Shell(argv)) = app.pending.take() else {
         panic!("expected a pending shell command");
     };
-    // Pinned to the context sofka connected with, not kubectl's default.
     assert_eq!(&argv[..3], ["kubectl", "--context", "test"]);
     assert_eq!(&argv[3..7], ["exec", "-it", "-n", "default"]);
     assert_eq!(argv[7], "p");
@@ -14880,7 +14544,6 @@ async fn snapshot_captures_current_columns_and_rows() {
     let (columns, rows) = app.snapshot_table();
     assert!(columns.iter().any(|c| c == "NAME"));
     assert_eq!(rows.len(), 2);
-    // Every captured row carries a cell per column.
     assert!(rows.iter().all(|r| r.len() == columns.len()));
     assert!(rows.iter().any(|r| r.contains(&"api-1".to_string())));
 }
@@ -14969,7 +14632,6 @@ async fn bundle_save_without_a_pending_bundle_warns() {
 #[tokio::test]
 async fn bundle_needs_a_selection() {
     let (mut app, _rx) = test_app();
-    // No kind/selection yet — bundle refuses rather than assembling nothing.
     app.open_bundle();
     assert_ne!(app.mode, Mode::Detail);
     assert!(app.flash_err);
@@ -14977,8 +14639,6 @@ async fn bundle_needs_a_selection() {
 
 #[tokio::test]
 async fn bundle_redaction_strips_secret_values_from_yaml() {
-    // A real DynamicObject through the app's own YAML path must not leak the
-    // Secret's data once redacted.
     let (mut app, _rx) = test_app();
     app.switch_kind("secrets");
     apply(
@@ -15013,7 +14673,7 @@ async fn container_picker_shell_targets_selected_container() {
     let obj = app.selected_ref().unwrap().clone();
     app.open_containers(&obj);
     assert_eq!(app.mode, Mode::Containers);
-    app.container_state.select(Some(1)); // "sidecar"
+    app.container_state.select(Some(1));
     app.handle_key(press(KeyCode::Char('s'))).unwrap();
     let Some(Suspend::Shell(argv)) = app.pending.take() else {
         panic!("expected a pending shell command");
@@ -15036,7 +14696,6 @@ async fn transfer_menu_chains_download_prompts() {
     app.table_state.select(Some(0));
     app.handle_key(press(KeyCode::Char('t'))).unwrap();
     assert_eq!(app.mode, Mode::TransferMenu);
-    // Enter on the default selection ("Download from pod") → source prompt.
     app.handle_key(press(KeyCode::Enter)).unwrap();
     assert_eq!(app.mode, Mode::Prompt);
     assert!(
@@ -15046,7 +14705,6 @@ async fn transfer_menu_chains_download_prompts() {
     );
     app.prompt_input = "/var/log/app.log".into();
     app.handle_key(press(KeyCode::Enter)).unwrap();
-    // Chains into the destination prompt, prefilled with the file name.
     assert_eq!(app.mode, Mode::Prompt);
     assert!(
         app.prompt_label.contains("local path"),
@@ -15076,11 +14734,9 @@ async fn transfer_argv_pins_context_and_direction() {
     let c = argv.iter().position(|a| a == "-c").unwrap();
     assert_eq!(argv[c + 1], "sidecar");
     assert_eq!(argv[argv.len() - 3], "--");
-    // Download: remote source, local destination.
     assert_eq!(argv[argv.len() - 2], "p:/var/log/app.log");
     assert_eq!(argv[argv.len() - 1], "app.log");
 
-    // Upload flips the direction (and no -c without a container pin).
     let argv = app
         .cp_argv("default", "p", None, true, "notes.txt", "/tmp/notes.txt")
         .unwrap();
@@ -15101,10 +14757,8 @@ async fn transfer_upload_blocked_in_readonly() {
     );
     app.table_state.select(Some(0));
     app.readonly = true;
-    // The menu itself opens — download doesn't mutate anything.
     app.handle_key(press(KeyCode::Char('t'))).unwrap();
     assert_eq!(app.mode, Mode::TransferMenu);
-    // Choosing "Upload to pod" is refused.
     app.handle_key(press(KeyCode::Char('j'))).unwrap();
     app.handle_key(press(KeyCode::Enter)).unwrap();
     assert!(app.flash.contains("read-only"), "{}", app.flash);
@@ -15124,7 +14778,7 @@ async fn container_picker_transfer_pins_container() {
     app.table_state.select(Some(0));
     let obj = app.selected_ref().unwrap().clone();
     app.open_containers(&obj);
-    app.container_state.select(Some(1)); // "sidecar"
+    app.container_state.select(Some(1));
     app.handle_key(press(KeyCode::Char('t'))).unwrap();
     assert_eq!(app.mode, Mode::TransferMenu);
     assert_eq!(
@@ -15137,22 +14791,19 @@ async fn container_picker_transfer_pins_container() {
 async fn paused_logs_do_not_trim_below_paused_cap() {
     let (mut app, _rx) = test_app();
     let cap = app.logs_cfg.buffer;
-    app.logs.follow = false; // autoscroll OFF
+    app.logs.follow = false;
     let lg = app.log_gen;
     let line = |i: usize| Msg::LogLines {
         generation: lg,
         lines: vec![format!("line {i}")],
     };
-    // Well past the *following* cap, but under the paused cap: nothing is
-    // dropped, so a frozen view never appears to resume scrolling.
     for i in 0..(cap + 500) {
         app.handle_msg(line(i));
     }
     assert_eq!(app.logs.view.lines.len(), cap + 500);
 
-    // Resuming follow trims the backlog back to the tight cap.
     app.mode = Mode::Logs;
-    app.handle_key(press(KeyCode::Char('s'))).unwrap(); // follow on
+    app.handle_key(press(KeyCode::Char('s'))).unwrap();
     assert!(app.logs.follow);
     assert_eq!(app.logs.view.lines.len(), cap);
 }
@@ -15161,10 +14812,9 @@ async fn paused_logs_do_not_trim_below_paused_cap() {
 async fn paused_trim_shifts_scroll_in_display_rows() {
     let (mut app, _rx) = test_app();
     app.logs.follow = false;
-    app.logs.last_wrap_width = 10; // as if the last draw wrapped at 10 cols
+    app.logs.last_wrap_width = std::num::NonZeroUsize::new(10);
     app.logs.view.scroll = 500;
     let lg = app.log_gen;
-    // The first line is the one trimmed later: 25 chars → 3 rows at width 10.
     app.handle_msg(Msg::LogLines {
         generation: lg,
         lines: vec!["a".repeat(25)],
@@ -15176,9 +14826,7 @@ async fn paused_trim_shifts_scroll_in_display_rows() {
         });
     }
     assert_eq!(app.logs.view.lines.len(), MAX_LOG_LINES_PAUSED);
-    assert_eq!(app.logs.view.scroll, 500); // nothing trimmed yet
-    // One more line overflows the paused cap: the wrapped first line drains
-    // and the frozen anchor shifts by its 3 display rows, not by 1 line.
+    assert_eq!(app.logs.view.scroll, 500);
     app.handle_msg(Msg::LogLines {
         generation: lg,
         lines: vec!["x".into()],
@@ -15190,13 +14838,12 @@ async fn paused_trim_shifts_scroll_in_display_rows() {
 #[tokio::test]
 async fn rbac_for_other_namespace_is_dropped() {
     let (mut app, _rx) = test_app();
-    // App starts in the "default" namespace.
     let mut other = HashSet::new();
     other.insert("secrets".to_string());
     app.handle_msg(Msg::Rbac {
         generation: app.generation,
         ns: "kube-system".into(),
-        allowed: other,
+        scope: RbacScope::Plurals(other),
     });
     assert!(app.rbac_allowed.is_none(), "stale-namespace result dropped");
 
@@ -15205,11 +14852,19 @@ async fn rbac_for_other_namespace_is_dropped() {
     app.handle_msg(Msg::Rbac {
         generation: app.generation,
         ns: "default".into(),
-        allowed: here,
+        scope: RbacScope::Plurals(here),
     });
     assert!(app.rbac_allowed.is_some());
     assert!(app.rbac_visible("pods"));
     assert!(!app.rbac_visible("secrets"));
+
+    app.handle_msg(Msg::Rbac {
+        generation: app.generation,
+        ns: "default".into(),
+        scope: RbacScope::All,
+    });
+    assert!(app.rbac_allowed.is_none());
+    assert!(app.rbac_visible("secrets"));
 }
 
 #[tokio::test]
@@ -15289,9 +14944,6 @@ async fn context_picker_typing_filters_and_backspace_widens() {
     assert_eq!(app.ctx_state.selected(), Some(0));
 }
 
-/// The namespace list is memoized against its inputs, so each of them has to
-/// move it: the type-to-filter buffer, the list itself arriving from the API,
-/// and the configured favourites.
 #[tokio::test]
 async fn namespace_switcher_follows_its_inputs() {
     let (mut app, _rx) = test_app();
@@ -15303,18 +14955,13 @@ async fn namespace_switcher_follows_its_inputs() {
 
     let browsing = app.filtered_namespaces().to_vec();
     assert_eq!(browsing, ["<all>", "dev", "prod", "test"]);
-    // A second read comes from the memo and must not differ.
     assert_eq!(app.filtered_namespaces().to_vec(), browsing);
 
-    // Typing narrows it.
     app.ns_filter = "pr".into();
     assert_eq!(app.filtered_namespaces().to_vec(), ["<all>", "prod"]);
-    // Clearing restores it.
     app.ns_filter.clear();
     assert_eq!(app.filtered_namespaces().to_vec(), browsing);
 
-    // A later list from the API replaces it, with no filter keystroke to
-    // prompt a rebuild.
     app.handle_msg(Msg::Namespaces {
         generation: app.generation,
         request: app.ns_list_request,
@@ -15325,7 +14972,6 @@ async fn namespace_switcher_follows_its_inputs() {
         ["<all>", "dev", "staging"]
     );
 
-    // Favourites re-order it without touching the list.
     app.namespace_favorites = vec!["staging".into()];
     assert_eq!(
         app.filtered_namespaces().to_vec(),
@@ -15333,8 +14979,6 @@ async fn namespace_switcher_follows_its_inputs() {
     );
 }
 
-/// The sort picker is memoized against the header list, so a view change has
-/// to move it even though the filter buffer never changed.
 #[tokio::test]
 async fn sort_picker_entries_follow_the_headers() {
     let (mut app, _rx) = test_app();
@@ -15348,23 +14992,21 @@ async fn sort_picker_entries_follow_the_headers() {
     let wide = app.filtered_sort_entries().to_vec();
     assert_ne!(wide, pods, "a wider header list means more sort entries");
 
-    // And the filter still narrows whatever the current headers are.
     app.sort_picker_filter = "age".into();
     let filtered = app.filtered_sort_entries().to_vec();
     assert!(filtered.len() < wide.len());
     assert!(filtered.iter().any(|e| e == "AGE"), "{filtered:?}");
 }
 
-/// A context name carrying a combining accent has to match itself. An atom's
-/// needle is built from grapheme clusters, but the haystack came from a
-/// constructor that, once collapsing left pure ASCII, handed back the original
-/// bytes — so the accent's continuation bytes stayed in the haystack, the
-/// needle no longer had them, and the name filtered itself out of its own list.
+// A context name carrying a combining accent has to match itself. An atom's
+// needle is built from grapheme clusters, but the haystack came from a
+// constructor that, once collapsing left pure ASCII, handed back the original
+// bytes — so the accent's continuation bytes stayed in the haystack, the
+// needle no longer had them, and the name filtered itself out of its own list.
 #[tokio::test]
 async fn context_picker_matches_a_name_with_a_combining_accent() {
     let (mut app, _rx) = test_app();
     app.mode = Mode::Contexts;
-    // `pre` + U+0301 COMBINING ACUTE ACCENT + `prod`.
     let accented = "pre\u{0301}prod";
     app.handle_msg(Msg::Contexts {
         generation: app.generation,
@@ -15381,7 +15023,6 @@ async fn context_picker_matches_a_name_with_a_combining_accent() {
         "a context name must match itself"
     );
 
-    // The prefix ending at the accent matches it too.
     for _ in 0..4 {
         app.handle_key(press(KeyCode::Backspace)).unwrap();
     }
@@ -15451,7 +15092,6 @@ async fn context_rename_prompt_opens_prefilled_and_returns_to_picker() {
     assert_eq!(app.prompt_input, "test", "prefilled with the selected name");
     assert!(app.prompt_label.contains("Rename context test"));
 
-    // Esc abandons the rename and lands back in the picker.
     app.handle_key(press(KeyCode::Esc)).unwrap();
     assert_eq!(app.mode, Mode::Contexts);
     assert!(!app.prompt_over_contexts());
@@ -15521,7 +15161,6 @@ async fn context_renamed_updates_lists_and_current_context() {
         app.flash
     );
 
-    // A failed rename only flashes.
     let claim = app.claim_status("renaming prod → live…");
     app.handle_msg(Msg::ContextRenamed {
         generation: app.generation,
@@ -15548,7 +15187,7 @@ async fn rbac_for_old_generation_is_dropped() {
     app.handle_msg(Msg::Rbac {
         generation: stale,
         ns: "default".into(),
-        allowed,
+        scope: RbacScope::Plurals(allowed),
     });
     assert!(app.rbac_allowed.is_none());
 }
@@ -15760,23 +15399,17 @@ fn trim_plural_suffix() {
     assert_eq!(trim_s("pods"), "pod");
 }
 
-// ----- `:kind namespace` + view history -----------------------------------
-
 #[tokio::test]
 async fn command_with_namespace_switches_both() {
     let (mut app, _rx) = test_app();
-    // A cached namespace so the second word completes against something.
     app.ns_list = vec!["<all>".into(), "social".into(), "kube-system".into()];
     app.handle_key(press(KeyCode::Char(':'))).unwrap();
     for c in "deployments soc".chars() {
         app.handle_key(press(KeyCode::Char(c))).unwrap();
     }
-    // Once the second word begins, suggestions complete the namespace argument
-    // (not the resource kind), fuzzy-matched against the cache.
     let first = app.cmd_suggestions.first().expect("namespace suggestion");
     assert_eq!(first.kind, SuggestKind::Namespace);
     assert_eq!(first.label, "social");
-    // Enter applies the highlighted namespace completion, switching both.
     app.handle_key(press(KeyCode::Enter)).unwrap();
     assert_eq!(app.kind_plural, "deployments");
     assert_eq!(app.namespace, "social");
@@ -15810,8 +15443,6 @@ async fn workloads_command_completes_namespace() {
 #[tokio::test]
 async fn command_with_unlisted_namespace_is_freeform() {
     let (mut app, _rx) = test_app();
-    // No cache match → no completion, but the typed namespace still applies
-    // verbatim (listing may be RBAC-restricted).
     app.handle_key(press(KeyCode::Char(':'))).unwrap();
     for c in "deployments social".chars() {
         app.handle_key(press(KeyCode::Char(c))).unwrap();
@@ -15991,7 +15622,6 @@ async fn view_history_brackets_walk_back_and_forward() {
         (app.kind_plural.as_str(), app.namespace.as_str()),
         ("pods", "default")
     );
-    // At the oldest entry `[` stays put and warns.
     app.handle_key(press(KeyCode::Char('['))).unwrap();
     assert_eq!(app.kind_plural, "pods");
     assert!(app.flash_err);
@@ -16002,7 +15632,6 @@ async fn view_history_brackets_walk_back_and_forward() {
         (app.kind_plural.as_str(), app.namespace.as_str()),
         ("kustomizations", "")
     );
-    // At the newest entry `]` stays put and warns.
     app.handle_key(press(KeyCode::Char(']'))).unwrap();
     assert_eq!(app.kind_plural, "kustomizations");
     assert!(app.flash_err);
@@ -16013,8 +15642,8 @@ async fn new_switch_after_back_truncates_forward_history() {
     let (mut app, _rx) = test_app();
     app.switch_kind("pods");
     app.switch_kind("deployments");
-    app.history_back(); // -> pods
-    app.switch_kind("services"); // truncates the deployments tail
+    app.history_back();
+    app.switch_kind("services");
     app.history_forward();
     assert_eq!(app.kind_plural, "services", "forward tail must be gone");
     app.history_back();
@@ -16048,8 +15677,6 @@ async fn namespace_switch_is_recorded_in_history() {
     );
 }
 
-// ----- Helm ---------------------------------------------------------------
-
 #[test]
 fn helmrelease_storage_resolves_like_helm_controller() {
     use crate::helm::helmrelease_storage;
@@ -16060,19 +15687,16 @@ fn helmrelease_storage_resolves_like_helm_controller() {
             "spec": spec
         }))
     };
-    // Defaults: metadata name, object namespace.
     assert_eq!(
         helmrelease_storage(&hr(json!({}))),
         ("podinfo".to_string(), "flux-system".to_string())
     );
-    // Explicit releaseName + storageNamespace win.
     assert_eq!(
         helmrelease_storage(&hr(
             json!({"releaseName": "custom", "storageNamespace": "apps"})
         )),
         ("custom".to_string(), "apps".to_string())
     );
-    // targetNamespace without releaseName composes `<target>-<name>`.
     assert_eq!(
         helmrelease_storage(&hr(json!({"targetNamespace": "prod"}))),
         ("prod-podinfo".to_string(), "flux-system".to_string())
@@ -16097,12 +15721,10 @@ async fn enter_on_helmrelease_opens_helm_history() {
     assert_eq!(app.namespace, "apps");
     assert_eq!(app.labels.as_deref(), Some("owner=helm,name=podinfo"));
     assert_eq!(app.fields.as_deref(), Some("type=helm.sh/release.v1"));
-    // The backing kind must be the secrets watch, not the HelmRelease CRD.
     assert_eq!(
         app.kind.as_ref().map(|k| k.ar.plural.as_str()),
         Some("secrets")
     );
-    // Esc returns to the HelmRelease list.
     assert!(app.pop_frame());
     assert_eq!(app.kind_plural, "helmreleases");
 }
@@ -16204,7 +15826,6 @@ async fn helm_list_shows_only_latest_revision_per_release() {
         &mut app,
         helm_release_secret("myapp", "default", 2, "deployed"),
     );
-    // A second, unrelated release must not affect the first's dedup.
     apply(
         &mut app,
         helm_release_secret("other", "default", 1, "deployed"),
@@ -16228,9 +15849,6 @@ async fn helm_list_shows_only_latest_revision_per_release() {
     assert_eq!(cells[3], "mychart-1.0.0");
 }
 
-/// The latest-revision dedup is cached against the store's mutation counter,
-/// so a rebuild staled by a filter or sort reuses it. A new revision arriving
-/// *after* the rows were read must still invalidate it.
 #[tokio::test]
 async fn helm_list_dedup_refreshes_when_a_new_revision_arrives() {
     let (mut app, _rx) = test_app();
@@ -16239,7 +15857,6 @@ async fn helm_list_dedup_refreshes_when_a_new_revision_arrives() {
         &mut app,
         helm_release_secret("myapp", "default", 1, "deployed"),
     );
-    // Read once so the dedup is cached, then supersede it.
     assert_eq!(app.rows().len(), 1);
     assert_eq!(crate::helm::revision(app.rows()[0]), Some(1));
 
@@ -16270,7 +15887,6 @@ async fn helm_filter_matches_release_name_not_secret_name() {
     app.invalidate_rows();
     assert_eq!(app.rows().len(), 1, "filter matches the release name");
 
-    // The raw secret name would never be typed by a user filtering releases.
     app.filter = "sh.helm.release".into();
     app.invalidate_rows();
     assert_eq!(
@@ -16310,7 +15926,7 @@ async fn helm_history_shows_every_revision_and_enter_shows_values() {
         helm_release_secret("myapp", "default", 2, "deployed"),
     );
     app.table_state.select(Some(0));
-    app.handle_key(press(KeyCode::Enter)).unwrap(); // -> helmhistory, fresh watch
+    app.handle_key(press(KeyCode::Enter)).unwrap();
 
     apply(
         &mut app,
@@ -16387,8 +16003,6 @@ async fn helm_ctrl_d_opens_uninstall_confirm_not_generic_delete() {
         Some(ConfirmAction::HelmUninstall { .. })
     ));
 
-    // Confirming runs the (off-thread) `helm uninstall` and returns to Table
-    // — it must not touch the k8s delete API for the release's own Secret.
     app.handle_key(press(KeyCode::Char('y'))).unwrap();
     assert_eq!(app.mode, Mode::Table);
     assert!(app.flash.contains("uninstalling"), "{}", app.flash);
@@ -16597,7 +16211,7 @@ async fn helm_r_key_opens_rollback_confirm_with_selected_revision() {
         helm_release_secret("myapp", "default", 2, "deployed"),
     );
     app.table_state.select(Some(0));
-    app.handle_key(press(KeyCode::Enter)).unwrap(); // -> helmhistory
+    app.handle_key(press(KeyCode::Enter)).unwrap();
 
     apply(
         &mut app,
@@ -16643,8 +16257,6 @@ async fn helm_sorts_updated_and_revision_by_value_not_text() {
     apply(&mut app, rel("gamma", 11951, "2024-02-01T00:00:00Z"));
     let headers = app.display_headers().to_vec();
 
-    // UPDATED sorts by the deploy timestamp (ascending = most recent first,
-    // like AGE), never the humanized "5d23h" cell text.
     app.sort_column = headers.iter().position(|h| *h == "UPDATED");
     app.invalidate_rows();
     let names: Vec<&str> = app
@@ -16654,7 +16266,6 @@ async fn helm_sorts_updated_and_revision_by_value_not_text() {
         .collect();
     assert_eq!(names, ["alpha", "gamma", "beta"]);
 
-    // REVISION sorts numerically ("11951" would sort before "4" as text).
     app.sort_column = headers.iter().position(|h| *h == "REVISION");
     app.invalidate_rows();
     let revs: Vec<i64> = app
@@ -16669,9 +16280,6 @@ async fn helm_sorts_updated_and_revision_by_value_not_text() {
 async fn helm_resource_title_names_the_view_not_the_backing_secret() {
     let (mut app, _rx) = test_app();
     app.open_helm_releases();
-    // The view is backed by the real `secrets` kind, but neither the header
-    // nor the list-panel title may say "secrets" — that's meaningless to
-    // someone browsing Helm releases.
     assert_eq!(app.resource_title(), "helm");
     assert_eq!(app.list_title(), "helm");
 
@@ -16725,7 +16333,6 @@ async fn readonly_blocks_mutating_actions() {
     assert!(app.pending.is_none(), "plugin must not run");
     assert!(app.flash.contains("read-only"));
 
-    // Read paths stay open: describe still works.
     app.flash.clear();
     app.handle_key(press(KeyCode::Char('d'))).unwrap();
     assert!(!app.flash.contains("read-only"));
@@ -16750,8 +16357,6 @@ async fn modifier_plugin_chord_does_not_trigger_plain_key_builtin() {
     }];
     app.table_state.select(Some(2));
 
-    // ctrl-g runs the plugin (write mode) — and must NOT fire the built-in `g`
-    // (go to top), which would move the cursor to row 0.
     let ctrl_g = KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL);
     app.handle_key(ctrl_g).unwrap();
     assert_eq!(
@@ -16765,13 +16370,11 @@ async fn modifier_plugin_chord_does_not_trigger_plain_key_builtin() {
     );
     app.pending = None;
 
-    // Plain `g` still triggers the built-in go-to-top.
     app.handle_key(press(KeyCode::Char('g'))).unwrap();
     assert_eq!(app.table_state.selected(), Some(0), "plain g goes to top");
     assert!(app.pending.is_none(), "plain g is not the plugin");
 }
 
-/// Set up a one-pod table with the cursor on it, for plugin dispatch tests.
 fn app_with_pod() -> (App, Receiver<Msg>) {
     let (mut app, rx) = test_app();
     app.switch_kind("pods");
@@ -16784,7 +16387,6 @@ fn app_with_pod() -> (App, Receiver<Msg>) {
     (app, rx)
 }
 
-/// A pod carrying Flux kustomize toolkit labels (so it reads as managed).
 fn flux_managed_pod(app: &mut App) {
     app.switch_kind("pods");
     apply(
@@ -16797,8 +16399,6 @@ fn flux_managed_pod(app: &mut App) {
     app.table_state.select(Some(0));
 }
 
-/// Press `e` in a table, answer its live API read with the selected object,
-/// and return the private temp file opened for `$EDITOR`.
 fn open_table_yaml_editor(app: &mut App) -> std::path::PathBuf {
     let kind = app.kind.clone().unwrap();
     let object = app.selected().unwrap();
@@ -16820,8 +16420,6 @@ fn open_table_yaml_editor(app: &mut App) -> std::path::PathBuf {
     std::path::PathBuf::from(edit_argv(app).last().unwrap())
 }
 
-/// Stand in for `$EDITOR` during a native YAML edit: append/replace text,
-/// return from the suspend, and process `after_suspend`.
 fn close_yaml_editor(app: &mut App, path: &std::path::Path, text: &str) {
     if !text.is_empty() {
         std::fs::write(path, text).unwrap();
@@ -16830,7 +16428,6 @@ fn close_yaml_editor(app: &mut App, path: &std::path::Path, text: &str) {
     app.after_suspend();
 }
 
-/// Modify a YAML edit file by appending a label so the edit has a real diff.
 fn touch_yaml_label(path: &std::path::Path, key: &str, value: &str) -> String {
     let text = std::fs::read_to_string(path).unwrap();
     let mut doc: serde_yaml::Value = serde_yaml::from_str(&text).unwrap();
@@ -16868,7 +16465,6 @@ async fn editing_flux_managed_object_confirms_with_revert_warning() {
         "{}",
         app.confirm_label
     );
-    // Confirming applies the edit and records it in the journal.
     app.handle_key(press(KeyCode::Char('y'))).unwrap();
     assert_eq!(app.mode, Mode::Table);
     assert_eq!(app.journal.len(), 1);
@@ -16876,7 +16472,7 @@ async fn editing_flux_managed_object_confirms_with_revert_warning() {
 
 #[tokio::test]
 async fn editing_unmanaged_object_skips_the_warning() {
-    let (mut app, _rx) = app_with_pod(); // plain pod, no toolkit labels
+    let (mut app, _rx) = app_with_pod();
     let path = open_table_yaml_editor(&mut app);
     let edited = touch_yaml_label(&path, "env", "staging");
     close_yaml_editor(&mut app, &path, &edited);
@@ -16898,7 +16494,6 @@ async fn editing_unmanaged_object_skips_the_warning() {
     );
 }
 
-/// Press `e` in a document and answer the identity read it starts.
 fn press_document_edit(app: &mut App) {
     app.handle_key(press(KeyCode::Char('e'))).unwrap();
     assert!(
@@ -16963,7 +16558,6 @@ async fn edit_argv_ends_options_before_the_name() {
             apply(&mut app, object);
             app.table_state.select(Some(0));
             let path = open_table_yaml_editor(&mut app);
-            // Fixed private filename never interpolates the cluster object name.
             assert_eq!(path.file_name().unwrap(), "resource.yaml");
             let edited = touch_yaml_label(&path, "team", "sec");
             close_yaml_editor(&mut app, &path, &edited);
@@ -17076,7 +16670,6 @@ async fn edit_from_yaml_view_targets_the_displayed_object() {
     app.table_state.select(Some(0));
     app.handle_key(press(KeyCode::Char('y'))).unwrap();
     assert_eq!(app.mode, Mode::Detail);
-    // The watch moves the table cursor while the document is open.
     app.table_state.select(Some(1));
     press_document_edit(&mut app);
     let path = std::path::PathBuf::from(edit_argv(&mut app).last().unwrap());
@@ -17198,8 +16791,6 @@ async fn edit_is_unavailable_in_journal_and_other_documents() {
     assert_eq!(app.mode, Mode::Detail);
 }
 
-/// The decoded view of a Secret with a text value, a multiline value, and a
-/// value that is not text.
 fn decoded_secret_app() -> (App, Receiver<Msg>) {
     use base64::Engine;
     let b64 = |v: &[u8]| base64::engine::general_purpose::STANDARD.encode(v);
@@ -17218,13 +16809,11 @@ fn decoded_secret_app() -> (App, Receiver<Msg>) {
     (app, rx)
 }
 
-/// Press `e` in the decoded view and return the file the editor was given.
 fn open_secret_editor(app: &mut App) -> std::path::PathBuf {
     press_document_edit(app);
     std::path::PathBuf::from(edit_argv(app).last().unwrap())
 }
 
-/// Stand in for the editor: replace the file, then return from the suspend.
 fn close_secret_editor(app: &mut App, path: &std::path::Path, text: &str) {
     if !text.is_empty() {
         std::fs::write(path, text).unwrap();
@@ -17306,7 +16895,6 @@ async fn decoded_secret_edit_reopens_a_document_that_does_not_parse() {
         assert_eq!(mode & 0o777, 0o600, "the retry file stays private");
     }
 
-    // Saving the error document unchanged gives up.
     close_secret_editor(&mut app, &path, "");
     assert!(app.pending.is_none());
     assert_eq!(app.flash, "secret not changed");
@@ -17341,7 +16929,6 @@ async fn decoded_secret_edit_refuses_an_emptied_string_data_block() {
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(text.contains("use {} to remove every key"), "{text}");
 
-    // An explicit {} is how every key goes.
     close_secret_editor(&mut app, &path, "stringData: {}\n");
     assert_eq!(
         app.confirm_label,
@@ -17447,7 +17034,6 @@ async fn typed_secret_edit_prompt_keeps_the_input_in_view_with_many_keys() {
     assert!(screen.contains("apply"), "{screen}");
 }
 
-/// Many long key names on a Flux-managed copy of the decoded Secret.
 fn many_keys_on_a_managed_secret(app: &mut App) {
     let source = app.document_source.as_mut().unwrap();
     source.object.metadata.labels = Some(
@@ -17656,7 +17242,6 @@ async fn mutating_action_is_recorded_in_the_journal() {
     assert!(app.journal.is_empty(), "not journaled before confirmation");
     app.handle_key(press(KeyCode::Char('y'))).unwrap();
     assert_eq!(app.journal.len(), 1);
-    // The palette command opens it as a scrollable document.
     app.open_journal();
     assert_eq!(app.mode, Mode::Detail);
     let body = app
@@ -17720,7 +17305,7 @@ async fn guardrail_caps_bulk_delete() {
 
 #[tokio::test]
 async fn guardrail_type_resource_name_confirmation() {
-    let (mut app, _rx) = app_with_pod(); // single pod "a"
+    let (mut app, _rx) = app_with_pod();
     app.guardrails = vec![crate::config::Guardrail {
         actions: vec!["delete".into()],
         confirmation: Some("type-resource-name".into()),
@@ -17729,12 +17314,10 @@ async fn guardrail_type_resource_name_confirmation() {
     app.request_delete(false);
     assert_eq!(app.mode, Mode::Prompt, "typed confirmation opens a prompt");
 
-    // A wrong name cancels without deleting.
     app.prompt_input = "wrong".into();
     app.handle_key(press(KeyCode::Enter)).unwrap();
     assert!(app.flash.contains("did not match"), "{}", app.flash);
 
-    // The exact name proceeds.
     app.request_delete(false);
     app.prompt_input = "a".into();
     app.handle_key(press(KeyCode::Enter)).unwrap();
@@ -17751,7 +17334,6 @@ async fn debug_prompt_prefills_image_then_shells_out_to_kubectl_debug() {
     };
     app.request_debug(None);
     assert_eq!(app.mode, Mode::Prompt);
-    // The prompt is prefilled with the configured default image.
     assert_eq!(app.prompt_input, "nicolaka/netshoot:latest");
     assert!(matches!(app.prompt_kind, Some(PromptKind::Debug { .. })));
 
@@ -17773,7 +17355,6 @@ async fn debug_prompt_prefills_image_then_shells_out_to_kubectl_debug() {
         !argv.iter().any(|a| a.starts_with("--profile")),
         "no profile unless configured: {argv:?}"
     );
-    // Recorded in the journal as a debug action.
     assert!(app.journal.lines().iter().any(|l| l.contains("debug")));
 }
 
@@ -17814,7 +17395,6 @@ async fn configured_debug_profile_reaches_prompt_and_recovery_launches() {
     assert!(argv.iter().any(|a| a == "--profile=restricted"), "{argv:?}");
     assert!(!argv.iter().any(|a| a == "--profile=sysadmin"), "{argv:?}");
 
-    // The `d` recovery from a failed shell launches through the same path.
     app.handle_key(press(KeyCode::Char('s'))).unwrap();
     complete_failed_shell(&mut app, MISSING_SHELL);
     app.handle_key(press(KeyCode::Char('d'))).unwrap();
@@ -17825,7 +17405,6 @@ async fn configured_debug_profile_reaches_prompt_and_recovery_launches() {
     assert!(argv.iter().any(|a| a == "--profile=restricted"), "{argv:?}");
 }
 
-/// A one-node table with the cursor on it.
 fn app_with_node() -> (App, Receiver<Msg>) {
     let (mut app, rx) = test_app();
     app.switch_kind("nodes");
@@ -17846,7 +17425,6 @@ async fn node_debug_previews_host_access_then_launches_debug_pod() {
         node_profile: Some("sysadmin".into()),
         ..Default::default()
     };
-    // `:debug` on a node previews the host access and requires confirmation.
     app.request_debug(None);
     assert_eq!(app.mode, Mode::Confirm);
     assert!(
@@ -17859,7 +17437,6 @@ async fn node_debug_previews_host_access_then_launches_debug_pod() {
         Some(ConfirmAction::NodeDebug { .. })
     ));
 
-    // Confirming launches kubectl debug node/… and tracks it for cleanup.
     app.handle_key(press(KeyCode::Char('y'))).unwrap();
     let Some(Suspend::Shell(argv)) = app.pending.take() else {
         panic!("node debug should suspend into a shell");
@@ -17938,14 +17515,12 @@ async fn debug_clean_confirms_when_debuggers_were_launched() {
 
 #[tokio::test]
 async fn debug_is_blocked_in_readonly_and_by_guardrail() {
-    // Read-only mode.
     let (mut app, _rx) = app_with_pod();
     app.readonly = true;
     app.request_debug(None);
     assert_ne!(app.mode, Mode::Prompt, "read-only blocks debug");
     assert!(app.flash.contains("read-only"));
 
-    // A guardrail denying the `debug` action.
     let (mut app, _rx) = app_with_pod();
     app.guardrails = vec![crate::config::Guardrail {
         actions: vec!["debug".into()],
@@ -17961,8 +17536,6 @@ async fn debug_is_blocked_in_readonly_and_by_guardrail() {
 #[tokio::test]
 async fn sanitize_ships_with_sofka_and_confirms_before_deleting() {
     let (mut app, _rx) = app_with_pod();
-    // The package is registered from the binary, with no user configuration and
-    // nothing copied into the config directory.
     app.plugins = crate::plugins::bundled()
         .into_iter()
         .map(|p| p.expect("bundled package parses"))
@@ -17976,16 +17549,13 @@ async fn sanitize_ships_with_sofka_and_confirms_before_deleting() {
     assert!(sanitize.dangerous, "a bulk delete must confirm");
     assert_eq!(sanitize.scopes, ["pods"]);
     assert_eq!(sanitize.target.as_deref(), Some("context"));
-    // The adapter is this binary, so nothing extra has to be on PATH.
     assert!(crate::plugins::available(sanitize).is_ok());
 
-    // Running it opens the confirmation instead of deleting anything.
     plugin_command(&mut app, "sanitize");
     assert_eq!(app.mode, Mode::Confirm);
     assert!(app.pending.is_none(), "must not run before confirmation");
     assert!(app.confirm_label.contains('⚠'), "{}", app.confirm_label);
 
-    // Declining leaves the cluster alone.
     app.handle_key(press(KeyCode::Char('n'))).unwrap();
     assert_eq!(app.mode, Mode::Table);
     assert!(app.pending.is_none());
@@ -18057,7 +17627,6 @@ async fn readonly_gates_mutating_plugins_only() {
     let (mut app, _rx) = app_with_pod();
     app.readonly = true;
 
-    // The default (mutating) plugin is blocked in read-only mode.
     app.plugins = vec![crate::config::Plugin {
         key: "g".into(),
         name: "mut".into(),
@@ -18068,7 +17637,6 @@ async fn readonly_gates_mutating_plugins_only() {
     assert!(app.pending.is_none(), "mutating plugin blocked");
     assert!(app.flash.contains("read-only"));
 
-    // An explicitly read-only plugin runs even with --readonly.
     app.plugins = vec![crate::config::Plugin {
         key: "h".into(),
         name: "ro".into(),
@@ -18099,7 +17667,6 @@ async fn dangerous_plugin_confirms_before_running() {
     assert!(app.pending.is_none(), "must not run before confirmation");
     assert!(app.confirm_label.contains("danger") && app.confirm_label.contains('⚠'));
 
-    // Accepting runs it.
     app.handle_key(press(KeyCode::Char('y'))).unwrap();
     assert_eq!(app.mode, Mode::Table);
     assert!(
@@ -18122,7 +17689,6 @@ async fn plugin_placeholders_substitute_as_separate_args() {
     let Some(Suspend::Shell(argv)) = &app.pending else {
         panic!("plugin did not run");
     };
-    // Each placeholder is one whole argv entry (boundaries preserved).
     assert_eq!(
         argv,
         &vec![
@@ -18265,7 +17831,6 @@ async fn plugin_skin_placeholder_follows_skin_switch() {
     );
 }
 
-/// Two marked pods, cursor on the first.
 fn app_with_two_marked_pods() -> (App, Receiver<Msg>) {
     let (mut app, rx) = test_app();
     app.switch_kind("pods");
@@ -18292,7 +17857,7 @@ async fn bulk_terminal_plugin_is_refused() {
         name: "t".into(),
         command: "echo".into(),
         args: vec!["$NAME".into()],
-        ..Default::default() // terminal output — can't run over a marked set
+        ..Default::default()
     }];
     app.try_plugin_key(press(KeyCode::Char('g')));
     assert!(
@@ -18318,12 +17883,10 @@ async fn bookmark_applies_resource_namespace_filter_and_sort() {
     assert_eq!(app.kind_plural, "pods");
     assert_eq!(app.namespace, "prod");
     assert_eq!(app.filter, "status!=Running");
-    // NAME is the first column; sort landed on it, descending.
     assert_eq!(app.sort_column, Some(0));
     assert!(app.sort_desc);
     assert!(app.flash.contains("api fails"));
 
-    // Unknown bookmark name is a no-op.
     assert!(!app.apply_bookmark_named("nope"));
 }
 
@@ -18335,11 +17898,9 @@ async fn namespace_switcher_pins_favorites_then_recents() {
         .map(|s| s.to_string())
         .collect();
     app.namespace_favorites = vec!["monitoring".into()];
-    // Recents, oldest→newest (newest ends up first).
     app.note_recent_namespace("checkout");
     app.note_recent_namespace("alpha");
 
-    // Browsing: <all>, favourite, recents (newest first), then the rest.
     assert_eq!(
         app.filtered_namespaces().to_vec(),
         vec!["<all>", "monitoring", "alpha", "checkout", "beta"]
@@ -18347,7 +17908,6 @@ async fn namespace_switcher_pins_favorites_then_recents() {
     assert!(app.is_favorite_namespace("monitoring"));
     assert!(app.is_recent_namespace("alpha") && !app.is_recent_namespace("beta"));
 
-    // A filter falls back to pure fuzzy ranking (no pinning).
     app.ns_filter = "beta".into();
     assert_eq!(app.filtered_namespaces().to_vec(), vec!["<all>", "beta"]);
 }
@@ -18360,7 +17920,6 @@ async fn last_picked_namespace_is_remembered_per_context() {
     app.namespace_memory_path = Some(path.clone());
     app.switch_kind("pods");
 
-    // Every explicit pick lands in memory and on disk.
     app.set_namespace("payments".into());
     assert_eq!(app.namespace_memory.get("test"), Some("payments".into()));
     assert_eq!(
@@ -18376,14 +17935,12 @@ async fn last_picked_namespace_is_remembered_per_context() {
         Some(String::new())
     );
 
-    // Drill-downs and history don't count as picks.
     app.set_namespace("payments".into());
     app.push_frame();
     app.namespace = "kube-system".into();
     app.pop_frame();
     assert_eq!(app.namespace_memory.get("test"), Some("payments".into()));
 
-    // Other contexts are untouched.
     assert_eq!(app.namespace_memory.get("other"), None);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -18394,7 +17951,6 @@ async fn recent_namespaces_dedupe_and_bound() {
     for n in ["a", "b", "c", "a"] {
         app.note_recent_namespace(n);
     }
-    // `a` moved to the front, no duplicate.
     let recents: Vec<String> = app
         .recent_namespaces
         .get(&app.cluster.context)
@@ -18404,14 +17960,12 @@ async fn recent_namespaces_dedupe_and_bound() {
         .collect();
     assert_eq!(recents, vec!["a", "c", "b"]);
 
-    // Bounded to 8, newest kept.
     for i in 0..12 {
         app.note_recent_namespace(&format!("ns{i}"));
     }
     let dq = app.recent_namespaces.get(&app.cluster.context).unwrap();
     assert_eq!(dq.len(), 8);
     assert_eq!(dq.front().unwrap(), "ns11");
-    // `<all>` and empty are never recorded.
     app.note_recent_namespace("<all>");
     app.note_recent_namespace("");
     assert_eq!(
@@ -18449,7 +18003,6 @@ async fn workspace_opens_first_view_and_tab_cycles() {
     assert_eq!(app.namespace, "checkout");
     assert!(app.flash.contains("[1/2]"));
 
-    // Tab advances to the second view; wraps back on the third press.
     app.handle_key(press(KeyCode::Tab)).unwrap();
     assert_eq!(app.kind_plural, "deployments");
     assert_eq!(app.namespace, "checkout");
@@ -18458,7 +18011,6 @@ async fn workspace_opens_first_view_and_tab_cycles() {
     assert_eq!(app.kind_plural, "pods");
     assert!(app.flash.contains("[1/2]"));
 
-    // Shift-Tab goes back.
     app.handle_key(press(KeyCode::BackTab)).unwrap();
     assert_eq!(app.kind_plural, "deployments");
     assert_eq!(app.namespace, "checkout");
@@ -18711,7 +18263,6 @@ async fn bookmark_key_chord_triggers_it() {
     }];
     assert!(app.try_bookmark_key(press(KeyCode::Char('z'))));
     assert_eq!(app.kind_plural, "pods");
-    // A key with no bookmark bound is not claimed.
     assert!(!app.try_bookmark_key(press(KeyCode::Char('q'))));
 }
 
@@ -18744,7 +18295,6 @@ async fn bulk_background_plugin_runs_over_all_marked() {
         ..Default::default()
     }];
     app.try_plugin_key(press(KeyCode::Char('g')));
-    // Bulk dispatch over the two marked rows; background never suspends.
     assert!(app.flash.contains("×2"), "flash: {}", app.flash);
     assert!(app.pending.is_none(), "background must not suspend the TUI");
 }
@@ -18759,11 +18309,9 @@ async fn context_switch_resolves_readonly_and_cli_pin_wins() {
     let (mut app, _rx) = test_app();
     app.config = crate::config::ConfigLoader::from_dir(Some(dir.clone()));
 
-    // No CLI pin: the per-cluster override flips read-only on.
     app.apply_context_switch("prod".into(), Box::new(Cluster::fake()));
     assert!(app.readonly);
 
-    // A `--write` pin survives switching into the read-only cluster.
     app.readonly_override = Some(false);
     app.apply_context_switch("prod-again".into(), Box::new(Cluster::fake()));
     assert!(!app.readonly);
@@ -19189,12 +18737,10 @@ printf '%s' '{"apiVersion":"client.authentication.k8s.io/v1","kind":"ExecCredent
 async fn reselecting_never_connected_context_retries() {
     let (mut app, _rx) = test_app();
 
-    // Connected: picking the current context again is a no-op.
     app.flash.clear();
     app.switch_context("test".into());
     assert!(app.flash.is_empty());
 
-    // Never connected: picking the same context retries the connection.
     app.cluster.connected = false;
     app.switch_context("test".into());
     assert!(app.flash.contains("switching to test"), "{}", app.flash);
@@ -19214,7 +18760,6 @@ async fn failed_switch_while_disconnected_reopens_picker() {
     assert!(app.flash.contains("context switch failed"), "{}", app.flash);
     assert_eq!(app.mode, Mode::Contexts, "picker must come back up");
 
-    // Once connected, a failed switch just flashes — no picker takeover.
     app.cluster.connected = true;
     app.mode = Mode::Table;
     app.handle_msg(Msg::ContextSwitched {
@@ -19238,7 +18783,6 @@ async fn doc_search_highlights_without_filtering() {
     assert_eq!(app.mode, Mode::Detail);
     let total = app.detail.lines.len();
 
-    // `/` opens the search prompt for the detail view; typing builds the query.
     app.handle_key(press(KeyCode::Char('/'))).unwrap();
     assert_eq!(app.mode, Mode::DocFilter);
     assert_eq!(app.doc_filter_return, Mode::Detail);
@@ -19247,8 +18791,6 @@ async fn doc_search_highlights_without_filtering() {
     }
     assert_eq!(app.detail.filter, "kind");
 
-    // Enter keeps the query, returns to the view, and jumps to the first match
-    // — the full document stays rendered (no lines removed).
     app.handle_key(press(KeyCode::Enter)).unwrap();
     assert_eq!(app.mode, Mode::Detail);
     assert_eq!(app.detail.filter, "kind");
@@ -19261,7 +18803,6 @@ async fn doc_search_highlights_without_filtering() {
     assert_eq!(matches.len(), 1, "one `kind:` line");
     assert_eq!(app.detail.scroll, matches[0], "jumped to the match");
 
-    // First esc clears the search (stays), second esc leaves the view.
     app.handle_key(press(KeyCode::Esc)).unwrap();
     assert_eq!(app.mode, Mode::Detail);
     assert!(app.detail.filter.is_empty());
@@ -19274,7 +18815,6 @@ async fn doc_search_n_and_capital_n_step_between_matches() {
     let (mut app, _rx) = test_app();
     app.detail = Scrollable {
         title: "x — YAML".into(),
-        // Matches on lines 1, 3, 5.
         lines: vec![
             "alpha".into(),
             "needle one".into(),
@@ -19293,11 +18833,9 @@ async fn doc_search_n_and_capital_n_step_between_matches() {
         app.handle_key(press(KeyCode::Char(c))).unwrap();
     }
     app.handle_key(press(KeyCode::Enter)).unwrap();
-    // Finalized on the first match.
     assert_eq!(app.detail.scroll, 1);
     assert_eq!(app.detail.match_idx, 0);
 
-    // `n` walks forward, then wraps back to the first.
     app.handle_key(press(KeyCode::Char('n'))).unwrap();
     assert_eq!(app.detail.scroll, 3);
     app.handle_key(press(KeyCode::Char('n'))).unwrap();
@@ -19305,7 +18843,6 @@ async fn doc_search_n_and_capital_n_step_between_matches() {
     app.handle_key(press(KeyCode::Char('n'))).unwrap();
     assert_eq!(app.detail.scroll, 1, "wrapped to the first match");
 
-    // `N` walks backward (wrapping to the last).
     app.handle_key(press(KeyCode::Char('N'))).unwrap();
     assert_eq!(app.detail.scroll, 5);
 }
@@ -19323,9 +18860,7 @@ async fn doc_search_esc_in_prompt_clears_query() {
 
     app.handle_key(press(KeyCode::Char('/'))).unwrap();
     app.handle_key(press(KeyCode::Char('9'))).unwrap();
-    // Typing does not move the document — the search highlights in place.
     assert_eq!(app.detail.scroll, 50);
-    // Esc in the prompt aborts the search entirely.
     app.handle_key(press(KeyCode::Esc)).unwrap();
     assert_eq!(app.mode, Mode::Detail);
     assert!(app.detail.filter.is_empty());
@@ -19351,7 +18886,6 @@ async fn help_search_uses_own_buffer() {
         "help search must not touch detail"
     );
 
-    // Esc clears the search first, then closes help; reopening starts clean.
     app.handle_key(press(KeyCode::Esc)).unwrap();
     assert_eq!(app.mode, Mode::Help);
     assert!(app.help_filter.is_empty());
@@ -19385,7 +18919,7 @@ async fn help_search_keeps_section_headings_with_matching_bindings() {
             .collect();
         let text = rows.join("\n");
         if filter == "enter" {
-            let mut matches = 3; // The command heading and two RBAC command rows also match.
+            let mut matches = 3;
             for (scope, action, _) in app.keymap.entries() {
                 let label = app.keymap.label(scope, action);
                 if !label.contains("enter") {
@@ -19493,7 +19027,6 @@ async fn help_opens_on_the_section_of_the_view_it_came_from() {
         let title = rows.iter().position(|row| row.contains(" Help ")).unwrap();
         assert!(rows[title + 1].contains(&heading), "{}", rows.join("\n"));
 
-        // Scrolling away and reopening finds the section again.
         app.handle_key(press(KeyCode::Char('g'))).unwrap();
         app.handle_key(press(KeyCode::Char('q'))).unwrap();
         assert_eq!(app.mode, source);
@@ -19513,8 +19046,6 @@ async fn help_lists_plugins_after_table_keys_with_the_current_kind_first() {
         scopes: scopes.iter().map(|s| s.to_string()).collect(),
         ..Default::default()
     };
-    // One app throughout, so a reopened help must not reuse the order cached
-    // for the previous kind or view.
     let (mut app, _rx) = test_app();
     app.plugins = vec![
         plugin("deploy-run", &["deployments"]),
@@ -19603,7 +19134,6 @@ async fn help_jumps_between_sections() {
     app.handle_key(press(KeyCode::Char(']'))).unwrap();
     assert_eq!(app.help_scroll, app.help_max_scroll);
 
-    // Keys queued behind a cleared filter arrive before the next frame.
     app.handle_key(press(KeyCode::Char('/'))).unwrap();
     for c in "Keys: detail".chars() {
         app.handle_key(press(KeyCode::Char(c))).unwrap();
@@ -19808,8 +19338,6 @@ async fn copy_doc_copies_the_whole_document() {
     let whole = "apiVersion: v1\nkind: Pod\nmetadata:\n  name: web";
     assert_eq!(app.doc_text(), whole);
 
-    // An active search highlights in place; it does not filter, so copy still
-    // returns the whole document.
     app.detail.filter = "KIND".into();
     assert_eq!(app.doc_text(), whole);
 }
@@ -19853,17 +19381,14 @@ async fn x_decodes_secret_data_into_detail_view() {
     assert!(app.detail.title.contains("decoded"), "{}", app.detail.title);
     let lines: Vec<&str> = app.detail.lines.iter().map(String::as_str).collect();
     assert!(lines.contains(&"password: hunter2"), "{lines:?}");
-    // Multiline values render as a stringData-style literal block.
     let block_start = lines
         .iter()
         .position(|l| *l == "config.yaml: |")
         .expect("literal block header");
     assert_eq!(lines[block_start + 1], "  a: 1");
     assert_eq!(lines[block_start + 2], "  b: 2");
-    // Binary values get a placeholder, not mojibake.
     assert!(lines.contains(&"cert.der: <binary: 4 bytes>"), "{lines:?}");
 
-    // Esc returns to the table on the same row.
     app.handle_key(press(KeyCode::Esc)).unwrap();
     assert_eq!(app.mode, Mode::Table);
 }
@@ -19884,8 +19409,6 @@ async fn x_decodes_secret_from_inside_the_detail_view() {
     );
     app.table_state.select(Some(0));
 
-    // Open the YAML view (stands in for describe — same Mode::Detail), then
-    // decode from inside it without backing out to the table.
     app.handle_key(press(KeyCode::Char('y'))).unwrap();
     assert_eq!(app.mode, Mode::Detail);
     assert!(app.detail.title.contains("YAML"), "{}", app.detail.title);
@@ -19895,7 +19418,6 @@ async fn x_decodes_secret_from_inside_the_detail_view() {
     let lines: Vec<&str> = app.detail.lines.iter().map(String::as_str).collect();
     assert!(lines.contains(&"password: hunter2"), "{lines:?}");
 
-    // Esc still returns to where the original view was opened from.
     app.handle_key(press(KeyCode::Esc)).unwrap();
     assert_eq!(app.mode, Mode::Table);
 }
@@ -19933,8 +19455,6 @@ async fn x_outside_secrets_is_left_to_plugins() {
         "x must not open a decode view for pods"
     );
 }
-
-// ----- custom views, printer columns, wide mode ---------------------------
 
 fn install_views(app: &mut App, toml_text: &str) {
     let cfg: crate::config::Config = toml::from_str(toml_text).unwrap();
@@ -19978,12 +19498,10 @@ async fn user_view_overlays_columns_and_applies_initial_sort() {
     );
     app.switch_kind("certificates");
 
-    // Overlay: custom columns slot in before the trailing AGE.
     assert_eq!(
         app.display_headers().to_vec(),
         ["NAME", "READY", "EXPIRES", "AGE"]
     );
-    // The configured initial sort is active (EXPIRES, descending).
     assert_eq!(app.sort_column, Some(2));
     assert!(app.sort_desc);
 
@@ -19996,11 +19514,9 @@ async fn user_view_overlays_columns_and_applies_initial_sort() {
         certificate("new", "False", "2099-01-01T00:00:00Z", "1"),
     );
 
-    // Descending time = oldest (largest elapsed) first.
     let rows = app.rows();
     assert_eq!(rows[0].metadata.name.as_deref(), Some("old"));
 
-    // Cells come from the JSON Pointers; the status column drives coloring.
     let rows = app.rows();
     app.ensure_table_cell_cache(&rows);
     let key = row_key(rows[1]);
@@ -20008,7 +19524,6 @@ async fn user_view_overlays_columns_and_applies_initial_sort() {
     let (cells, status_idx) = cache.get(&key).unwrap();
     assert_eq!(cells[0], "new");
     assert_eq!(cells[1], "False");
-    // Humanized future timestamp ("in 27000d"-ish, drifting with wall time).
     assert!(cells[2].starts_with("in "), "{}", cells[2]);
     assert_eq!(status_idx, Some(1));
 }
@@ -20027,7 +19542,6 @@ async fn user_status_column_colors_crd_words_in_any_case() {
     );
     type_resource_query(&mut app, "certificates");
     for (name, phase) in [
-        // Sorts first and takes the selection highlight.
         ("selected", "Ready"),
         ("shoot-a", "healthy"),
         ("shoot-b", "unhealthy"),
@@ -20503,7 +20017,6 @@ async fn user_view_replace_swaps_out_curated_columns() {
     app.switch_kind("certificates");
     assert_eq!(app.display_headers().to_vec(), ["NAME", "CPU"]);
 
-    // Quantities sort by value: 500m < 2 despite "2" < "500m" lexically.
     apply(&mut app, certificate("big", "True", "", "2"));
     apply(&mut app, certificate("small", "True", "", "500m"));
     app.sort_column = Some(1);
@@ -20537,7 +20050,6 @@ async fn printer_columns_msg_upgrades_name_age_fallback() {
         resource: app.cluster.resolve("certificates").unwrap().resource_key(),
         view: Box::new(view),
     });
-    // Narrow mode hides the priority>0 column; wide shows it.
     assert_eq!(app.display_headers().to_vec(), ["NAME", "READY", "AGE"]);
     app.handle_key(press(KeyCode::Char('w'))).unwrap();
     assert_eq!(
@@ -20545,7 +20057,6 @@ async fn printer_columns_msg_upgrades_name_age_fallback() {
         ["NAME", "READY", "DETAIL", "AGE"]
     );
 
-    // A stale-generation message must be dropped.
     app.switch_kind("pods");
     app.handle_msg(Msg::PrinterColumns {
         generation: app.generation - 1,
@@ -20708,7 +20219,6 @@ async fn wide_toggle_reveals_pod_columns_and_keeps_sort() {
         ["NAME", "READY", "STATUS", "RESTARTS", "AGE", "CPU", "MEM"]
     );
 
-    // Sort by AGE, then widen: the sort must follow the column's new index.
     app.sort_column = Some(4);
     app.handle_key(press(KeyCode::Char('w'))).unwrap();
     assert_eq!(
@@ -20719,8 +20229,7 @@ async fn wide_toggle_reveals_pod_columns_and_keeps_sort() {
     );
     assert_eq!(app.sort_column, Some(6));
 
-    // Narrow again while sorted on a wide-only column: sort resets.
-    app.sort_column = Some(4); // IP
+    app.sort_column = Some(4);
     app.handle_key(press(KeyCode::Char('w'))).unwrap();
     assert_eq!(app.sort_column, None);
 }
@@ -20742,7 +20251,6 @@ async fn rightsize_rejects_non_workload_kinds() {
 
 #[tokio::test]
 async fn rightsize_report_renders_verdicts_and_patch() {
-    // The report + patch are pure; exercise them directly with known numbers.
     use crate::rightsize::{ContainerRec, Quantiles};
     let recs = vec![ContainerRec {
         container: "app".into(),
@@ -20756,8 +20264,8 @@ async fn rightsize_report_renders_verdicts_and_patch() {
             p95: Some(130_000_000.0),
             p99: Some(140_000_000.0),
         },
-        cpu_request: Some(500.0),        // way over P95 → over-provisioned
-        mem_request: Some(64_000_000.0), // under P95 → under-provisioned
+        cpu_request: Some(500.0),
+        mem_request: Some(64_000_000.0),
         oom: Some(0.0),
         throttle: Some(0.0),
         suggested_cpu: Some(crate::rightsize::suggest(100.0, 15)),
@@ -21027,7 +20535,6 @@ async fn fleet_toggle_in_context_switcher_edits_marks() {
         contexts: vec!["prod".into()],
     };
 
-    // Space on a non-member adds it after the config entries.
     app.ctx_list = vec!["prod".into(), "staging".into()];
     app.ctx_state.select(Some(1));
     app.mode = Mode::Contexts;
@@ -21037,16 +20544,13 @@ async fn fleet_toggle_in_context_switcher_edits_marks() {
     assert!(app.flash.contains("fleet + staging"), "{}", app.flash);
     assert_eq!(app.mode, Mode::Contexts, "toggling stays in the switcher");
 
-    // Space again removes it.
     app.handle_key(press(KeyCode::Char(' '))).unwrap();
     assert_eq!(app.fleet_contexts(), vec!["prod"]);
     assert!(app.flash.contains("fleet − staging"), "{}", app.flash);
 
-    // A config-listed context can be masked out for the session too…
     app.ctx_state.select(Some(0));
     app.handle_key(press(KeyCode::Char(' '))).unwrap();
     assert!(app.fleet_contexts().is_empty());
-    // …and re-added.
     app.handle_key(press(KeyCode::Char(' '))).unwrap();
     assert_eq!(app.fleet_contexts(), vec!["prod"]);
 }
@@ -21068,7 +20572,6 @@ async fn fleet_marks_persist_across_restarts() {
     let path = dir.join("fleet.toml");
     let _ = std::fs::remove_dir_all(&dir);
 
-    // Toggling with a persist path saves the marks…
     let (mut app, _rx) = test_app();
     app.fleet_marks_path = Some(path.clone());
     app.ctx_list = vec!["prod".into(), "staging".into()];
@@ -21078,12 +20581,10 @@ async fn fleet_marks_persist_across_restarts() {
     assert!(path.exists(), "marks file written on toggle");
     assert!(!app.flash_err, "{}", app.flash);
 
-    // …and a fresh app (a restart) loads them back.
     let loaded = crate::fleet::FleetMarks::load(&path);
     assert_eq!(loaded, app.fleet_marks);
     assert_eq!(loaded.added, vec!["staging".to_string()]);
 
-    // A missing or corrupt file degrades to empty marks, never an error.
     std::fs::write(&path, "not toml [[[").unwrap();
     assert_eq!(crate::fleet::FleetMarks::load(&path), Default::default());
     let _ = std::fs::remove_dir_all(&dir);
@@ -21097,7 +20598,6 @@ async fn fleet_seeds_connecting_rows_and_applies_summaries() {
     };
     app.open_fleet();
     assert_eq!(app.mode, Mode::Fleet);
-    // One connecting row per configured context, up front.
     assert_eq!(app.fleet_rows.len(), 2);
     assert!(
         app.fleet_rows
@@ -21105,7 +20605,6 @@ async fn fleet_seeds_connecting_rows_and_applies_summaries() {
             .all(|r| r.status == crate::fleet::FleetStatus::Connecting)
     );
 
-    // A gathered summary lands and replaces the matching row by context name.
     let mut row = crate::fleet::FleetRow::connecting("staging".into(), false);
     row.status = crate::fleet::FleetStatus::Ok;
     row.version = "v1.31.0".into();
@@ -21122,7 +20621,6 @@ async fn fleet_seeds_connecting_rows_and_applies_summaries() {
         .unwrap();
     assert_eq!(staging.status, crate::fleet::FleetStatus::Ok);
     assert_eq!(staging.version, "v1.31.0");
-    // The other context is untouched.
     assert_eq!(
         app.fleet_rows
             .iter()
@@ -21133,9 +20631,6 @@ async fn fleet_seeds_connecting_rows_and_applies_summaries() {
     );
 }
 
-/// `argo N✗` used to give a count with no way to see which Applications made
-/// it up; `⏎` on that row now lands straight on them, filtered the same way
-/// the count itself was computed.
 #[tokio::test]
 async fn entering_a_degraded_argocd_fleet_row_lands_on_its_applications() {
     let (mut app, _rx) = test_app();
@@ -21154,10 +20649,9 @@ async fn entering_a_degraded_argocd_fleet_row_lands_on_its_applications() {
     app.fleet_state.select(Some(0));
     app.handle_key(press(KeyCode::Enter)).unwrap();
     assert_eq!(app.mode, Mode::Table);
-    let query = app
-        .pending_resource_query
-        .as_ref()
-        .expect("degraded row defers a query behind the context switch");
+    let Some(PendingSwitchDestination::ResourceQuery(query)) = app.pending_switch.as_ref() else {
+        panic!("degraded row defers a query behind the context switch");
+    };
     assert_eq!(query.resource, "applications");
     assert_eq!(query.namespace.as_deref(), Some("*"));
     assert_eq!(query.context.as_deref(), Some("prod"));
@@ -21174,8 +20668,6 @@ async fn entering_a_degraded_argocd_fleet_row_lands_on_its_applications() {
     );
 }
 
-/// A context with nothing degraded keeps the plain switch: no forced kind, no
-/// filter left behind on whatever view comes up next.
 #[tokio::test]
 async fn entering_a_healthy_argocd_fleet_row_switches_context_plainly() {
     let (mut app, _rx) = test_app();
@@ -21194,7 +20686,7 @@ async fn entering_a_healthy_argocd_fleet_row_switches_context_plainly() {
     app.fleet_state.select(Some(0));
     app.handle_key(press(KeyCode::Enter)).unwrap();
     assert_eq!(app.mode, Mode::Table);
-    assert!(app.pending_resource_query.is_none());
+    assert!(app.pending_switch.is_none());
 
     land_context(&mut app, "prod");
     assert_ne!(app.kind_plural, "applications");
@@ -21274,12 +20766,10 @@ async fn ctrl_e_toggles_compact_mode_from_any_mode() {
     app.switch_kind("pods");
     assert!(!app.compact);
 
-    // Toggles on from the table…
     app.handle_key(ctrl(KeyCode::Char('e'))).unwrap();
     assert!(app.compact);
     assert_eq!(app.mode, Mode::Table, "compact toggle doesn't change mode");
 
-    // …and off again from a doc view (it's global, not table-only).
     app.mode = Mode::Detail;
     app.handle_key(ctrl(KeyCode::Char('e'))).unwrap();
     assert!(!app.compact);
@@ -21314,8 +20804,6 @@ async fn crd_drill_seeds_printer_columns_from_the_crd() {
     );
 }
 
-/// The header list is memoized, so both of the things it derives from have to
-/// invalidate it: the view spec, and the toggles that add columns around it.
 #[tokio::test]
 async fn header_list_follows_the_spec_and_the_column_toggles() {
     let (mut app, _rx) = test_app();
@@ -21340,19 +20828,14 @@ async fn header_list_follows_the_spec_and_the_column_toggles() {
 
     let all_ns = app.display_headers().to_vec();
     assert_eq!(all_ns, ["NAMESPACE", "NAME", "PHASE", "AGE"]);
-    // A second read comes from the memo and must not differ.
     assert_eq!(app.display_headers().to_vec(), all_ns);
 
-    // A column toggle with no spec rebuild: scoping to one namespace drops
-    // the NAMESPACE column, and the memo has to notice.
     app.namespace = "default".into();
     assert_eq!(app.display_headers().to_vec(), ["NAME", "PHASE", "AGE"]);
 
-    // …and back, so the memo is not one-way.
     app.namespace.clear();
     assert_eq!(app.display_headers().to_vec(), all_ns);
 
-    // A spec rebuild with no toggle change: wide mode widens the list.
     app.wide = true;
     app.refresh_view_spec();
     let wide = app.display_headers().to_vec();
@@ -21379,7 +20862,6 @@ async fn invalid_view_sort_column_warns_instead_of_crashing() {
     assert!(app.flash_err);
 }
 
-/// Type `/`, the filter text, then ⏎ — the way a user applies a filter.
 fn type_filter(app: &mut App, text: &str) {
     app.handle_key(press(KeyCode::Char('/'))).unwrap();
     for c in text.chars() {
@@ -22051,9 +21533,6 @@ async fn unsupported_fields_remain_scoped_and_show_api_error() {
     assert!(row_names(&app).is_empty());
 }
 
-/// Column comparisons read the same per-row cell cache the fuzzy path fills,
-/// so a row whose cell changed must not be answered from the previous
-/// rendering.
 #[tokio::test]
 async fn column_comparisons_see_updated_cells_not_cached_ones() {
     let (mut app, _rx) = test_app();
@@ -22068,7 +21547,6 @@ async fn column_comparisons_see_updated_cells_not_cached_ones() {
     type_filter(&mut app, "status=Running");
     assert_eq!(row_names(&app), ["api"]);
 
-    // Same object, new state. A cell answered from the cache would keep it.
     apply(
         &mut app,
         pod(json!({"waiting":{"reason":"CrashLoopBackOff"}})),
@@ -22128,8 +21606,20 @@ async fn unavailable_metrics_are_unknown_even_under_negation() {
     app.handle_msg(Msg::Metrics {
         generation: app.generation,
         data: HashMap::from([
-            ("default/zero".into(), (0, 0)),
-            ("default/busy".into(), (600, 2 * 1024 * 1024 * 1024)),
+            (
+                "default/zero".into(),
+                ResourceUsage {
+                    cpu_milli: 0,
+                    mem_bytes: 0,
+                },
+            ),
+            (
+                "default/busy".into(),
+                ResourceUsage {
+                    cpu_milli: 600,
+                    mem_bytes: 2 * 1024 * 1024 * 1024,
+                },
+            ),
         ]),
         containers: HashMap::new(),
     });
@@ -22148,8 +21638,20 @@ async fn unavailable_metrics_are_unknown_even_under_negation() {
     app.handle_msg(Msg::Metrics {
         generation: app.generation,
         data: HashMap::from([
-            ("default/zero".into(), (900, 0)),
-            ("default/busy".into(), (100, 0)),
+            (
+                "default/zero".into(),
+                ResourceUsage {
+                    cpu_milli: 900,
+                    mem_bytes: 0,
+                },
+            ),
+            (
+                "default/busy".into(),
+                ResourceUsage {
+                    cpu_milli: 100,
+                    mem_bytes: 0,
+                },
+            ),
         ]),
         containers: HashMap::new(),
     });
@@ -22271,7 +21773,6 @@ async fn palette_query_scopes_first_watch_and_supports_history() {
     assert!(!app.filter_server_side());
 }
 
-/// Land an async context switch the way `Msg::ContextSwitched` does.
 fn land_context(app: &mut App, name: &str) {
     let mut cluster = Cluster::fake();
     cluster.context = name.into();
@@ -22366,7 +21867,6 @@ async fn info_lists_skipped_discovery_groups() {
     assert!(app.config_warnings.is_empty());
 }
 
-/// Choose `name` in the context switcher, through the switcher's own keys.
 fn pick_context(app: &mut App, name: &str) {
     let mut list = vec![app.cluster.context.clone(), name.to_string()];
     list.sort();
@@ -22382,7 +21882,6 @@ fn pick_context(app: &mut App, name: &str) {
     app.handle_key(press(KeyCode::Enter)).unwrap();
 }
 
-/// A bookmark on a chord, so `handle_key` is what triggers it.
 fn bind_bookmark(app: &mut App, resource: &str, context: &str) {
     app.bookmarks = vec![crate::config::Bookmark {
         key: Some("ctrl-y".into()),
@@ -22393,8 +21892,6 @@ fn bind_bookmark(app: &mut App, resource: &str, context: &str) {
     }];
 }
 
-/// The no-op branch of a context re-select starts no switch, so it must not
-/// disarm a navigation that an in-flight one still owns.
 #[tokio::test]
 async fn a_noop_context_reselect_keeps_an_inflight_navigation() {
     let (mut app, _rx) = test_app();
@@ -22404,16 +21901,21 @@ async fn a_noop_context_reselect_keeps_an_inflight_navigation() {
 
     app.handle_key(ctrl(KeyCode::Char('y'))).unwrap();
     assert!(
-        app.pending_bookmark.is_some(),
+        matches!(
+            app.pending_switch,
+            Some(PendingSwitchDestination::Bookmark(_))
+        ),
         "chord did not arm the bookmark"
     );
     let inflight = app.generation;
 
-    // Re-selecting the context we are already on does nothing at all.
     pick_context(&mut app, &home);
     assert_eq!(app.generation, inflight);
     assert!(
-        app.pending_bookmark.is_some(),
+        matches!(
+            app.pending_switch,
+            Some(PendingSwitchDestination::Bookmark(_))
+        ),
         "in-flight bookmark disarmed"
     );
 
@@ -22421,8 +21923,6 @@ async fn a_noop_context_reselect_keeps_an_inflight_navigation() {
     assert_eq!(app.kind_plural, "services");
 }
 
-/// Re-selecting the destination of an in-flight context switch must not start
-/// a replacement generation that loses the navigation waiting behind it.
 #[tokio::test]
 async fn reselecting_inflight_context_target_keeps_deferred_navigation() {
     let (mut app, _rx) = test_app();
@@ -22431,12 +21931,18 @@ async fn reselecting_inflight_context_target_keeps_deferred_navigation() {
 
     app.handle_key(ctrl(KeyCode::Char('y'))).unwrap();
     let inflight = app.generation;
-    assert!(app.pending_bookmark.is_some());
+    assert!(matches!(
+        app.pending_switch,
+        Some(PendingSwitchDestination::Bookmark(_))
+    ));
 
     pick_context(&mut app, "west");
     assert_eq!(app.generation, inflight, "replacement switch was started");
     assert!(
-        app.pending_bookmark.is_some(),
+        matches!(
+            app.pending_switch,
+            Some(PendingSwitchDestination::Bookmark(_))
+        ),
         "deferred bookmark was discarded"
     );
 
@@ -22452,49 +21958,53 @@ async fn deferred_navigation_to_same_inflight_target_replaces_predecessor() {
 
     type_resource_query(&mut app, "pods --context west /status=Running");
     let inflight = app.generation;
-    assert!(app.pending_resource_query.is_some());
+    assert!(matches!(
+        app.pending_switch,
+        Some(PendingSwitchDestination::ResourceQuery(_))
+    ));
 
     app.handle_key(ctrl(KeyCode::Char('y'))).unwrap();
     assert_eq!(app.generation, inflight);
     assert!(
-        app.pending_resource_query.is_none(),
+        matches!(
+            app.pending_switch,
+            Some(PendingSwitchDestination::Bookmark(_))
+        ),
         "displaced query stays armed"
     );
-    assert!(app.pending_bookmark.is_some());
 
     land_context(&mut app, "west");
     assert_eq!(app.kind_plural, "services");
 }
 
-/// Deferred navigations are mutually exclusive: a bookmark, workspace or
-/// palette query that starts a context switch owns what lands when it
-/// completes, and must not leave an earlier one armed to fire later.
 #[tokio::test]
 async fn a_deferred_navigation_disarms_the_one_it_replaces() {
     let (mut app, _rx) = test_app();
     app.switch_kind("deployments");
     bind_bookmark(&mut app, "services", "west");
 
-    // The bookmark defers behind an async switch to its own context.
     app.handle_key(ctrl(KeyCode::Char('y'))).unwrap();
-    assert!(app.pending_bookmark.is_some());
+    assert!(matches!(
+        app.pending_switch,
+        Some(PendingSwitchDestination::Bookmark(_))
+    ));
 
-    // Before it lands, the user asks for something else somewhere else.
     type_resource_query(&mut app, "pods -n prod --context east /-l app=api");
     assert!(
-        app.pending_bookmark.is_none(),
+        matches!(
+            app.pending_switch,
+            Some(PendingSwitchDestination::ResourceQuery(_))
+        ),
         "displaced bookmark stays armed"
     );
-    assert!(app.pending_resource_query.is_some());
 
     land_context(&mut app, "east");
     assert_eq!(app.kind_plural, "pods");
     assert_eq!(app.applied_filter_labels.as_deref(), Some("app=api"));
 
-    // A later, unrelated switch must not resurrect the displaced bookmark.
     pick_context(&mut app, "west");
     land_context(&mut app, "west");
-    assert!(app.pending_bookmark.is_none());
+    assert!(app.pending_switch.is_none());
     assert_ne!(
         app.kind_plural, "services",
         "stale bookmark fired on a later switch"
@@ -22506,14 +22016,10 @@ async fn resource_context_shortcut_preserves_explicit_namespace() {
     let (mut app, _rx) = test_app();
     app.all_contexts = vec!["west".into()];
     type_resource_query(&mut app, "services @west prod");
-    assert_eq!(
-        app.pending_resource_query
-            .as_ref()
-            .unwrap()
-            .namespace
-            .as_deref(),
-        Some("prod")
-    );
+    assert!(matches!(
+        app.pending_switch.as_ref(),
+        Some(PendingSwitchDestination::ResourceQuery(q)) if q.namespace.as_deref() == Some("prod")
+    ));
     land_context(&mut app, "west");
     assert_eq!(app.cluster.context, "west");
     assert_eq!(app.kind_plural, "services");
@@ -22544,7 +22050,7 @@ async fn resource_context_selection_fills_and_cycles_before_adding_namespace() {
             assert_eq!(app.command, expected);
             assert_eq!(app.mode, Mode::Command);
             assert_eq!(app.generation, generation);
-            assert!(app.pending_resource_query.is_none());
+            assert!(app.pending_switch.is_none());
         }
         for c in " production".chars() {
             app.handle_key(press(KeyCode::Char(c))).unwrap();
@@ -22574,7 +22080,7 @@ async fn resource_context_completion_stays_editable_and_can_be_cancelled() {
     app.handle_key(press(KeyCode::Esc)).unwrap();
     assert_eq!(app.mode, Mode::Table);
     assert_eq!(app.generation, generation);
-    assert!(app.pending_resource_query.is_none());
+    assert!(app.pending_switch.is_none());
 }
 
 #[tokio::test]
@@ -22584,14 +22090,10 @@ async fn resource_context_shortcut_completes_long_names_and_uses_target_default(
     app.all_contexts = vec![context.into()];
     app.namespace = "old-namespace".into();
     type_resource_query(&mut app, "services @gke");
-    assert_eq!(
-        app.pending_resource_query
-            .as_ref()
-            .unwrap()
-            .context
-            .as_deref(),
-        Some(context)
-    );
+    assert!(matches!(
+        app.pending_switch.as_ref(),
+        Some(PendingSwitchDestination::ResourceQuery(q)) if q.context.as_deref() == Some(context)
+    ));
     let mut cluster = Cluster::fake();
     cluster.context = context.into();
     cluster.default_namespace = "target-default".into();
@@ -22625,7 +22127,7 @@ async fn resource_context_shortcut_rejects_malformed_and_handles_failed_switch()
     assert_eq!(app.kind_plural, "deployments");
     assert!(app.flash_err);
     assert!(app.flash.contains("missing"));
-    assert!(app.pending_resource_query.is_none());
+    assert!(app.pending_switch.is_none());
 }
 
 #[tokio::test]
@@ -22638,7 +22140,10 @@ async fn palette_query_waits_for_context_and_rejects_invalid_input() {
     assert_eq!(app.kind_plural, "deployments");
     assert!(app.flash_err);
     type_resource_query(&mut app, "pods -n prod --context west /-l app=api");
-    assert!(app.pending_resource_query.is_some());
+    assert!(matches!(
+        app.pending_switch,
+        Some(PendingSwitchDestination::ResourceQuery(_))
+    ));
     let mut cluster = Cluster::fake();
     cluster.context = "west".into();
     app.handle_msg(Msg::ContextSwitched {
@@ -22650,7 +22155,7 @@ async fn palette_query_waits_for_context_and_rejects_invalid_input() {
     assert_eq!(app.kind_plural, "pods");
     assert_eq!(app.namespace, "prod");
     assert_eq!(app.applied_filter_labels.as_deref(), Some("app=api"));
-    assert!(app.pending_resource_query.is_none());
+    assert!(app.pending_switch.is_none());
 }
 
 #[tokio::test]
@@ -22679,7 +22184,6 @@ async fn age_filter_rechecks_rows_as_time_passes_without_watch_updates() {
     );
     type_filter(&mut app, "age>2h");
     assert_eq!(row_names(&app), ["old"]);
-    // Model the previous second's membership; no dirty bit or watch event.
     {
         let mut cache = app.rows_cache.borrow_mut();
         cache.keys.clear();
@@ -22700,8 +22204,6 @@ async fn legacy_fuzzy_filter_with_spaces_is_one_pattern() {
                    "metadata": {"name": n, "namespace": "default"}}),
         );
     }
-    // "default alp" fuzzy-matches across the "namespace name" haystack —
-    // exactly the pre-grammar behavior (spaces are pattern chars, not ANDs).
     type_filter(&mut app, "default alp");
     assert_eq!(row_names(&app), ["alpha"]);
     assert!(!app.filter_server_side());
@@ -22721,15 +22223,11 @@ async fn inverse_filter_hides_fuzzy_matches() {
     type_filter(&mut app, "!canary");
     assert_eq!(row_names(&app), ["api-1", "worker"]);
 
-    // Terms AND together: positive text + inverse.
     app.filter = "api !canary".into();
     app.invalidate_rows();
     assert_eq!(row_names(&app), ["api-1"]);
 }
 
-/// The noise fuzzy matching is prone to: a subsequence match means a short
-/// needle like `auth` also drags in every name with a scattered a…u…t…h.
-/// Plain and quoted text keep only what a `grep` would find.
 #[tokio::test]
 async fn plain_filter_matches_only_contiguous_text() {
     let (mut app, _rx) = test_app();
@@ -22742,7 +22240,6 @@ async fn plain_filter_matches_only_contiguous_text() {
         );
     }
 
-    // Fuzzy, both match: a-u-t-h occurs in "api-gateway-runtime-hash" too.
     type_filter(&mut app, "~auth");
     assert_eq!(row_names(&app), ["api-gateway-runtime-hash", "auth-api-0"]);
 
@@ -22752,13 +22249,10 @@ async fn plain_filter_matches_only_contiguous_text() {
     retype_filter(&mut app, "\"auth\"");
     assert_eq!(row_names(&app), ["auth-api-0"]);
 
-    // Case-insensitive, like every other text term.
     retype_filter(&mut app, "\"AUTH-API\"");
     assert_eq!(row_names(&app), ["auth-api-0"]);
 }
 
-/// `istiod` no longer drags in `istio-cni-node`, and a bare `|` lists
-/// several names at once, as k9s users type it.
 #[tokio::test]
 async fn plain_filter_words_and_pipes_select_names() {
     let (mut app, _rx) = test_app();
@@ -22782,7 +22276,6 @@ async fn plain_filter_words_and_pipes_select_names() {
     assert_eq!(row_names(&app), ["istio-cni-node-x2d", "istiod-7c9f"]);
     assert_eq!(app.filter_error(), None);
 
-    // Words AND together, each matching the namespace, the name, or a cell.
     retype_filter(&mut app, "istio-system gateway");
     assert_eq!(row_names(&app), ["istio-ingressgateway-0"]);
 
@@ -22805,8 +22298,6 @@ async fn regex_filter_terms_match_names_and_cells() {
     type_filter(&mut app, "/auth-api-\\d/");
     assert_eq!(row_names(&app), ["auth-api-0"]);
 
-    // Cells are matched one at a time, so `^` anchors to the NAME cell rather
-    // than to the "namespace name" haystack.
     retype_filter(&mut app, "/^web/");
     assert_eq!(row_names(&app), ["web-1"]);
 }
@@ -22826,13 +22317,10 @@ async fn quoted_and_regex_terms_invert_and_combine() {
     type_filter(&mut app, "!\"canary\"");
     assert_eq!(row_names(&app), ["auth-api-0", "web-1"]);
 
-    // AND-ed with a positive literal term, and with an inverse regex.
     retype_filter(&mut app, "\"auth\" !/canary/");
     assert_eq!(row_names(&app), ["auth-api-0"]);
 }
 
-/// Literals see the rendered columns like fuzzy terms do — and, unlike fuzzy,
-/// an IP fragment can't match a cell that merely contains its digits in order.
 #[tokio::test]
 async fn plain_filter_matches_column_cells_without_gaps() {
     let (mut app, _rx) = test_app();
@@ -22857,9 +22345,6 @@ async fn plain_filter_matches_column_cells_without_gaps() {
     assert_eq!(row_names(&app), ["api"]);
 }
 
-/// The row filter prefilters on a byte mask that folds with ASCII rules,
-/// while a literal folds with Unicode ones. A needle whose case mapping
-/// changes its bytes must still reach the matcher instead of being masked out.
 #[tokio::test]
 async fn unicode_literals_survive_the_mask_prefilter() {
     let (mut app, _rx) = test_app();
@@ -22876,13 +22361,10 @@ async fn unicode_literals_survive_the_mask_prefilter() {
     type_filter(&mut app, "\"\u{212a}ube\"");
     assert_eq!(row_names(&app), ["kube-httpcache-0"]);
 
-    // A needle whose folded form is itself non-ASCII.
     retype_filter(&mut app, "\"Öresund\"");
     assert_eq!(row_names(&app), ["öresund-api"]);
 }
 
-/// A term that cannot be compiled is skipped and reported, like every other
-/// malformed term — the rest of the filter still narrows the table.
 #[tokio::test]
 async fn malformed_regex_filter_reports_and_keeps_filtering() {
     let (mut app, _rx) = test_app();
@@ -22905,8 +22387,6 @@ async fn malformed_regex_filter_reports_and_keeps_filtering() {
     assert!(!app.filter_server_side());
 }
 
-/// The NAME highlight follows the term that matched: a literal or a regex
-/// marks the contiguous run it landed on, not fuzzy's scattered positions.
 #[tokio::test]
 async fn quoted_and_regex_filters_highlight_the_matched_run() {
     let (mut app, _rx) = test_app();
@@ -22931,8 +22411,6 @@ async fn quoted_and_regex_filters_highlight_the_matched_run() {
         (9..16).collect::<Vec<usize>>()
     );
 
-    // A name the pattern doesn't occur in highlights nothing, even though the
-    // row may have matched on one of its other cells.
     assert_eq!(app.filter_match_indices("web-1"), None);
 }
 
@@ -22949,16 +22427,13 @@ async fn text_filter_matches_any_column_cell() {
                             "ports": [{"port": 80, "protocol": "TCP"}]}}),
         );
     }
-    // An IP substring matches via the CLUSTER-IP cell, not the name.
     type_filter(&mut app, "10.96");
     assert_eq!(row_names(&app), ["api"]);
 
-    // Name matching still works exactly as before.
     app.filter = "web".into();
     app.invalidate_rows();
     assert_eq!(row_names(&app), ["web"]);
 
-    // Inverse terms see the cells too: hide the 10.96 service.
     app.filter = "!10.96".into();
     app.invalidate_rows();
     assert_eq!(row_names(&app), ["web"]);
@@ -22986,7 +22461,6 @@ async fn status_filter_matches_status_column() {
         ]}}),
     );
 
-    // Equality is case-insensitive so nobody has to remember CamelCase.
     type_filter(&mut app, "status=crashloopbackoff");
     assert_eq!(row_names(&app), ["crashy"]);
 
@@ -23052,8 +22526,20 @@ async fn cpu_and_memory_filters_use_metrics_snapshot() {
         );
     }
     let mut data = HashMap::new();
-    data.insert("default/hungry".to_string(), (600, 2 * 1024 * 1024 * 1024));
-    data.insert("default/light".to_string(), (100, 64 * 1024 * 1024));
+    data.insert(
+        "default/hungry".to_string(),
+        ResourceUsage {
+            cpu_milli: 600,
+            mem_bytes: 2 * 1024 * 1024 * 1024,
+        },
+    );
+    data.insert(
+        "default/light".to_string(),
+        ResourceUsage {
+            cpu_milli: 100,
+            mem_bytes: 64 * 1024 * 1024,
+        },
+    );
     app.handle_msg(Msg::Metrics {
         generation: app.generation,
         data,
@@ -23091,7 +22577,6 @@ async fn label_selector_goes_server_side_on_enter_and_survives_navigation() {
     );
     assert!(app.flash.contains("server-side"), "{}", app.flash);
 
-    // A refresh (ctrl-r) keeps the selector: it derives from the filter.
     app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL))
         .unwrap();
     assert_eq!(
@@ -23099,7 +22584,6 @@ async fn label_selector_goes_server_side_on_enter_and_survives_navigation() {
         Some("app=api,env=prod")
     );
 
-    // Switching namespace with `0` keeps the filter — and the selector.
     app.handle_key(press(KeyCode::Char('0'))).unwrap();
     assert!(app.all_namespaces());
     assert_eq!(
@@ -23107,7 +22591,6 @@ async fn label_selector_goes_server_side_on_enter_and_survives_navigation() {
         Some("app=api,env=prod")
     );
 
-    // Esc clears the filter and widens the watch back out.
     let gen_before_clear = app.generation;
     app.handle_key(press(KeyCode::Esc)).unwrap();
     assert!(app.filter.is_empty());
@@ -23159,7 +22642,6 @@ async fn drill_preserves_server_selector_and_pop_restores_it() {
     );
     app.table_state.select(Some(0));
 
-    // Drill combines the persistent query selector with the child scope.
     app.handle_key(press(KeyCode::Enter)).unwrap();
     assert_eq!(app.kind_plural, "pods");
     assert_eq!(app.applied_filter_labels.as_deref(), Some("env=prod"));
@@ -23173,10 +22655,8 @@ async fn drill_preserves_server_selector_and_pop_restores_it() {
         Some("metadata.namespace=default")
     );
 
-    // Pop: the saved frame restores the filter, and the rewatch re-applies
-    // its selector server-side.
-    app.handle_key(press(KeyCode::Esc)).unwrap(); // clear child filter
-    app.handle_key(press(KeyCode::Esc)).unwrap(); // return to parent
+    app.handle_key(press(KeyCode::Esc)).unwrap();
+    app.handle_key(press(KeyCode::Esc)).unwrap();
     assert_eq!(app.kind_plural, "deployments");
     assert_eq!(app.filter, "-l env=prod -f metadata.namespace=default");
     assert_eq!(
@@ -23216,13 +22696,10 @@ async fn root_switch_clears_filter_and_history_restores_it() {
     type_filter(&mut app, "-l app=api");
     assert!(app.filter_server_side());
 
-    // A fresh root view clears the filter (fuzzy always worked this way) —
-    // and therefore the selector.
     app.switch_kind("deployments");
     assert!(app.filter.is_empty());
     assert_eq!(app.applied_filter_labels, None);
 
-    // History restores the complete root query.
     app.handle_key(press(KeyCode::Char('['))).unwrap();
     assert_eq!(app.kind_plural, "pods");
     assert_eq!(app.filter, "-l app=api");
@@ -23242,8 +22719,6 @@ async fn malformed_filter_enter_warns_and_stays_local() {
     assert!(app.filter_error().is_some());
 }
 
-/// Replace the filter through the same keys a user would press: `/` reopens
-/// the prompt with the current text, so the old text is backspaced away.
 fn retype_filter(app: &mut App, text: &str) {
     app.handle_key(press(KeyCode::Char('/'))).unwrap();
     for _ in 0..app.filter.chars().count() {
@@ -23255,8 +22730,6 @@ fn retype_filter(app: &mut App, text: &str) {
     app.handle_key(press(KeyCode::Enter)).unwrap();
 }
 
-/// Highlight positions are memoized per needle, so retyping the filter has to
-/// invalidate them — a stale entry would underline the wrong characters.
 #[tokio::test]
 async fn retyping_the_filter_recomputes_the_highlights() {
     let (mut app, _rx) = test_app();
@@ -23264,31 +22737,25 @@ async fn retyping_the_filter_recomputes_the_highlights() {
     retype_filter(&mut app, "~khc");
     let first = app.filter_match_indices("kube-httpcache-0").unwrap();
     assert_eq!(first.len(), 3);
-    // Asking again reads the memo and must answer identically.
     assert_eq!(
         app.filter_match_indices("kube-httpcache-0").unwrap(),
         first,
         "a second lookup must not change the answer"
     );
 
-    // A different needle over the same name: different positions.
     retype_filter(&mut app, "cache");
     let second = app.filter_match_indices("kube-httpcache-0").unwrap();
     assert_eq!(second.len(), 5);
     assert_ne!(second, first, "the new needle must not reuse the old memo");
 
-    // A needle that matches nothing is remembered as "no match", not as the
-    // previous needle's positions.
     retype_filter(&mut app, "zzz");
     assert_eq!(app.filter_match_indices("kube-httpcache-0"), None);
     assert_eq!(app.filter_match_indices("kube-httpcache-0"), None);
 
-    // Clearing the filter goes back to no highlighting at all.
     retype_filter(&mut app, "");
     assert_eq!(app.filter_match_indices("kube-httpcache-0"), None);
 }
 
-/// Two names under one needle must not share an entry.
 #[tokio::test]
 async fn highlights_are_memoized_per_name_not_per_needle() {
     let (mut app, _rx) = test_app();
@@ -23308,7 +22775,6 @@ async fn structured_filter_highlights_first_positive_text_term() {
     let idx = app.filter_match_indices("kube-httpcache-0").unwrap();
     assert_eq!(idx.len(), 3);
 
-    // No positive text term → nothing to highlight.
     app.filter = "-l app=api".into();
     assert_eq!(app.filter_match_indices("kube-httpcache-0"), None);
 }
@@ -23322,14 +22788,11 @@ fn join_selectors_merges_drill_and_filter() {
     assert_eq!(join_selectors(&some("a=b"), &some("c=d")), some("a=b,c=d"));
 }
 
-// ----- config reload (`:reload`) and validation (`:config`) ---------------
-
 fn write_config(dir: &std::path::Path, text: &str) {
     std::fs::create_dir_all(dir).unwrap();
     std::fs::write(dir.join("config.toml"), text).unwrap();
 }
 
-/// A test app whose config lives in an empty directory of its own.
 fn config_edit_app(name: &str) -> (App, Receiver<Msg>, std::path::PathBuf) {
     let dir = std::env::temp_dir().join(format!("sofka-config-edit-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -23338,7 +22801,6 @@ fn config_edit_app(name: &str) -> (App, Receiver<Msg>, std::path::PathBuf) {
     (app, rx, dir)
 }
 
-/// The file `:config edit` handed to the editor.
 fn config_editor_file(app: &mut App) -> std::path::PathBuf {
     let Some(Suspend::Shell(argv)) = app.pending.take() else {
         panic!("no editor queued: {}", app.flash);
@@ -23346,7 +22808,6 @@ fn config_editor_file(app: &mut App) -> std::path::PathBuf {
     std::path::PathBuf::from(argv.last().unwrap())
 }
 
-/// Stand in for the editor: save `text`, then return from the suspend.
 fn close_config_editor(app: &mut App, path: &std::path::Path, text: &str) {
     std::fs::write(path, text).unwrap();
     app.handle_command_result(None, Ok(()), None);
@@ -23475,7 +22936,8 @@ async fn config_edit_refuses_a_file_it_cannot_write() {
     let (mut app, _rx, dir) = config_edit_app("readonly-file");
     let path = dir.join("config.toml");
     write_config(&dir, "readonly = true\n");
-    let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+    let original_permissions = std::fs::metadata(&path).unwrap().permissions();
+    let mut permissions = original_permissions.clone();
     permissions.set_readonly(true);
     std::fs::set_permissions(&path, permissions).unwrap();
     // A superuser can write the file anyway; there is nothing to refuse.
@@ -23484,10 +22946,7 @@ async fn config_edit_refuses_a_file_it_cannot_write() {
         assert!(app.pending.is_none());
         assert!(app.flash.contains("is managed"), "{}", app.flash);
     }
-    let mut permissions = std::fs::metadata(&path).unwrap().permissions();
-    #[allow(clippy::permissions_set_readonly_false)]
-    permissions.set_readonly(false);
-    std::fs::set_permissions(&path, permissions).unwrap();
+    std::fs::set_permissions(&path, original_permissions).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -23686,9 +23145,6 @@ async fn reload_applies_config_changes_live() {
     assert!(!app.flash_err);
     assert!(app.config_warnings.is_empty());
 
-    // Edit the file on disk: `:reload` picks up new aliases, mode, and skin
-    // without a restart. (The skin is the built-in default so the write to
-    // the global palette is value-identical — parallel tests read it.)
     write_config(
         &dir,
         "readonly = true\n[aliases]\nks = \"services\"\n[skin]\nname = \"catppuccin-mocha\"\n",
@@ -23741,8 +23197,6 @@ async fn mouse_scroll_lines_sets_rows_per_wheel_notch() {
     app.handle_mouse(notch).unwrap();
     assert_eq!(app.table_state.selected(), Some(1), "one row per notch");
 
-    // `0` is treated as one row and reported as a config warning; an unset
-    // value restores the default of three and clears the warning.
     write_config(&dir, "mouse_scroll_lines = 0\n");
     app.reload_config();
     assert_eq!(
@@ -23752,8 +23206,6 @@ async fn mouse_scroll_lines_sets_rows_per_wheel_notch() {
     app.handle_mouse(notch).unwrap();
     assert_eq!(app.table_state.selected(), Some(2));
 
-    // Values above the maximum are capped so one wheel event cannot stall
-    // the UI; the list boundary still stops the selection.
     write_config(&dir, "mouse_scroll_lines = 65535\n");
     app.reload_config();
     assert_eq!(
@@ -23799,8 +23251,6 @@ async fn wheel_that_dismisses_a_confirm_does_not_scroll_the_table_beneath() {
         .unwrap();
     assert_eq!(app.mode, Mode::Confirm);
 
-    // With the default of three steps, the first step cancels the confirm and
-    // the remaining two must not move the selection in the table.
     app.handle_mouse(MouseEvent {
         kind: MouseEventKind::ScrollDown,
         column: 0,
@@ -23821,7 +23271,6 @@ async fn failed_reload_keeps_last_known_good_config() {
     app.reload_config();
     assert!(app.readonly);
 
-    // A type error on disk: the running config must stay exactly as it was.
     write_config(&dir, "readonly = \"yes\"\n");
     app.reload_config();
     assert!(app.readonly, "previous readonly kept");
@@ -23831,13 +23280,11 @@ async fn failed_reload_keeps_last_known_good_config() {
     );
     assert!(app.flash_err);
     assert!(app.flash.contains("previous config kept"), "{}", app.flash);
-    // The recorded error names the file, the offending key, and the problem.
     let err = &app.config_warnings[0];
     assert!(err.contains("config.toml"), "{err}");
     assert!(err.contains("readonly"), "{err}");
     assert!(err.contains("expected a boolean"), "{err}");
 
-    // A later good edit recovers without a restart.
     write_config(&dir, "readonly = false\n");
     app.reload_config();
     assert!(!app.readonly);
@@ -23912,21 +23359,17 @@ async fn info_view_reports_version_cluster_and_watch_health() {
     assert!(text.contains("errors:     3"), "{text}");
     assert!(text.contains("reconnects: 2"), "{text}");
     assert!(text.contains("connection refused"), "{text}");
-    // Loaded plugins and views are named, not just counted.
     assert!(text.contains("plugins:    1  (argocd-sync)"), "{text}");
     assert!(text.contains("Logging"), "{text}");
     assert!(text.contains("level: off"), "{text}");
     assert!(text.contains("Directories"), "{text}");
     assert!(text.contains("logs:"), "{text}");
-    // Never leaks credentials — the report is identifiers and counts only.
     assert!(!text.to_lowercase().contains("bearer"), "{text}");
 }
 
 #[tokio::test]
 async fn info_view_redacts_credentials_in_cluster_identity() {
     let (mut app, _rx) = test_app();
-    // A kubeconfig can put basic-auth userinfo in the server URL, and an error
-    // string can echo a request header back at us. Neither reaches the screen.
     app.cluster.cluster_url = "https://admin:hunter2@api.example.com:6443".into();
     app.last_error = Some("401 Unauthorized for authorization: Bearer abc.def.ghi".into());
     app.metrics_error = Some("token=s3cr3t rejected".into());
@@ -24019,7 +23462,6 @@ async fn info_masks_ip_addresses_in_the_report_header_and_status() {
 async fn watch_relist_after_sync_counts_as_a_reconnect() {
     let (mut app, _rx) = test_app();
     let generation = app.generation;
-    // Initial list: reset, rows, sync. Nothing has reconnected yet.
     app.handle_msg(Msg::Reset { generation });
     apply(
         &mut app,
@@ -24033,7 +23475,6 @@ async fn watch_relist_after_sync_counts_as_a_reconnect() {
         info_text(&app)
     );
 
-    // The watcher heals a desync by re-listing: reset again after a sync.
     app.handle_msg(Msg::Reset { generation });
     app.handle_msg(Msg::Synced { generation });
     assert_eq!(app.watch_reconnects, 1);
@@ -24077,7 +23518,6 @@ async fn config_view_lists_sources_active_skin_and_warnings() {
     assert!(text.contains("skin: catppuccin-mocha"), "{text}");
     assert!(text.contains("skin.colors.red"), "{text}");
 
-    // Esc returns to the table, like any doc view.
     app.handle_key(press(KeyCode::Esc)).unwrap();
     assert_eq!(app.mode, Mode::Table);
 
@@ -24132,20 +23572,15 @@ async fn reload_applies_dropin_files_and_config_view_lists_them() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-// ----- provider logs (VictoriaLogs) ------------------------------------
-
 fn install_provider(app: &mut App) {
     let cfg = crate::config::LogProviderConfig {
         kind: "victorialogs".into(),
-        // Unroutable on purpose: the spawned backfill task fails into the
-        // log buffer; these tests only assert on launch-time state.
         url: "http://localhost:1".into(),
         ..Default::default()
     };
     let (provider, warnings) = crate::providers::compile(Some(&cfg));
     assert!(warnings.is_empty(), "{warnings:?}");
-    app.log_provider = provider;
-    app.log_provider_configured = true;
+    app.log_backend = LogBackendState::Stream(Box::new(provider.expect("provider compiled")));
 }
 
 #[tokio::test]
@@ -24188,14 +23623,12 @@ async fn provider_logs_from_pod_row() {
         other => panic!("unexpected source: {other:?}"),
     }
 
-    // Provider lines ride the shared log channel/generation.
     app.handle_msg(Msg::LogLines {
         generation: app.log_gen,
         lines: vec!["hello from vlogs".into()],
     });
     assert_eq!(app.logs.view.lines[0], "hello from vlogs");
 
-    // Esc returns without disturbing the table watch.
     app.handle_key(press(KeyCode::Esc)).unwrap();
     assert_eq!(app.mode, Mode::Table);
 }
@@ -24203,7 +23636,7 @@ async fn provider_logs_from_pod_row() {
 #[tokio::test]
 async fn provider_logs_discover_when_unconfigured() {
     let (mut app, _rx) = test_app();
-    assert!(app.log_provider.is_none());
+    assert!(app.log_provider().is_none());
     app.switch_kind("pods");
     apply(
         &mut app,
@@ -24215,8 +23648,6 @@ async fn provider_logs_discover_when_unconfigured() {
     );
     app.table_state.select(Some(0));
 
-    // No config: the view still opens (with default lookback in the title);
-    // the spawned task autodiscovers before querying.
     app.handle_key(press(KeyCode::Char('L'))).unwrap();
     assert_eq!(app.mode, Mode::Logs);
     assert!(
@@ -24225,7 +23656,6 @@ async fn provider_logs_discover_when_unconfigured() {
         app.logs.view.title
     );
 
-    // A successful discovery is reported back and cached for later presses…
     let cfg = crate::config::LogProviderConfig {
         kind: "victorialogs".into(),
         url: "http://localhost:1".into(),
@@ -24236,10 +23666,8 @@ async fn provider_logs_discover_when_unconfigured() {
         generation: app.generation,
         provider: Box::new(discovered),
     });
-    assert!(app.log_provider.is_some());
+    assert!(app.log_provider().is_some());
 
-    // …but a stale discovery (older view generation, e.g. after a context
-    // switch) is dropped.
     let (mut app2, _rx2) = test_app();
     let cfg2 = crate::config::LogProviderConfig {
         kind: "victorialogs".into(),
@@ -24252,7 +23680,7 @@ async fn provider_logs_discover_when_unconfigured() {
         generation: app2.generation - 1,
         provider: Box::new(stale),
     });
-    assert!(app2.log_provider.is_none());
+    assert!(app2.log_provider().is_none());
 }
 
 #[tokio::test]
@@ -24406,8 +23834,7 @@ fn install_link(app: &mut App, url: &str) {
     };
     let (link, warnings) = crate::providers::compile_link(Some(&cfg));
     assert!(warnings.is_empty(), "{warnings:?}");
-    app.log_link = link;
-    app.log_provider_configured = true;
+    app.log_backend = LogBackendState::Link(link.expect("link compiled"));
 }
 
 #[tokio::test]
@@ -24419,7 +23846,7 @@ async fn provider_logs_do_not_fall_back_to_gke_when_the_config_is_invalid() {
     };
     let (link, warnings) = crate::providers::compile_link(Some(&cfg));
     assert!(link.is_none() && !warnings.is_empty());
-    app.log_provider_configured = true;
+    app.log_backend = LogBackendState::Invalid;
     apply_gke_deployment(&mut app);
     app.handle_key(press(KeyCode::Char('L'))).unwrap();
 
@@ -24564,7 +23991,6 @@ async fn provider_lookback_prompt_changes_period_and_requeries() {
     app.handle_key(press(KeyCode::Char('L'))).unwrap();
     assert!(app.logs.view.title.contains("victorialogs (1h)"));
 
-    // `T` prompts for a period, drawn over the logs view.
     app.handle_key(press(KeyCode::Char('T'))).unwrap();
     assert_eq!(app.mode, Mode::Prompt);
     assert!(app.prompt_over_logs());
@@ -24574,13 +24000,10 @@ async fn provider_lookback_prompt_changes_period_and_requeries() {
         app.prompt_label
     );
 
-    // Esc returns to the logs view, keeping the period.
     app.handle_key(press(KeyCode::Esc)).unwrap();
     assert_eq!(app.mode, Mode::Logs);
     assert!(app.logs.view.title.contains("(1h)"));
 
-    // A valid period retitles, updates the session provider, and re-queries
-    // (new log generation).
     let gen_before = app.log_gen;
     app.handle_key(press(KeyCode::Char('T'))).unwrap();
     app.handle_key(press(KeyCode::Char('4'))).unwrap();
@@ -24592,11 +24015,10 @@ async fn provider_lookback_prompt_changes_period_and_requeries() {
         "{}",
         app.logs.view.title
     );
-    assert_eq!(app.log_provider.as_ref().unwrap().lookback_label, "4h");
+    assert_eq!(app.log_provider().unwrap().lookback_label, "4h");
     assert!(app.log_gen > gen_before, "lookback change must re-stream");
     assert_eq!(app.flash, "lookback: 4h");
 
-    // Compound, decimal and week durations are accepted.
     for typed in ["1h30m", "1.5h", "1w"] {
         app.handle_key(press(KeyCode::Char('T'))).unwrap();
         for c in typed.chars() {
@@ -24604,7 +24026,7 @@ async fn provider_lookback_prompt_changes_period_and_requeries() {
         }
         app.handle_key(press(KeyCode::Enter)).unwrap();
         assert!(!app.flash_err, "{typed}: {}", app.flash);
-        assert_eq!(app.log_provider.as_ref().unwrap().lookback_label, typed);
+        assert_eq!(app.log_provider().unwrap().lookback_label, typed);
     }
     app.handle_key(press(KeyCode::Char('T'))).unwrap();
     for c in "4h".chars() {
@@ -24612,7 +24034,6 @@ async fn provider_lookback_prompt_changes_period_and_requeries() {
     }
     app.handle_key(press(KeyCode::Enter)).unwrap();
 
-    // Garbage is rejected with a warning; nothing changes.
     app.handle_key(press(KeyCode::Char('T'))).unwrap();
     for c in "soon".chars() {
         app.handle_key(press(KeyCode::Char(c))).unwrap();
@@ -24623,7 +24044,6 @@ async fn provider_lookback_prompt_changes_period_and_requeries() {
     assert!(app.flash.contains("lookback"), "{}", app.flash);
     assert!(app.logs.view.title.contains("(4h)"));
 
-    // Later provider launches inherit the changed period.
     app.handle_key(press(KeyCode::Esc)).unwrap();
     app.handle_key(press(KeyCode::Char('L'))).unwrap();
     assert!(
@@ -24643,8 +24063,7 @@ async fn loki_provider_logs_title_lookback_container_and_palette_alias() {
     };
     let (provider, warnings) = crate::providers::compile(Some(&cfg));
     assert!(warnings.is_empty(), "{warnings:?}");
-    app.log_provider = provider;
-    app.log_provider_configured = true;
+    app.log_backend = LogBackendState::Stream(Box::new(provider.expect("provider compiled")));
 
     app.switch_kind("pods");
     apply(
@@ -24657,12 +24076,10 @@ async fn loki_provider_logs_title_lookback_container_and_palette_alias() {
     );
     app.table_state.select(Some(0));
 
-    // `L` opens Loki logs with the loki title.
     app.handle_key(press(KeyCode::Char('L'))).unwrap();
     assert_eq!(app.mode, Mode::Logs);
     assert_eq!(app.logs.view.title, "api-1 — loki (1h)");
 
-    // `T` updates the lookback while keeping the loki suffix.
     app.handle_key(press(KeyCode::Char('T'))).unwrap();
     for c in "2h".chars() {
         app.handle_key(press(KeyCode::Char(c))).unwrap();
@@ -24671,7 +24088,6 @@ async fn loki_provider_logs_title_lookback_container_and_palette_alias() {
     assert_eq!(app.mode, Mode::Logs);
     assert_eq!(app.logs.view.title, "api-1 — loki (2h)");
 
-    // Esc back, enter container picker, press `L` for one container.
     app.handle_key(press(KeyCode::Esc)).unwrap();
     app.handle_key(press(KeyCode::Enter)).unwrap();
     assert_eq!(app.mode, Mode::Containers);
@@ -24679,7 +24095,6 @@ async fn loki_provider_logs_title_lookback_container_and_palette_alias() {
     assert_eq!(app.mode, Mode::Logs);
     assert_eq!(app.logs.view.title, "api-1:app — loki (2h)");
 
-    // Esc back to table and open via `:loki` palette command.
     app.handle_key(press(KeyCode::Esc)).unwrap();
     app.handle_key(press(KeyCode::Esc)).unwrap();
     assert_eq!(app.mode, Mode::Table);
@@ -24931,26 +24346,22 @@ async fn logs_time_anchors_restream_kubelet_logs() {
         all_containers: false,
     });
 
-    // No anchor: the config decides (default = tail, no since).
     assert_eq!(app.log_tail_and_since(), (app.logs_cfg.tail, None));
 
-    // `2` anchors to the last 5m and re-streams (generation bumps).
     let gen_before = app.log_gen;
     app.handle_key(press(KeyCode::Char('2'))).unwrap();
-    assert_eq!(app.logs.since_anchor, Some(300));
+    assert_eq!(app.logs.since_anchor, Some(LogLookback::Since(300)));
     assert_eq!(app.logs.anchor_label().as_deref(), Some("5m"));
     assert_eq!(app.log_tail_and_since().1, Some(300));
     assert!(app.log_gen > gen_before, "anchor must restart the stream");
     assert!(app.flash.contains("5m"), "{}", app.flash);
 
-    // `0` forces the plain tail, even over a configured `since`.
     app.logs_cfg.since = Some("4h".into());
     app.handle_key(press(KeyCode::Char('0'))).unwrap();
-    assert_eq!(app.logs.since_anchor, Some(0));
+    assert_eq!(app.logs.since_anchor, Some(LogLookback::Tail));
     assert_eq!(app.log_tail_and_since(), (app.logs_cfg.tail, None));
     assert_eq!(app.logs.anchor_label().as_deref(), Some("tail"));
 
-    // Without an anchor the configured `since` applies again.
     app.logs.since_anchor = None;
     assert_eq!(app.log_tail_and_since().1, Some(4 * 3600));
 }
@@ -24967,7 +24378,6 @@ async fn logs_time_anchors_set_provider_lookback() {
     });
     app.logs.view.title = "ns/default — victorialogs (1h)".into();
 
-    // `3` maps to the 15m window on the provider, not the kubelet anchor.
     app.handle_key(press(KeyCode::Char('3'))).unwrap();
     assert_eq!(app.provider_lookback_label(), "15m");
     assert!(
@@ -24977,7 +24387,6 @@ async fn logs_time_anchors_set_provider_lookback() {
     );
     assert_eq!(app.logs.since_anchor, None);
 
-    // `0` resets to the default lookback window.
     app.handle_key(press(KeyCode::Char('0'))).unwrap();
     assert_eq!(
         app.provider_lookback_label(),
@@ -24985,14 +24394,11 @@ async fn logs_time_anchors_set_provider_lookback() {
     );
 }
 
-// ----- view cache (instant redisplay on navigation) -------------------------
-
 fn pod(name: &str) -> serde_json::Value {
     json!({"apiVersion": "v1", "kind": "Pod",
            "metadata": {"name": name, "namespace": "default"}})
 }
 
-/// Drive the current view through a full initial sync with the given pods.
 fn sync_view(app: &mut App, names: &[&str]) {
     app.handle_msg(Msg::Reset {
         generation: app.generation,
@@ -25033,10 +24439,8 @@ async fn relist_over_cached_rows_swaps_atomically_on_sync() {
     app.switch_kind("pods");
     sync_view(&mut app, &["a"]);
     app.switch_kind("deployments");
-    app.switch_kind("pods"); // seeded with cached "a"
+    app.switch_kind("pods");
 
-    // The fresh watch relists: the stale row stays visible while the new
-    // set streams in, then the sync swaps it in wholesale.
     app.handle_msg(Msg::Reset {
         generation: app.generation,
     });
@@ -25172,7 +24576,7 @@ async fn unsynced_view_is_not_cached() {
     app.handle_msg(Msg::Reset {
         generation: app.generation,
     });
-    apply(&mut app, pod("a")); // partial list, never synced
+    apply(&mut app, pod("a"));
 
     app.switch_kind("deployments");
     app.switch_kind("pods");
@@ -25202,7 +24606,6 @@ async fn context_switch_drops_cached_views() {
 #[tokio::test]
 async fn view_cache_evicts_least_recently_used() {
     let (mut app, _rx) = test_app();
-    // Fill the cache beyond its cap with distinct (kind, namespace) views.
     app.switch_kind("pods");
     sync_view(&mut app, &["a"]);
     for i in 0..VIEW_CACHE_MAX {
@@ -25215,21 +24618,14 @@ async fn view_cache_evicts_least_recently_used() {
         0,
         "the oldest snapshot is evicted once the cache is full"
     );
-    // The most recent one is still cached.
     sync_view(&mut app, &["y"]);
     app.switch_kind_ns("pods", Some(&format!("ns{}", VIEW_CACHE_MAX - 1)));
     assert_eq!(app.store.len(), 1);
 }
 
-/// A view-count cap is not a memory cap: two 2,000-pod views cost twice one.
-/// The object bound is what keeps a big cluster's cache from multiplying, so
-/// a large view must evict earlier than `VIEW_CACHE_MAX` would.
 #[tokio::test]
 async fn view_cache_evicts_on_total_objects_not_just_view_count() {
     let (mut app, _rx) = test_app();
-    // Two views, each holding more than half the object budget, so the second
-    // one alone pushes the total over and evicts the first — well before the
-    // view-count cap of VIEW_CACHE_MAX would.
     let big: Vec<String> = (0..(VIEW_CACHE_MAX_OBJECTS * 2 / 3))
         .map(|i| format!("p{i}"))
         .collect();
@@ -25240,8 +24636,6 @@ async fn view_cache_evicts_on_total_objects_not_just_view_count() {
     app.switch_kind_ns("pods", Some("second"));
     sync_view(&mut app, &big);
 
-    // Returning to the first view finds nothing: its snapshot was evicted to
-    // stay under the object budget, even though only two views were cached.
     app.switch_kind_ns("pods", Some("first"));
     assert_eq!(
         app.store.len(),
@@ -25251,8 +24645,6 @@ async fn view_cache_evicts_on_total_objects_not_just_view_count() {
     );
 }
 
-/// The entry you just left is the one the cache exists for, so it survives
-/// even when it alone busts the object budget.
 #[tokio::test]
 async fn view_cache_keeps_the_most_recent_snapshot_however_large() {
     let (mut app, _rx) = test_app();
@@ -25273,8 +24665,6 @@ async fn view_cache_keeps_the_most_recent_snapshot_however_large() {
     );
 }
 
-/// `match_lines` is memoized because `doc_title` calls it every frame. The
-/// cache keys on `(filter, revision, line count)`; these pin each dimension.
 #[tokio::test]
 async fn doc_search_cache_follows_the_filter() {
     let mut doc = Scrollable::doc(
@@ -25284,7 +24674,6 @@ async fn doc_search_cache_follows_the_filter() {
 
     doc.filter = "alpha".into();
     assert_eq!(doc.match_lines(), vec![0, 2]);
-    // Second call must come from the cache and still be right.
     assert_eq!(doc.match_lines(), vec![0, 2]);
 
     doc.filter = "beta".into();
@@ -25298,9 +24687,6 @@ async fn doc_search_cache_follows_the_filter() {
     assert!(doc.match_lines().is_empty());
 }
 
-/// The hazard the `revision` counter exists for: a refreshed events list can
-/// replace the document with one of *identical* line count while a search is
-/// active, which a `(filter, line count)` key alone would not notice.
 #[tokio::test]
 async fn doc_search_cache_survives_a_same_length_document_swap() {
     let mut doc = Scrollable::doc("t".into(), vec!["hit".into(), "miss".into()]);
@@ -25315,8 +24701,6 @@ async fn doc_search_cache_survives_a_same_length_document_swap() {
     );
 }
 
-/// Document search is a plain substring, not the log view's grammar: `!` and
-/// `/re/` are literal characters here and must not invert or compile.
 #[tokio::test]
 async fn doc_search_is_a_plain_substring_not_the_log_filter_grammar() {
     let mut doc = Scrollable::doc(
@@ -25339,7 +24723,6 @@ async fn doc_search_is_a_plain_substring_not_the_log_filter_grammar() {
     assert_eq!(doc.match_lines(), vec![2], "`/re/` must be literal");
 }
 
-/// Search is case-insensitive and must stay exact across multi-byte lines.
 #[tokio::test]
 async fn doc_search_is_case_insensitive_and_multibyte_safe() {
     let mut doc = Scrollable::doc(
@@ -25354,14 +24737,10 @@ async fn doc_search_is_case_insensitive_and_multibyte_safe() {
     assert_eq!(doc.match_lines(), vec![0, 1]);
 }
 
-// ---- log view index (2.3) -------------------------------------------------
-//
-// The index is maintained incrementally across frames, so the property that
-// matters is that it never diverges from a from-scratch computation, through
-// appends, filter changes, wrap toggles, trims and clears.
-
-/// Recompute shown-line indices and total display rows the naive way.
-fn naive_log_index(logs: &LogsView, wrap_width: usize) -> (Vec<u32>, usize) {
+fn naive_log_index(
+    logs: &LogsView,
+    wrap_width: Option<std::num::NonZeroUsize>,
+) -> (Vec<u32>, usize) {
     let shown: Vec<u32> = logs
         .view
         .lines
@@ -25370,18 +24749,21 @@ fn naive_log_index(logs: &LogsView, wrap_width: usize) -> (Vec<u32>, usize) {
         .filter(|(i, l)| logs.matches(l, logs.line_meta.get(*i)))
         .map(|(i, _)| i as u32)
         .collect();
-    let total = if wrap_width > 0 {
-        shown
+    let total = match wrap_width {
+        Some(w) => shown
             .iter()
-            .map(|&i| crate::ui::wrapped_height(&logs.view.lines[i as usize], wrap_width))
-            .sum()
-    } else {
-        shown.len()
+            .map(|&i| crate::ui::wrapped_height(&logs.view.lines[i as usize], w.get()))
+            .sum(),
+        None => shown.len(),
     };
     (shown, total)
 }
 
-fn assert_index_matches_naive(logs: &mut LogsView, wrap_width: usize, what: &str) {
+fn assert_index_matches_naive(
+    logs: &mut LogsView,
+    wrap_width: Option<std::num::NonZeroUsize>,
+    what: &str,
+) {
     let (want_shown, want_total) = naive_log_index(logs, wrap_width);
     let idx = logs.refresh_index(wrap_width);
     let got: Vec<u32> = (0..idx.shown_len())
@@ -25394,8 +24776,6 @@ fn assert_index_matches_naive(logs: &mut LogsView, wrap_width: usize, what: &str
         "total rows diverged after {what}"
     );
 
-    // Row arithmetic must be self-consistent: starts ascend, and each line's
-    // start plus its height is the next line's start.
     let mut expect_start = 0usize;
     for i in 0..idx.shown_len() {
         assert_eq!(
@@ -25403,7 +24783,6 @@ fn assert_index_matches_naive(logs: &mut LogsView, wrap_width: usize, what: &str
             expect_start,
             "start_row({i}) after {what}"
         );
-        // The first line reaching this row must be this one.
         assert_eq!(
             idx.first_at_row(expect_start),
             i,
@@ -25417,7 +24796,7 @@ fn assert_index_matches_naive(logs: &mut LogsView, wrap_width: usize, what: &str
 #[tokio::test]
 async fn log_index_tracks_appends_incrementally() {
     let mut logs = LogsView::default();
-    for w in [0usize, 20] {
+    for w in [None, std::num::NonZeroUsize::new(20)] {
         logs.view.clear_lines();
         logs.set_filter(String::new());
         assert_index_matches_naive(&mut logs, w, "empty buffer");
@@ -25438,21 +24817,20 @@ async fn log_index_rebuilds_on_filter_and_wrap_changes() {
         .lines
         .extend((0..60).map(|i| format!("line {i} {}", if i % 3 == 0 { "keep" } else { "drop" })));
 
-    assert_index_matches_naive(&mut logs, 0, "no filter");
+    assert_index_matches_naive(&mut logs, None, "no filter");
 
     logs.set_filter("keep".into());
-    assert_index_matches_naive(&mut logs, 0, "filter applied");
+    assert_index_matches_naive(&mut logs, None, "filter applied");
 
-    // Wrap on, at a width that forces multi-row lines.
-    assert_index_matches_naive(&mut logs, 8, "wrap on");
-    // ...and back off.
-    assert_index_matches_naive(&mut logs, 0, "wrap off");
+    let w8 = std::num::NonZeroUsize::new(8);
+    assert_index_matches_naive(&mut logs, w8, "wrap on");
+    assert_index_matches_naive(&mut logs, None, "wrap off");
 
     logs.set_filter("drop".into());
-    assert_index_matches_naive(&mut logs, 8, "filter changed while wrapped");
+    assert_index_matches_naive(&mut logs, w8, "filter changed while wrapped");
 
     logs.set_filter(String::new());
-    assert_index_matches_naive(&mut logs, 8, "filter cleared");
+    assert_index_matches_naive(&mut logs, w8, "filter cleared");
 }
 
 #[tokio::test]
@@ -25462,20 +24840,19 @@ async fn log_index_rebuilds_when_the_buffer_is_trimmed_or_cleared() {
         .lines
         .extend((0..50).map(|i| format!("line {i} with enough text to wrap somewhere")));
     logs.set_filter("line".into());
-    assert_index_matches_naive(&mut logs, 12, "initial");
+    let w12 = std::num::NonZeroUsize::new(12);
+    assert_index_matches_naive(&mut logs, w12, "initial");
 
-    // Trimming the front shifts every index — the index must not reuse stale
-    // positions.
     logs.view.drain_front(20);
-    assert_index_matches_naive(&mut logs, 12, "drain_front");
+    assert_index_matches_naive(&mut logs, w12, "drain_front");
 
     logs.view
         .lines
         .extend((0..10).map(|i| format!("post-trim {i}")));
-    assert_index_matches_naive(&mut logs, 12, "append after trim");
+    assert_index_matches_naive(&mut logs, w12, "append after trim");
 
     logs.view.clear_lines();
-    assert_index_matches_naive(&mut logs, 12, "clear");
+    assert_index_matches_naive(&mut logs, w12, "clear");
     assert_eq!(logs.index().total_rows(), 0);
 }
 
@@ -25488,7 +24865,8 @@ async fn launching_logs_invalidates_the_previous_buffers_index() {
         .view
         .lines
         .extend((0..30).map(|i| format!("old line {i} xxxxxxxxxxxxxxxx")));
-    app.logs.refresh_index(10);
+    let w10 = std::num::NonZeroUsize::new(10);
+    app.logs.refresh_index(w10);
 
     app.launch_logs(
         LogSource::Pod {
@@ -25503,23 +24881,21 @@ async fn launching_logs_invalidates_the_previous_buffers_index() {
     );
     app.logs.view.lines.extend((0..40).map(|i| format!("n{i}")));
 
-    let want = naive_log_index(&app.logs, 10).1;
-    assert_eq!(app.logs.refresh_index(10).total_rows(), want);
+    let want = naive_log_index(&app.logs, w10).1;
+    assert_eq!(app.logs.refresh_index(w10).total_rows(), want);
 }
 
 #[tokio::test]
 async fn log_index_first_at_row_finds_the_line_covering_a_row() {
     let mut logs = LogsView::default();
-    // Deterministic heights: at width 10, a 25-char line is 3 rows.
     logs.view
         .lines
         .extend((0..6).map(|i| format!("{i}bcdefghijklmnopqrstuvwx")));
-    let idx = logs.refresh_index(10);
+    let idx = logs.refresh_index(std::num::NonZeroUsize::new(10));
     assert_eq!(idx.shown_len(), 6);
     let h0 = idx.height_at(0);
     assert!(h0 > 1, "test needs wrapped lines, got height {h0}");
 
-    // Every row in a line's span must map back to that line.
     for i in 0..idx.shown_len() {
         let start = idx.start_row(i);
         for r in start..start + idx.height_at(i) {
@@ -25528,11 +24904,6 @@ async fn log_index_first_at_row_finds_the_line_covering_a_row() {
     }
 }
 
-// ---- fuzzy prefilter soundness (3.1) --------------------------------------
-
-/// The mask prefilter must only ever produce false *positives*. If a pattern
-/// really is a subsequence of a haystack, the mask test must let it through —
-/// otherwise rows silently vanish from a filtered list.
 #[test]
 fn subseq_mask_never_rejects_a_real_subsequence() {
     let cases = [
@@ -25544,6 +24915,7 @@ fn subseq_mask_never_rejects_a_real_subsequence() {
         ("CrashLoopBackOff", "clbo"),
         ("日本語 temp", "temp"),
         ("日本語 temp", "日本"),
+        ("bë", "e"),
         ("a", "a"),
         ("abc", ""),
     ];
@@ -25558,9 +24930,6 @@ fn subseq_mask_never_rejects_a_real_subsequence() {
     }
 }
 
-/// End-to-end: the filtered row set must equal what an unfiltered fuzzy match
-/// over the same cells would produce. Guards the prefilter *and* the
-/// cache-through path together.
 #[tokio::test]
 async fn filtering_matches_a_naive_fuzzy_pass() {
     for pat in ["web", "kube", "zzz", "run", "10.", "WEB", "nginx"] {
@@ -25597,7 +24966,6 @@ async fn filtering_matches_a_naive_fuzzy_pass() {
             generation: app.generation,
         });
 
-        // Naive expectation: name haystack, else any rendered cell.
         let matcher = crate::fuzzy::Fuzzy::new();
         let spec = crate::columns::build_spec("", "pods", None, None, false);
         let mut want: Vec<String> = Vec::new();
@@ -25628,7 +24996,6 @@ async fn filtering_matches_a_naive_fuzzy_pass() {
     }
 }
 
-// Plugin packages exercise the same palette/key path as installed adapters.
 fn plugin_command(app: &mut App, command: &str) {
     app.handle_key(press(KeyCode::Char(':'))).unwrap();
     for c in command.chars() {
@@ -25685,10 +25052,6 @@ async fn plugin_result(rx: &mut Receiver<Msg>) -> Msg {
     .expect("plugin did not finish")
 }
 
-/// The action journal is the only thing the structured log records for a
-/// plugin run, so what it holds is exactly what can reach the log file. A
-/// plugin input is arbitrary user text — an API token, a password — and must
-/// never be part of it.
 #[tokio::test]
 async fn plugin_secret_inputs_never_reach_the_journal_or_diagnostics() {
     let (mut app, _rx) = app_with_pod();
@@ -25707,7 +25070,6 @@ async fn plugin_secret_inputs_never_reach_the_journal_or_diagnostics() {
     let Some(Suspend::Shell(argv)) = app.pending.take() else {
         panic!("plugin not invoked");
     };
-    // The value reaches the subprocess, and nowhere else.
     assert_eq!(argv, ["echo", "hunter2-s3cr3t"]);
 
     let journal = app.journal.lines().join("\n");
@@ -26026,7 +25388,6 @@ confirm = true
         panic!("missing status output")
     };
     assert!(lines.join("\n").contains("\"detail\":\"true\""));
-    // Finish the captured run before invoking another command.
     app.plugin_task = None;
     plugin_command(&mut app, "example-renew");
     assert!(app.plugin_task.is_none());
@@ -26133,7 +25494,6 @@ async fn plugin_package_reload_loads_valid_packages_and_isolates_invalid_ones() 
     let (mut app, mut rx) = test_app();
     app.config = crate::config::ConfigLoader::from_dir(Some(dir.clone()));
     plugin_command(&mut app, "reload");
-    // Bundled packages are always present; this counts the configured ones.
     assert_eq!(app.plugins.iter().filter(|p| !p.bundled).count(), 1);
     assert!(app.config_warnings.iter().any(|w| w.contains("broken")));
     plugin_command(&mut app, "example-plugin");
@@ -26168,8 +25528,6 @@ async fn reload_loads_a_managed_install_and_keeps_the_first_of_two_palette_comma
         mutating = false
     "#;
     std::fs::write(managed.join("plugin.toml"), manifest).unwrap();
-    // The installation record sits beside the manifest; the loader must read
-    // the package exactly as it reads a manually placed one.
     std::fs::write(
         managed.join(".sofka-install.json"),
         serde_json::json!({
@@ -26198,8 +25556,6 @@ async fn reload_loads_a_managed_install_and_keeps_the_first_of_two_palette_comma
             .any(|s| s.contains("schema_version"))
     );
 
-    // A second package claiming the same palette command does not replace the
-    // first: the directory read first wins and the collision is reported.
     let manual = dir.join("plugins/aaa-manual");
     std::fs::create_dir_all(&manual).unwrap();
     std::fs::write(
@@ -26222,7 +25578,6 @@ async fn reload_loads_a_managed_install_and_keeps_the_first_of_two_palette_comma
             .any(|w| w.contains("duplicate plugin name/command"))
     );
 
-    // Removing the package deactivates it on the next reload.
     std::fs::remove_dir_all(&manual).unwrap();
     std::fs::remove_dir_all(&managed).unwrap();
     plugin_command(&mut app, "reload");
@@ -26237,10 +25592,6 @@ async fn reload_keeps_a_package_published_for_a_target_this_build_does_not_know(
     let _ = std::fs::remove_dir_all(&dir);
     let package = dir.join("plugins/resource-summary");
     std::fs::create_dir_all(&package).unwrap();
-    // `platforms` says what the package publishes artifacts for. A triple this
-    // build has never heard of used to fail validation and drop the package at
-    // load, which would unload a working plugin the day the catalog adds a
-    // target — on a machine the package still supports.
     std::fs::write(
         package.join("plugin.toml"),
         r#"
@@ -26279,7 +25630,6 @@ async fn reload_keeps_a_package_published_for_a_target_this_build_does_not_know(
             .any(|s| s.contains("schema_version"))
     );
 
-    // A malformed entry is still refused, so the package stops loading.
     std::fs::write(
         package.join("plugin.toml"),
         std::fs::read_to_string(package.join("plugin.toml"))
@@ -26685,7 +26035,6 @@ async fn ctrl_z_filters_workload_faults() {
     );
     apply(&mut app, cronjob("suspended", true, json!({})));
     assert_eq!(row_names(&app), ["last-failed", "suspended"]);
-    // The rows the filter keeps carry the status that tints them.
     let status = app.spec.header_index("STATUS").unwrap();
     for (row, expected) in app.rows().iter().zip(["Failed", "Suspended"]) {
         let (cells, status_idx) = app.spec.cells(row, crate::columns::now_secs());
@@ -27229,8 +26578,6 @@ async fn faults_watch_changes_preserve_pod_identity_or_clear_selection() {
     assert_eq!(app.table_state.selected(), None);
 }
 
-// ----- PVC explore -------------------------------------------------------
-
 fn fail_pvc_tools(app: &mut App, error: &str) {
     app.handle_msg(Msg::PvcListing {
         generation: app.generation,
@@ -27489,7 +26836,7 @@ async fn pvc_helper_rechecks_access_after_confirmation_and_cleans_up() {
         resolve_pvc(
             &mut app,
             Ok(Some(crate::pvcexplore::Mount {
-                sub_path: Some("tenant".into()),
+                sub_path: crate::pvcexplore::SubPath::Fixed("tenant".into()),
                 read_only: true,
                 ..pvc_mount()
             })),
@@ -27559,8 +26906,6 @@ async fn pvc_helper_rechecks_access_after_confirmation_and_cleans_up() {
     }
 }
 
-/// A PVC view with one bound claim selected. PVCs aren't in `Cluster::fake`'s
-/// standing registry, so the fixture declares the kind itself.
 fn app_with_pvc(phase: &str) -> (App, Receiver<Msg>) {
     let (mut app, rx) = test_app();
     // Keep a colon-free default local_path so Windows drive letters (`C:\...`)
@@ -27584,7 +26929,7 @@ fn pvc_mount() -> crate::pvcexplore::Mount {
         pod: "api-0".into(),
         container: "app".into(),
         path: "/srv".into(),
-        sub_path: Some(String::new()),
+        sub_path: crate::pvcexplore::SubPath::WholeVolume,
         read_only: false,
         helper: false,
     }
@@ -27598,14 +26943,11 @@ fn pvc_entry(
     crate::pvcexplore::Entry {
         name: name.into(),
         kind,
-        // Like both listings: a directory's own inode size is not its tree's,
-        // so neither parser reports one.
         size: (kind != crate::pvcexplore::EntryKind::Dir).then_some(size),
         link_target: String::new(),
     }
 }
 
-/// Hand the browser the target its resolve task would have produced.
 fn resolve_pvc(app: &mut App, result: Result<Option<crate::pvcexplore::Mount>, String>) {
     let claim = current_claim(app);
     app.handle_msg(Msg::PvcTarget {
@@ -27641,14 +26983,12 @@ fn list_pvc(app: &mut App, path: &str, entries: Vec<crate::pvcexplore::Entry>) {
 async fn pvc_browser_opens_once_a_mounting_pod_resolves() {
     let (mut app, _rx) = app_with_pvc("Bound");
     app.handle_key(press(KeyCode::Char('x'))).unwrap();
-    // Nothing is on screen until we know which pod can serve the volume.
     assert_eq!(app.mode, Mode::Table);
     assert!(app.flash.contains("finding a pod"), "{}", app.flash);
 
     resolve_pvc(&mut app, Ok(Some(pvc_mount())));
     assert_eq!(app.mode, Mode::PvcExplore);
     assert!(app.pvc.active);
-    // The remote pane starts at the mount point, not at "/".
     assert_eq!(app.pvc.remote_path, "/srv");
     assert_eq!(app.pvc.focus, Pane::Remote);
 }
@@ -27674,7 +27014,6 @@ async fn pvc_listing_fills_the_remote_pane_and_enter_descends() {
     assert_eq!(app.pvc.remote_path, "/srv/logs");
     assert!(app.pvc.loading);
 
-    // A file is not a directory: enter does nothing rather than erroring.
     list_pvc(
         &mut app,
         "/srv/logs",
@@ -27710,7 +27049,7 @@ async fn a_listing_for_a_directory_already_left_is_dropped() {
     app.handle_key(press(KeyCode::Char('x'))).unwrap();
     resolve_pvc(&mut app, Ok(Some(pvc_mount())));
     list_pvc(&mut app, "/srv", vec![pvc_entry("logs", EntryKind::Dir, 0)]);
-    app.handle_key(press(KeyCode::Enter)).unwrap(); // bumps the run counter
+    app.handle_key(press(KeyCode::Enter)).unwrap();
 
     let stale = app.pvc.run - 1;
     app.handle_msg(Msg::PvcListing {
@@ -27738,7 +27077,6 @@ async fn tab_switches_panes_and_copy_follows_the_focus() {
         vec![pvc_entry("a.txt", EntryKind::File, 12)],
     );
 
-    // Focus starts on the volume, so `c` copies out of it.
     app.handle_key(press(KeyCode::Char('c'))).unwrap();
     assert!(app.flash.contains("api-0:/srv/a.txt"), "{}", app.flash);
 
@@ -27780,8 +27118,6 @@ async fn a_copy_fills_a_bar_where_the_size_was_and_takes_it_away_after() {
 
     app.handle_key(press(KeyCode::Char('c'))).unwrap();
     let claim = app.transfers[0].claim;
-    // Nothing is drawn before a total lands: a bar against a total nobody
-    // knows would be an animation, not a report.
     assert!(app.pane_transfers(Pane::Remote, "/srv").is_empty());
 
     app.handle_msg(Msg::TransferProgress {
@@ -27795,9 +27131,7 @@ async fn a_copy_fills_a_bar_where_the_size_was_and_takes_it_away_after() {
         vec![("big.tar", 2_500, 5_000)]
     );
     assert!(app.flash.contains("(50%)…"), "{}", app.flash);
-    // The row it came from, not the pane it is going into.
     assert!(app.pane_transfers(Pane::Local, "/srv").is_empty());
-    // And not a same-named row in a directory the browser has moved to.
     assert!(app.pane_transfers(Pane::Remote, "/srv/logs").is_empty());
 
     app.handle_msg(Msg::TransferDone {
@@ -27815,9 +27149,6 @@ async fn a_copy_of_a_folder_measures_the_whole_tree() {
     let (mut app, _rx) = app_with_pvc("Bound");
     app.handle_key(press(KeyCode::Char('x'))).unwrap();
     resolve_pvc(&mut app, Ok(Some(pvc_mount())));
-    // A directory has no size in a listing — `ls -l` reports the directory
-    // entry, not what is under it — so the total is `du`'s, and the bar is
-    // the sum rather than one file at a time.
     list_pvc(
         &mut app,
         "/srv",
@@ -27826,9 +27157,6 @@ async fn a_copy_of_a_folder_measures_the_whole_tree() {
     app.handle_key(press(KeyCode::Char('c'))).unwrap();
     let claim = app.transfers[0].claim;
 
-    // A directory's total can only come from `du`, so it arrives with the
-    // first sample rather than from the listing — and it is the whole tree,
-    // not the 4 KiB the directory entry itself measures.
     app.handle_msg(Msg::TransferProgress {
         generation: app.generation,
         claim,
@@ -27875,10 +27203,6 @@ async fn an_upload_puts_its_bar_on_the_local_row_it_came_from() {
 
 #[tokio::test]
 async fn a_transfer_with_no_row_still_reports_that_it_is_moving() {
-    // `t` on a pod takes typed paths, so there is no row to draw on — and a
-    // copy with no measurable total has no share of it to report either. The
-    // bytes that have landed are still the difference between a slow copy
-    // and a stalled one.
     let (mut app, _rx) = test_app();
     app.switch_kind("pods");
     apply(
@@ -27918,8 +27242,6 @@ async fn a_copy_that_outlived_its_generation_still_frees_its_row() {
     app.handle_key(press(KeyCode::Char('c'))).unwrap();
     let claim = app.transfers[0].claim;
 
-    // A context switch, a dashboard, a restarted watch: the result is
-    // discarded, but the row it registered is not somebody else's to keep.
     app.handle_msg(Msg::TransferDone {
         generation: app.generation - 1,
         claim,
@@ -27931,15 +27253,11 @@ async fn a_copy_that_outlived_its_generation_still_frees_its_row() {
 
 #[tokio::test]
 async fn the_watcher_exec_asks_for_stdin_and_the_listing_does_not() {
-    // Load-bearing, not cosmetic: the watcher's loop in the container ends
-    // when its stdin closes, and with no stdin stream it would be killed
-    // before its first sample. The listing has nothing to wait for.
     let (app, _rx) = test_app();
     let watch = app.exec_prefix("default", "p", Some("c"), true);
     assert_eq!(&watch[..5], ["kubectl", "--context", "test", "exec", "-i"]);
     let once = app.exec_prefix("default", "p", Some("c"), false);
     assert!(!once.contains(&"-i".to_string()), "{once:?}");
-    // Both still address the same container and end ready for a script.
     for argv in [&watch, &once] {
         let c = argv.iter().position(|a| a == "-c").unwrap();
         assert_eq!(argv[c + 1], "c");
@@ -27968,9 +27286,6 @@ async fn a_bar_belongs_to_the_cluster_its_copy_started_in() {
     });
     assert_eq!(app.pane_transfers(Pane::Remote, "/srv").len(), 1);
 
-    // A context switch bumps the generation. The copy keeps running — nothing
-    // can stop it — but another cluster's claim that happens to mount at
-    // /srv and hold a big.tar is not the row it was drawn on.
     app.generation += 1;
     assert!(
         app.pane_transfers(Pane::Remote, "/srv").is_empty(),
@@ -27992,12 +27307,6 @@ async fn a_borrowed_status_is_not_wiped_by_the_next_progress_sample() {
     app.handle_key(press(KeyCode::Char('c'))).unwrap();
     let claim = app.transfers[0].claim;
 
-    // Something else borrows the bar mid-copy — a watch note, a failed state
-    // write, a notification. It keeps this copy's claim, so the copy still
-    // reports when it lands, but four samples a second must not wipe a
-    // message the user has had a quarter of a second to read.
-    // A sample first, so the claim is mid-flight when the borrow lands —
-    // the order a real copy sees.
     app.handle_msg(Msg::TransferProgress {
         generation: app.generation,
         claim,
@@ -28013,13 +27322,11 @@ async fn a_borrowed_status_is_not_wiped_by_the_next_progress_sample() {
         total: Some(5_000),
     });
     assert_eq!(app.flash, "session state was not saved");
-    // The bar still moved; only the text was left alone.
     assert_eq!(
         app.pane_transfers(Pane::Remote, "/srv"),
         vec![("big.tar", 2_500, 5_000)]
     );
 
-    // Once the borrowed message has had its time, the copy has the bar back.
     app.flash_since = std::time::Instant::now() - std::time::Duration::from_secs(9);
     app.expire_flash();
     app.handle_msg(Msg::TransferProgress {
@@ -28045,9 +27352,6 @@ async fn the_percentage_keeps_up_with_the_copy() {
     app.handle_key(press(KeyCode::Char('c'))).unwrap();
     let claim = app.transfers[0].claim;
 
-    // Sample after sample, not just the first: the refresh only writes the
-    // bar while the text on it is still this copy's own, so a copy that
-    // forgot what it had written would freeze at its first percentage.
     for (done, want) in [(1_000, "(25%)…"), (3_200, "(80%)…"), (4_000, "(100%)…")] {
         app.handle_msg(Msg::TransferProgress {
             generation: app.generation,
@@ -28079,41 +27383,35 @@ async fn a_transfer_job_carries_the_direction_into_every_part_of_itself() {
             "ns".into(),
             "api-0".into(),
             Some("app".into()),
-            false,
+            TransferDirection::Download,
             "/srv/big.tar".into(),
             "/tmp/big.tar".into(),
         )
         .unwrap();
-    // Downloads read the volume once; nothing waits on their stdin.
     assert!(!down.exec.contains(&"-i".to_string()), "{:?}", down.exec);
     assert_eq!(down.cp[down.cp.len() - 2], "api-0:/srv/big.tar");
     assert_eq!(down.cp[down.cp.len() - 1], "/tmp/big.tar");
-    // The listing already knew this file's size, so no `du` need run.
     assert_eq!(down.known, Some(5_000));
     assert_eq!(down.generation, app.generation);
 
-    // A directory has no size in a listing, so its total can only come from
-    // `du` — the job says so by carrying none.
     let dir = app
         .begin_transfer(
             "ns".into(),
             "api-0".into(),
             Some("app".into()),
-            false,
+            TransferDirection::Download,
             "/srv/cache".into(),
             "/tmp/cache".into(),
         )
         .unwrap();
     assert_eq!(dir.known, None);
 
-    // An upload from somewhere other than the local pane gets no row, the
-    // same way: `t` takes typed paths too.
     let stray = app
         .begin_transfer(
             "ns".into(),
             "api-0".into(),
             Some("app".into()),
-            true,
+            TransferDirection::Upload,
             "/somewhere/else/notes.txt".into(),
             "/srv/notes.txt".into(),
         )
@@ -28121,15 +27419,12 @@ async fn a_transfer_job_carries_the_direction_into_every_part_of_itself() {
     assert_eq!(stray.known, None);
     assert_eq!(app.transfers.last().and_then(|t| t.anchor.clone()), None);
 
-    // A path the browser is not showing gets no row: `t` transfers any path
-    // the user types, and a bar on the row that happens to share its name
-    // would point at the wrong file.
     let elsewhere = app
         .begin_transfer(
             "ns".into(),
             "api-0".into(),
             Some("app".into()),
-            false,
+            TransferDirection::Download,
             "/elsewhere/big.tar".into(),
             "/tmp/big.tar".into(),
         )
@@ -28149,15 +27444,12 @@ async fn a_transfer_job_carries_the_direction_into_every_part_of_itself() {
             "ns".into(),
             "api-0".into(),
             Some("app".into()),
-            true,
+            TransferDirection::Upload,
             "/tmp/notes.txt".into(),
             "/srv/notes.txt".into(),
         )
         .unwrap();
-    // The upload's watcher lives until its stdin closes, so it must have one.
     assert!(up.exec.contains(&"-i".to_string()), "{:?}", up.exec);
-    // And its size comes from a `stat` in the task, not from the local
-    // listing: that listing is a snapshot, and the file is on this disk.
     assert_eq!(up.known, None);
     assert_eq!(up.cp[up.cp.len() - 2], "/tmp/notes.txt");
     assert_eq!(up.cp[up.cp.len() - 1], "api-0:/srv/notes.txt");
@@ -28197,7 +27489,6 @@ async fn two_copies_at_once_draw_two_bars_and_leave_together() {
     assert!(bars.contains(&("one.tar", 500, 1_000)), "{bars:?}");
     assert!(bars.contains(&("two.tar", 1_500, 2_000)), "{bars:?}");
 
-    // Each leaves on its own result, and the other stays.
     app.handle_msg(Msg::TransferDone {
         generation: app.generation,
         claim: first,
@@ -28229,14 +27520,9 @@ async fn a_copy_whose_task_never_reported_does_not_keep_its_row_forever() {
     app.handle_key(press(KeyCode::Char('c'))).unwrap();
     assert_eq!(app.transfers.len(), 1);
 
-    // Its task died without a result — a panic, a runtime shutdown — so
-    // nothing will ever end it. The next copy in a new generation clears it:
-    // nothing that old can be drawn any more.
     app.generation += 1;
     app.handle_key(press(KeyCode::Char('c'))).unwrap();
     assert_eq!(app.transfers.len(), 1, "the abandoned row was kept");
-    // And the one that remains is the live one: a progress message for the
-    // current generation finds it.
     let claim = app.transfers[0].claim;
     app.handle_msg(Msg::TransferProgress {
         generation: app.generation,
@@ -28295,8 +27581,6 @@ async fn progress_from_a_cluster_the_browser_has_left_is_ignored() {
     app.handle_key(press(KeyCode::Char('c'))).unwrap();
     let claim = app.transfers[0].claim;
 
-    // A copy still running in the cluster the user switched away from. Its
-    // samples must not write the status bar the new context owns.
     let stale = app.generation;
     app.generation += 1;
     app.handle_msg(Msg::TransferProgress {
@@ -28305,8 +27589,6 @@ async fn progress_from_a_cluster_the_browser_has_left_is_ignored() {
         done: 2_500,
         total: Some(5_000),
     });
-    // Not merely invisible: the copy's own record is untouched, so nothing
-    // it reports can reach the bar the new context owns.
     assert_eq!(app.transfers[0].done, 0);
     assert_eq!(app.transfers[0].total, None);
 }
@@ -28316,9 +27598,6 @@ async fn a_mount_path_written_with_a_slash_still_gets_its_bar() {
     use crate::pvcexplore::EntryKind;
     let (mut app, _rx) = app_with_pvc("Bound");
     app.handle_key(press(KeyCode::Char('x'))).unwrap();
-    // A pod spec is free to write `mountPath: /srv/`, and the browser shows
-    // it as it found it. The row's bar is looked up by that same string, so
-    // anything deriving a second spelling of it silently never matches.
     let mount = crate::pvcexplore::Mount {
         path: "/srv/".into(),
         ..pvc_mount()
@@ -28342,9 +27621,6 @@ async fn a_mount_path_written_with_a_slash_still_gets_its_bar() {
         vec![("big.tar", 2_500, 5_000)]
     );
 
-    // And it survives ordinary navigation: `parent_path` hands back `/srv`
-    // where the mount was shown as `/srv/`, so an anchor holding either
-    // spelling would lose its row on the way back up.
     app.handle_key(press(KeyCode::Enter)).unwrap();
     list_pvc(&mut app, "/srv/logs", vec![]);
     app.handle_key(press(KeyCode::Backspace)).unwrap();
@@ -28381,10 +27657,6 @@ async fn a_bar_belongs_to_the_volume_its_copy_came_from() {
     });
     assert_eq!(app.pane_transfers(Pane::Remote, "/srv").len(), 1);
 
-    // The user leaves and opens another claim, served by another pod, that
-    // mounts at the same path and happens to hold a file of the same name.
-    // `/data` and `/srv` are common enough that this is not exotic, and the
-    // copy still running has nothing to do with what is on screen now.
     app.pvc.claim = "other".into();
     app.pvc.remote = vec![pvc_entry("big.tar", EntryKind::File, 77)];
     assert!(
@@ -28415,7 +27687,6 @@ async fn a_claim_nothing_mounts_offers_a_helper_pod() {
 async fn read_only_mode_refuses_the_helper_pod_rather_than_creating_one() {
     let (mut app, _rx) = app_with_pvc("Bound");
     app.readonly = true;
-    // Browsing itself is a read: `x` is allowed, the write it would need isn't.
     app.handle_key(press(KeyCode::Char('x'))).unwrap();
     resolve_pvc(&mut app, Ok(None));
     assert_eq!(app.mode, Mode::Table);
@@ -28436,15 +27707,12 @@ async fn shell_on_a_pvc_row_execs_at_the_mount_point() {
     let (mut app, _rx) = app_with_pvc("Bound");
     app.handle_key(press(KeyCode::Char('s'))).unwrap();
     resolve_pvc(&mut app, Ok(Some(pvc_mount())));
-    // The shell is requested from the resolve message, not the keystroke, so
-    // the run loop has to pick it up there too.
     let Some(Suspend::Shell(argv)) = app.pending.take() else {
         panic!("no shell queued");
     };
     assert_eq!(&argv[..3], ["kubectl", "--context", "test"]);
     assert!(argv.contains(&"api-0".to_string()));
     assert_eq!(argv.last().unwrap(), "/srv");
-    // Never opens the browser — `s` asked for a terminal.
     assert_eq!(app.mode, Mode::Table);
     assert!(!app.pvc.active);
 }
@@ -28476,11 +27744,8 @@ async fn navigating_out_of_the_pvc_browser_tears_it_down() {
     resolve_pvc(&mut app, Ok(Some(pvc_mount())));
     assert!(app.pvc.active);
 
-    // The palette stays over the browser…
     app.handle_key(press(KeyCode::Char(':'))).unwrap();
     assert!(app.pvc.active);
-    // …but jumping to another kind leaves it, so no helper pod is orphaned and
-    // the overlays stop drawing panes that are gone.
     for c in "pods".chars() {
         app.handle_key(press(KeyCode::Char(c))).unwrap();
     }
@@ -28498,17 +27763,16 @@ async fn a_shell_from_a_pvc_row_keeps_its_pod_until_the_shell_returns() {
         pod: "sofka-pvc-explore-abc".into(),
         container: "explore".into(),
         path: "/pvc".into(),
-        sub_path: Some(String::new()),
+        sub_path: crate::pvcexplore::SubPath::WholeVolume,
         read_only: false,
         helper: true,
     };
     resolve_pvc(&mut app, Ok(Some(helper)));
-    // The shell is queued but has not run yet: the pod it needs is still held.
     assert!(app.pending.is_some());
     assert!(app.pvc.mount.as_ref().is_some_and(|m| m.helper));
 
     app.pending.take();
-    app.after_suspend(); // the run loop's post-suspend hook
+    app.after_suspend();
     assert!(app.pvc.mount.is_none());
     assert!(!app.pvc.shell_pending);
 }
@@ -28521,7 +27785,7 @@ async fn a_shell_from_inside_the_browser_keeps_the_browser_and_its_pod() {
         pod: "sofka-pvc-explore-abc".into(),
         container: "explore".into(),
         path: "/pvc".into(),
-        sub_path: Some(String::new()),
+        sub_path: crate::pvcexplore::SubPath::WholeVolume,
         read_only: false,
         helper: true,
     };
@@ -28530,7 +27794,6 @@ async fn a_shell_from_inside_the_browser_keeps_the_browser_and_its_pod() {
     assert!(app.pending.is_some());
     app.pending.take();
     app.after_suspend();
-    // Still browsing, so the pod stays.
     assert!(app.pvc.active);
     assert!(app.pvc.mount.as_ref().is_some_and(|m| m.helper));
 }
@@ -28538,8 +27801,6 @@ async fn a_shell_from_inside_the_browser_keeps_the_browser_and_its_pod() {
 #[tokio::test]
 async fn a_shell_guardrail_covers_the_pvc_shell_too() {
     let (mut app, _rx) = app_with_pvc("Bound");
-    // "no shells in this context" must not be defeated by reaching the same
-    // pod through a claim it mounts.
     app.guardrails = vec![crate::config::Guardrail {
         actions: vec!["shell".into()],
         deny: true,
@@ -28550,7 +27811,6 @@ async fn a_shell_guardrail_covers_the_pvc_shell_too() {
     resolve_pvc(&mut app, Ok(Some(pvc_mount())));
     assert!(app.pending.is_none(), "guardrail did not block the exec");
     assert!(app.flash.contains("prod is locked"), "{}", app.flash);
-    // Nothing is left holding a pod for a shell that will never run.
     assert!(!app.pvc.shell_pending);
     assert!(app.pvc.mount.is_none());
 }
@@ -28588,15 +27848,12 @@ async fn pvc_clean_is_a_mutation_and_is_gated_like_one() {
         "{}",
         app.confirm_label
     );
-    // The current namespace, not a hardcoded default.
     assert!(
         app.confirm_label.contains("default"),
         "{}",
         app.confirm_label
     );
 
-    // An all-namespaces view sweeps all namespaces, or a helper leaked
-    // elsewhere would be invisible to the command meant to find it.
     app.handle_key(press(KeyCode::Esc)).unwrap();
     app.namespace.clear();
     palette(&mut app, "pvc-clean");
@@ -28607,7 +27864,6 @@ async fn pvc_clean_is_a_mutation_and_is_gated_like_one() {
     );
 }
 
-/// Run a palette command by typing it, the way a user would.
 fn palette(app: &mut App, command: &str) {
     app.handle_key(press(KeyCode::Char(':'))).unwrap();
     for c in command.chars() {
@@ -28626,8 +27882,6 @@ async fn a_namespace_guardrail_still_covers_a_cluster_wide_pvc_clean() {
         reason: Some("prod volumes are hands-off".into()),
         ..Default::default()
     }];
-    // An all-namespaces sweep has no single namespace to match against, so
-    // without the all-namespaces scope the rule would simply be skipped.
     app.namespace.clear();
     palette(&mut app, "pvc-clean");
     assert_ne!(app.mode, Mode::Confirm);
@@ -28646,8 +27900,6 @@ async fn pvc_is_still_the_kubectl_alias_for_the_resource() {
         "persistentvolumeclaims".to_string(),
     )]));
     app.switch_kind("pods");
-    // A palette command outranks a kind, so `:pvc-explore` must not claim the
-    // bare `pvc` alias people already use to navigate.
     palette(&mut app, "pvc");
     assert_eq!(app.kind_plural, "persistentvolumeclaims");
     assert_eq!(app.mode, Mode::Table);
@@ -28664,13 +27916,10 @@ async fn a_helper_pod_that_lands_after_a_generation_bump_is_not_stranded() {
         pod: "sofka-pvc-explore-xyz".into(),
         container: "explore".into(),
         path: "/pvc".into(),
-        sub_path: Some(String::new()),
+        sub_path: crate::pvcexplore::SubPath::WholeVolume,
         read_only: false,
         helper: true,
     };
-    // Anything that restarts the watch (`:pulse`, `:ctx`, ctrl-r) bumps the
-    // generation while the helper pod is still coming up. The message must
-    // still reach the delete path, not the generic stale-message arm.
     let stale = app.generation;
     app.bump_generation();
     let journal_before = app.journal.len();
@@ -28702,8 +27951,6 @@ async fn a_helper_pod_from_another_cluster_is_left_alone() {
     let stale = app.generation;
     app.bump_generation();
     let journal_before = app.journal.len();
-    // A `:ctx` switch bumps the generation *and* swaps the client, so the pod
-    // name would resolve against the wrong cluster.
     app.handle_msg(Msg::PvcTarget {
         generation: stale,
         run,
@@ -28714,7 +27961,7 @@ async fn a_helper_pod_from_another_cluster_is_left_alone() {
             pod: "sofka-pvc-explore-xyz".into(),
             container: "explore".into(),
             path: "/pvc".into(),
-            sub_path: Some(String::new()),
+            sub_path: crate::pvcexplore::SubPath::WholeVolume,
             read_only: false,
             helper: true,
         })),
@@ -28737,7 +27984,6 @@ async fn a_mismatched_typed_confirmation_does_not_strand_the_shell_state() {
     app.handle_key(press(KeyCode::Char('s'))).unwrap();
     resolve_pvc(&mut app, Ok(Some(pvc_mount())));
     assert_eq!(app.mode, Mode::Prompt);
-    // Enter on an empty prompt is the natural way to back out.
     app.handle_key(press(KeyCode::Enter)).unwrap();
     assert!(app.pending.is_none());
     assert!(!app.pvc.shell_pending);
@@ -28759,7 +28005,6 @@ async fn a_failed_listing_steps_back_to_the_directory_it_came_from() {
         path: "/srv/logs".into(),
         result: Err("not a directory, or permission denied".into()),
     });
-    // The entries on screen still belong to /srv, so the title must too.
     assert_eq!(app.pvc.remote_path, "/srv");
     assert_eq!(app.pvc.remote.len(), 1);
     assert!(app.flash.contains("permission denied"), "{}", app.flash);
@@ -28788,7 +28033,6 @@ async fn a_block_volume_is_refused_before_anything_is_created() {
 async fn a_resolve_landing_after_the_user_moved_on_does_not_hijack_the_screen() {
     let (mut app, _rx) = app_with_pvc("Bound");
     app.handle_key(press(KeyCode::Char('x'))).unwrap();
-    // The resolve is slow; meanwhile the user opens the YAML view.
     app.handle_key(press(KeyCode::Char('y'))).unwrap();
     assert_eq!(app.mode, Mode::Detail);
     resolve_pvc(&mut app, Ok(Some(pvc_mount())));
@@ -28802,7 +28046,7 @@ async fn a_superseded_resolve_never_opens_the_browser() {
     app.handle_key(press(KeyCode::Char('x'))).unwrap();
     let claim = current_claim(&app);
     let stale = app.pvc.run;
-    app.handle_key(press(KeyCode::Char('x'))).unwrap(); // supersedes it
+    app.handle_key(press(KeyCode::Char('x'))).unwrap();
     app.handle_msg(Msg::PvcTarget {
         generation: app.generation,
         run: stale,
@@ -28839,7 +28083,6 @@ async fn downloading_over_an_existing_local_file_asks_first() {
         "{}",
         app.confirm_label
     );
-    // Declining returns to the browser, not to the table underneath it.
     app.handle_key(press(KeyCode::Char('n'))).unwrap();
     assert_eq!(app.mode, Mode::PvcExplore);
 
@@ -28861,14 +28104,12 @@ async fn escaping_a_pvc_shell_dialog_with_the_palette_releases_its_pod() {
             pod: "sofka-pvc-explore-xyz".into(),
             container: "explore".into(),
             path: "/pvc".into(),
-            sub_path: Some(String::new()),
+            sub_path: crate::pvcexplore::SubPath::WholeVolume,
             read_only: false,
             helper: true,
         })),
     );
     assert_eq!(app.mode, Mode::Confirm);
-    // `:` is accepted from a confirm dialog and simply abandons the action —
-    // nothing else will ever run the suspend the pod was created for.
     let journal_before = app.journal.len();
     palette(&mut app, "pods");
     assert!(!app.pvc.shell_pending);
@@ -28888,8 +28129,6 @@ async fn a_background_message_that_takes_the_screen_leaves_the_browser() {
     resolve_pvc(&mut app, Ok(Some(pvc_mount())));
     assert!(app.pvc.active);
 
-    // A describe requested before the browser opened finally lands. It takes
-    // the screen without a keystroke, so the key-path sweep never sees it.
     let claim = app.claim_status("describing…");
     app.handle_msg(Msg::Detail {
         generation: app.generation,
@@ -28910,8 +28149,6 @@ async fn only_the_browsers_own_dialog_draws_over_its_panes() {
     let (mut app, _rx) = app_with_pvc("Bound");
     app.handle_key(press(KeyCode::Char('x'))).unwrap();
     resolve_pvc(&mut app, Ok(Some(pvc_mount())));
-    // A dialog raised from somewhere else must not be drawn as though it were
-    // about the two panes.
     app.confirm_return = Mode::Table;
     assert!(!app.over_pvc_browser());
     app.confirm_return = Mode::PvcExplore;
@@ -28937,8 +28174,6 @@ async fn a_denied_shell_never_creates_a_helper_pod_to_be_refused_in() {
         ..Default::default()
     }];
     app.handle_key(press(KeyCode::Char('s'))).unwrap();
-    // Nothing mounts the claim, so this would normally offer a helper pod —
-    // one that exists only to host a shell the guardrail is going to refuse.
     resolve_pvc(&mut app, Ok(None));
     assert_ne!(app.mode, Mode::Confirm, "offered a pod for a denied shell");
     assert!(app.flash.contains("blocked by guardrail"), "{}", app.flash);
@@ -28956,7 +28191,6 @@ async fn browsing_still_offers_a_helper_pod_when_only_shells_are_denied() {
         deny: true,
         ..Default::default()
     }];
-    // Browsing is not shelling: the lookahead must not over-reach.
     app.handle_key(press(KeyCode::Char('x'))).unwrap();
     resolve_pvc(&mut app, Ok(None));
     assert_eq!(app.mode, Mode::Confirm);
@@ -28976,8 +28210,6 @@ async fn confirming_an_overwrite_downloads_rather_than_uploading() {
     std::fs::write(dir.join("a.txt"), b"old").unwrap();
 
     let (mut app, _rx) = app_with_pvc("Bound");
-    // Read-only mode must not change the answer: a download writes to the
-    // user's own disk, never to the cluster.
     app.readonly = true;
     app.handle_key(press(KeyCode::Char('x'))).unwrap();
     resolve_pvc(&mut app, Ok(Some(pvc_mount())));
@@ -28990,10 +28222,6 @@ async fn confirming_an_overwrite_downloads_rather_than_uploading() {
     app.handle_key(press(KeyCode::Char('c'))).unwrap();
     assert_eq!(app.mode, Mode::Confirm);
 
-    // Accepting it must run the copy in the direction that was asked for.
-    // `ConfirmAction::Transfer` used to be upload-only, so confirming a
-    // download here wrote the local file *into the cluster* — past read-only
-    // mode and both upload guardrails.
     app.handle_key(press(KeyCode::Char('y'))).unwrap();
     let dest = dir.join("a.txt");
     assert!(
@@ -29030,7 +28258,6 @@ async fn names_kubectl_cp_cannot_address_are_refused_with_a_reason() {
         app.flash
     );
 
-    // A name that lost bytes to lossy UTF-8 decoding names nothing at all.
     list_pvc(
         &mut app,
         "/srv",
@@ -29056,9 +28283,6 @@ async fn a_failed_listing_never_mislabels_the_entries_on_screen() {
             pvc_entry("b", EntryKind::Dir, 0),
         ],
     );
-    // Two descents in flight: the first never lands, the second fails. The
-    // title must return to the directory whose entries are actually shown,
-    // not to the one the first descent was heading for.
     app.handle_key(press(KeyCode::Enter)).unwrap();
     app.pvc.remote_state.select(Some(1));
     app.handle_key(press(KeyCode::Enter)).unwrap();
@@ -29076,8 +28300,6 @@ async fn a_failed_listing_never_mislabels_the_entries_on_screen() {
 async fn a_transfer_guardrail_on_pods_still_covers_a_pvc_upload() {
     use crate::pvcexplore::EntryKind;
     let (mut app, _rx) = app_with_pvc("Bound");
-    // The rule an operator already wrote to stop `t` uploads into prod pods.
-    // Reaching the same pod through a claim it mounts must not defeat it.
     app.guardrails = vec![crate::config::Guardrail {
         actions: vec!["transfer".into()],
         resources: vec!["pods".into()],
@@ -29111,9 +28333,6 @@ async fn refreshing_keeps_the_cursor_where_it_was() {
     list_pvc(&mut app, "/srv", entries());
     app.pvc.remote_state.select(Some(2));
 
-    // `r` — and the reload after every completed copy — must not send the
-    // cursor back to the top; in a real directory that means re-finding your
-    // place after every single file.
     app.handle_key(press(KeyCode::Char('r'))).unwrap();
     list_pvc(&mut app, "/srv", entries());
     assert_eq!(app.pvc.remote_state.selected(), Some(2));
@@ -29122,8 +28341,6 @@ async fn refreshing_keeps_the_cursor_where_it_was() {
         Some("c.txt")
     );
 
-    // An entry that has gone away falls back to the top rather than to a
-    // stale index.
     app.handle_key(press(KeyCode::Char('r'))).unwrap();
     list_pvc(
         &mut app,
@@ -29132,8 +28349,6 @@ async fn refreshing_keeps_the_cursor_where_it_was() {
     );
     assert_eq!(app.pvc.remote_state.selected(), Some(0));
 
-    // Stepping into a *new* directory starts at the top, even though the
-    // entry it lands on has the same name as the one the cursor was on.
     list_pvc(
         &mut app,
         "/srv",
@@ -29153,8 +28368,6 @@ async fn refreshing_keeps_the_cursor_where_it_was() {
             pvc_entry("logs", EntryKind::File, 1),
         ],
     );
-    // Row 0, not the row named "logs": a new directory starts at the top even
-    // when the name the cursor was on happens to exist there too.
     assert_eq!(app.pvc.remote_state.selected(), Some(0));
     assert_eq!(
         app.pvc.selected_remote().map(|e| e.name.as_str()),
@@ -29177,7 +28390,6 @@ async fn a_failed_local_navigation_keeps_both_the_path_and_the_cursor() {
     app.pvc.local_path = dir.clone();
     app.handle_key(press(KeyCode::Tab)).unwrap();
     app.handle_key(press(KeyCode::Char('r'))).unwrap();
-    // Put the cursor on a directory that is about to become unreadable.
     let idx = app
         .pvc
         .local
@@ -29185,8 +28397,6 @@ async fn a_failed_local_navigation_keeps_both_the_path_and_the_cursor() {
         .position(|e| e.name == "locked")
         .expect("the directory is listed");
     app.pvc.local_state.select(Some(idx));
-    // Still there, just not readable — so the rollback listing does contain
-    // the row the cursor was on.
     std::fs::set_permissions(dir.join("locked"), std::fs::Permissions::from_mode(0o000)).unwrap();
     if std::fs::read_dir(dir.join("locked")).is_ok() {
         // Running as root (a devcontainer, a root CI image): the directory is
@@ -29197,8 +28407,6 @@ async fn a_failed_local_navigation_keeps_both_the_path_and_the_cursor() {
     }
 
     app.handle_key(press(KeyCode::Enter)).unwrap();
-    // Back where it started, cursor included — the rollback re-read would
-    // otherwise land on row 0.
     assert_eq!(app.pvc.local_path, dir);
     assert_eq!(
         app.pvc.selected_local().map(|e| e.name.as_str()),
@@ -29215,10 +28423,6 @@ async fn a_failed_first_listing_leaves_the_title_on_the_mount_root() {
     let (mut app, _rx) = app_with_pvc("Bound");
     app.handle_key(press(KeyCode::Char('x'))).unwrap();
     resolve_pvc(&mut app, Ok(Some(pvc_mount())));
-    // Nothing has ever listed successfully. Restoring "the previously shown
-    // directory" would blank the path — and `cd -- ""` succeeds in every
-    // shell, so `r` would then list the container's working directory under
-    // an empty title.
     app.handle_msg(Msg::PvcListing {
         generation: app.generation,
         run: app.pvc.run,
@@ -29250,7 +28454,6 @@ async fn a_watch_restart_does_not_leave_the_pane_loading_forever() {
 async fn a_resolve_landing_over_a_dialog_does_not_discard_the_decision() {
     let (mut app, _rx) = app_with_pvc("Bound");
     app.handle_key(press(KeyCode::Char('x'))).unwrap();
-    // A confirmation the user has not answered yet.
     app.handle_key(ctrl(KeyCode::Char('d'))).unwrap();
     assert_eq!(app.mode, Mode::Confirm);
     resolve_pvc(&mut app, Ok(Some(pvc_mount())));
@@ -29274,9 +28477,6 @@ async fn an_unreadable_volume_root_says_so_instead_of_reading_empty() {
         path: "/srv".into(),
         result: Err("ls: cannot open directory '.': Permission denied".into()),
     });
-    // The flash expires after eight seconds; the pane is what the user is
-    // still looking at after that, and "empty" is the one thing an unreadable
-    // volume must never claim.
     assert_eq!(
         app.pvc.remote_error.as_deref(),
         Some("ls: cannot open directory '.': Permission denied")
@@ -29320,11 +28520,10 @@ async fn stepping_out_of_a_directory_lands_back_on_it() {
         ]
     };
     list_pvc(&mut app, "/srv", parent());
-    app.pvc.remote_state.select(Some(2)); // "uploads"
+    app.pvc.remote_state.select(Some(2));
     app.handle_key(press(KeyCode::Enter)).unwrap();
     list_pvc(&mut app, "/srv/uploads", vec![]);
 
-    // `⌫` returns to the parent — and to the row you came out of, not row 0.
     app.handle_key(press(KeyCode::Backspace)).unwrap();
     list_pvc(&mut app, "/srv", parent());
     assert_eq!(app.pvc.remote_path, "/srv");
@@ -29348,19 +28547,14 @@ async fn an_action_taken_mid_listing_targets_the_directory_on_screen() {
             pvc_entry("a.txt", EntryKind::File, 12),
         ],
     );
-    // Step into `logs` and act before the listing lands. The pane still shows
-    // /srv, so /srv is what the action must use — targeting the directory
-    // being navigated to would copy from, and write into, a directory the
-    // user has never seen.
     app.handle_key(press(KeyCode::Enter)).unwrap();
     assert!(app.pvc.loading);
-    app.pvc.remote_state.select(Some(1)); // a.txt
+    app.pvc.remote_state.select(Some(1));
 
     app.handle_key(press(KeyCode::Char('c'))).unwrap();
     assert!(app.flash.contains("api-0:/srv/a.txt"), "{}", app.flash);
     assert!(!app.flash.contains("/srv/logs/"), "{}", app.flash);
 
-    // Same for a shell…
     app.handle_key(press(KeyCode::Char('s'))).unwrap();
     let Some(Suspend::Shell(argv)) = app.pending.take() else {
         panic!("no shell queued");
@@ -29378,10 +28572,8 @@ async fn an_upload_mid_listing_writes_where_the_user_is_looking() {
     app.pvc.local = vec![pvc_entry("notes.txt", EntryKind::File, 3)];
     app.pvc.local_state.select(Some(0));
 
-    app.handle_key(press(KeyCode::Enter)).unwrap(); // into logs, still loading
+    app.handle_key(press(KeyCode::Enter)).unwrap();
     app.handle_key(press(KeyCode::Tab)).unwrap();
-    // With no guardrail this runs immediately, with no dialog naming the
-    // destination — so the destination had better be the visible one.
     app.handle_key(press(KeyCode::Char('c'))).unwrap();
     assert!(app.flash.contains("api-0:/srv/notes.txt"), "{}", app.flash);
 }
@@ -29407,8 +28599,6 @@ async fn a_failed_step_out_does_not_steer_the_next_listing() {
         vec![pvc_entry("x.log", EntryKind::File, 1)],
     );
 
-    // Step out — which asks the next listing to land on "logs" — and have that
-    // listing fail. The request is over, so its hint must die with it.
     app.handle_key(press(KeyCode::Backspace)).unwrap();
     app.handle_msg(Msg::PvcListing {
         generation: app.generation,
@@ -29416,7 +28606,6 @@ async fn a_failed_step_out_does_not_steer_the_next_listing() {
         path: "/srv".into(),
         result: Err("permission denied".into()),
     });
-    // Now an ordinary refresh of the directory we never left.
     app.handle_key(press(KeyCode::Char('r'))).unwrap();
     list_pvc(
         &mut app,
@@ -29429,7 +28618,6 @@ async fn a_failed_step_out_does_not_steer_the_next_listing() {
         Some("x.log"),
         "a stale step-out hint steered an unrelated listing"
     );
-    // …and a failed step-out must not label the directory on screen unreadable.
     assert!(app.pvc.remote_error.is_none());
 }
 
@@ -29440,8 +28628,6 @@ async fn the_local_pane_steps_out_onto_the_directory_it_left() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("work")).unwrap();
     std::fs::create_dir_all(dir.join("zzz")).unwrap();
-    // A name shared by parent and child: reselecting "the child's cursor" in
-    // the parent would land here instead of on "work".
     std::fs::write(dir.join("notes.md"), b"x").unwrap();
     std::fs::write(dir.join("work/notes.md"), b"x").unwrap();
 
@@ -29464,7 +28650,6 @@ async fn the_local_pane_steps_out_onto_the_directory_it_left() {
         "stepping out must land on the directory left, not on a name coincidence"
     );
 
-    // And stepping back in starts at the top, not on a name coincidence.
     app.handle_key(press(KeyCode::Enter)).unwrap();
     assert_eq!(app.pvc.local_path, dir.join("work"));
     assert_eq!(app.pvc.local_state.selected(), Some(0));
@@ -29493,9 +28678,6 @@ async fn a_failed_local_navigation_says_why() {
         return; // running as root: nothing fails, nothing to report
     }
 
-    // The rollback re-read succeeds and clears the error, so without carrying
-    // the reason across it the keystroke is a silent no-op — while the remote
-    // pane flashes on the identical failure.
     app.flash.clear();
     app.handle_key(press(KeyCode::Enter)).unwrap();
     assert!(
@@ -29775,11 +28957,9 @@ async fn drain_form_cancels_resets_and_validates_options() {
     assert_eq!(options.grace_period, Some(0));
     assert_eq!(options.timeout, Duration::from_secs(5405));
     assert!(options.force && options.delete_emptydir && options.disable_eviction);
-    // Esc on the drain confirmation returns to the drain form with options intact.
     app.handle_key(press(KeyCode::Esc)).unwrap();
     assert_eq!(app.mode, Mode::Drain);
     assert!(app.drain.options.force && app.drain.options.delete_emptydir);
-    // A second Esc closes the form back to the table, and reopening resets it.
     app.handle_key(press(KeyCode::Esc)).unwrap();
     assert_eq!(app.mode, Mode::Table);
     drain_open(&mut app);
@@ -30694,10 +29874,8 @@ fn explain_selected_with_pure_evidence(app: &mut App) {
         kind: &app.kind.as_ref().unwrap().ar.kind,
         plural: &app.kind_plural,
         obj: source,
-        pods: &[],
-        pods_listed: true,
-        related: &[],
-        related_listed: true,
+        pods: Some(&[]),
+        related: Some(&[]),
         storage_classes: None,
         events: &[],
         events_v1: false,
@@ -30820,8 +29998,6 @@ async fn explain_shows_a_long_failure_message_in_full_and_w_clips_it() {
         app.explain_items
     );
 
-    // Compare without whitespace or borders: wrapped rows split the message
-    // and indent its continuation.
     let squash = |s: &str| {
         s.chars()
             .filter(|c| !c.is_whitespace() && *c != '│')
@@ -30907,8 +30083,6 @@ fn tall_finding_deployment(message: &str) -> Value {
             "status": "True", "reason": "FailedCreate", "message": message}]}})
 }
 
-/// Open explain on a deployment whose condition message is taller than an
-/// 80x24 screen, select that finding, and scroll `rows` rows into it.
 async fn explain_scrolled_into_tall_finding(message: &str, rows: usize) -> (App, Receiver<Msg>) {
     let root = tall_finding_deployment(message);
     let (mut app, mut rx, responses, _) = health_report_app("deployments", root.clone());
@@ -31145,8 +30319,6 @@ fn health_report_app_with(
             let path = request.uri().path().to_owned();
             let query = request.uri().query().unwrap_or_default().to_owned();
             seen.lock().unwrap().push(path.clone());
-            // A `path?query` key answers only requests whose query contains
-            // that part, ahead of a plain `path` key.
             let reply = {
                 let replies = replies.lock().unwrap();
                 replies
@@ -31568,8 +30740,6 @@ async fn gitops_refresh_reads_current_owner_and_source_reference() {
     assert!(requests.contains(&format!("{source_path}/new-source")));
 }
 
-/// What the fleet dashboard counts against a cluster. A status Argo has not
-/// filled in yet is a new Application, not a fault.
 #[test]
 fn fleet_counts_drifted_and_unhealthy_applications_only() {
     let app = |sync: &str, health: &str| {
@@ -31600,17 +30770,13 @@ fn fleet_counts_drifted_and_unhealthy_applications_only() {
     assert!(super::fleet::application_degraded(&app(
         "Synced", "Unknown"
     )));
-    // A rollout in flight is not a fault, and it flaps.
     assert!(!super::fleet::application_degraded(&app(
         "Synced",
         "Progressing"
     )));
-    // Not yet compared by Argo, also not a fault.
     assert!(!super::fleet::application_degraded(&app("", "")));
 }
 
-/// The fleet count pages rather than pulling every Application at once, so it
-/// has to follow `continue` to the end and total across pages.
 #[tokio::test]
 async fn fleet_application_count_follows_every_page() {
     let application = |name: &str, sync: &str| {
@@ -31626,7 +30792,6 @@ async fn fleet_application_count_follows_every_page() {
         json!({"apiVersion": "argoproj.io/v1alpha1", "kind": "ApplicationList",
                "metadata": meta, "items": items})
     };
-    // Two drifted on page one, one on page two, none on the last.
     let pages = [
         page(
             vec![
@@ -31734,8 +30899,6 @@ async fn receive_argocd_report(app: &mut App, rx: &mut Receiver<Msg>) {
     .expect("argocd report did not finish");
 }
 
-/// `⏎` on an Application row opens the Argo CD view, which names what drifted,
-/// instead of its YAML; `esc` returns to the Application list.
 #[tokio::test]
 async fn enter_on_an_argocd_application_opens_the_argocd_view() {
     let root = argocd_application(json!({"server": "https://kubernetes.default.svc",
@@ -31762,9 +30925,6 @@ async fn enter_on_an_argocd_application_opens_the_argocd_view() {
     assert_eq!(app.kind_plural, "applications");
 }
 
-/// A drill configured for `applications` wins over the Argo CD view, whichever
-/// group's kind the row is, so a config written before the view existed is
-/// never silently ignored.
 #[tokio::test]
 async fn enter_on_an_argocd_application_follows_a_configured_drill() {
     let (mut app, _rx) = test_app();
@@ -31792,9 +30952,6 @@ async fn enter_on_an_argocd_application_follows_a_configured_drill() {
     assert_eq!(app.fields.as_deref(), Some("metadata.name=web"));
 }
 
-/// Another API group's `applications` kind is not Argo's, so `⏎` follows a
-/// drill configured under the bare `applications` key instead of opening the
-/// Argo CD view.
 #[tokio::test]
 async fn enter_on_a_non_argocd_application_keeps_its_configured_drill() {
     let (mut app, _rx) = test_app();
@@ -31826,8 +30983,6 @@ async fn enter_on_a_non_argocd_application_keeps_its_configured_drill() {
     assert_eq!(app.fields.as_deref(), Some("metadata.name=a"));
 }
 
-/// An Application deploying into the cluster we are connected to lists what it
-/// manages, and `⏎` opens the managed object.
 #[tokio::test]
 async fn argocd_view_lists_managed_resources_and_jumps_to_one() {
     let root = argocd_application(json!({"server": "https://kubernetes.default.svc",
@@ -31872,9 +31027,6 @@ fn argocd_applicationset() -> serde_json::Value {
     })
 }
 
-/// Opening `:argocd` directly on an ApplicationSet names its generators and
-/// the Applications it produced, and `⏎` jumps straight to one — there is no
-/// owning Application to walk up to first.
 #[tokio::test]
 async fn argocd_view_on_an_applicationset_lists_generators_and_produced_apps() {
     let root = argocd_applicationset();
@@ -31909,8 +31061,6 @@ async fn argocd_view_on_an_applicationset_lists_generators_and_produced_apps() {
     assert_eq!(app.fields.as_deref(), Some("metadata.name=team-a-dev"));
 }
 
-/// An ApplicationSet report never fetches an Application, so `⏎` on one still
-/// opens it on a cluster that serves ApplicationSets without Applications.
 #[tokio::test]
 async fn enter_on_an_applicationset_without_the_application_crd_opens_it() {
     let root = argocd_applicationset();
@@ -31933,8 +31083,6 @@ async fn enter_on_an_applicationset_without_the_application_crd_opens_it() {
     );
 }
 
-/// The correctness guarantee: an Application deploying somewhere else must not
-/// offer a jump that would resolve against this cluster.
 #[tokio::test]
 async fn argocd_view_will_not_jump_into_a_remote_destination() {
     let root = argocd_application(json!({"server": "https://other.example:6443",
@@ -31969,8 +31117,6 @@ async fn argocd_view_will_not_jump_into_a_remote_destination() {
     );
 }
 
-/// An object Argo does not manage says so, rather than rendering an empty
-/// Application.
 #[tokio::test]
 async fn argocd_view_reports_objects_argo_does_not_manage() {
     let root = expression_workload(true);
@@ -31987,7 +31133,6 @@ async fn argocd_view_reports_objects_argo_does_not_manage() {
     assert!(texts.contains(&"Deployment/web is not managed by Argo CD"));
 }
 
-/// An Application whose sync is running a PreSync hook.
 fn argocd_syncing_application() -> serde_json::Value {
     let mut root = argocd_application(json!({"server": "https://kubernetes.default.svc",
                                              "namespace": "default"}));
@@ -32011,9 +31156,6 @@ fn argocd_application_gets(requests: &Arc<std::sync::Mutex<Vec<String>>>) -> usi
         .count()
 }
 
-/// While the Application syncs, the Argo CD view shows the operation and
-/// re-reads it on its own, quietly and without moving the cursor, until the
-/// sync is over.
 #[tokio::test]
 async fn argocd_view_follows_a_running_sync_until_it_finishes() {
     let root = argocd_syncing_application();
@@ -32041,7 +31183,6 @@ async fn argocd_view_follows_a_running_sync_until_it_finishes() {
     app.argocd_state.select(Some(service));
     assert_eq!(argocd_application_gets(&requests), 1);
 
-    // Not due yet.
     app.follow_argocd_operation_at(std::time::Instant::now());
     assert_eq!(app.argocd_request, 1);
 
@@ -32074,7 +31215,6 @@ async fn argocd_view_follows_a_running_sync_until_it_finishes() {
         "the cursor stayed on its row"
     );
 
-    // The sync is over, so nothing more is read.
     app.follow_argocd_operation_at(later + std::time::Duration::from_secs(10));
     assert_eq!(app.argocd_request, 2);
 }
@@ -32086,7 +31226,6 @@ fn argocd_web_path(app: &App) -> String {
     )
 }
 
-/// The Argo CD view open on `root`, which is syncing, with its first report in.
 async fn argocd_view_following(root: serde_json::Value) -> (App, Receiver<Msg>, HealthResponses) {
     let (mut app, mut rx, responses, _) = health_report_app("applications", root.clone());
     responses
@@ -32103,8 +31242,6 @@ fn argocd_texts(app: &App) -> Vec<String> {
     app.argocd_items.iter().map(|f| f.text.clone()).collect()
 }
 
-/// One failed read while a sync runs says nothing about the sync: the view
-/// keeps what it showed, says the read failed, and the next read carries on.
 #[tokio::test]
 async fn argocd_follow_survives_a_failed_read() {
     let (mut app, mut rx, responses) = argocd_view_following(argocd_syncing_application()).await;
@@ -32135,9 +31272,6 @@ async fn argocd_follow_survives_a_failed_read() {
     assert!(!app.argocd_following);
 }
 
-/// A failed sync result and a managed resource can name the same object.
-/// When the failure appears above the managed row the cursor is on, the
-/// cursor stays on the managed row instead of jumping to the failure.
 #[tokio::test]
 async fn argocd_follow_keeps_the_cursor_in_its_section() {
     let (mut app, mut rx, responses) = argocd_view_following(argocd_syncing_application()).await;
@@ -32170,8 +31304,6 @@ async fn argocd_follow_keeps_the_cursor_in_its_section() {
     assert_eq!(texts[selected], "Service/web: OutOfSync / Healthy");
 }
 
-/// A row expanded while a follow-up read is in flight is not folded away
-/// when that read lands.
 #[tokio::test]
 async fn argocd_follow_drops_a_read_that_would_fold_an_expansion() {
     let (mut app, mut rx, _) = argocd_view_following(argocd_syncing_application()).await;
@@ -32183,8 +31315,6 @@ async fn argocd_follow_drops_a_read_that_would_fold_an_expansion() {
     assert!(!app.argocd_expanded.is_empty());
 }
 
-/// A failed sync result opens the object in its own API group, not another
-/// group's kind of the same name.
 #[tokio::test]
 async fn argocd_sync_result_opens_in_its_own_api_group() {
     let mut root = argocd_application(json!({"server": "https://kubernetes.default.svc",
@@ -32220,9 +31350,6 @@ async fn argocd_sync_result_opens_in_its_own_api_group() {
     assert_eq!(app.kind.as_ref().unwrap().ar.group, "serving.knative.dev");
 }
 
-/// A follow-up read would rebuild every row and fold away what the user
-/// expanded, so following waits while anything is expanded, and stops once
-/// the view is closed.
 #[tokio::test]
 async fn argocd_view_does_not_follow_while_expanded_or_closed() {
     let root = argocd_syncing_application();
@@ -32300,8 +31427,6 @@ fn child_application(name: &str, sync: &str, health: &str, syncing: bool) -> ser
 
 type MockObjectStore = Arc<std::sync::Mutex<HashMap<String, serde_json::Value>>>;
 
-/// Build an App whose mock API server serves GET from `objects` and records
-/// PATCHes while applying simple JSON merge patches onto `objects`.
 fn argocd_child_action_app(
     plural: &str,
     root: serde_json::Value,
@@ -32431,9 +31556,6 @@ fn choose_argocd_menu_item(app: &mut App, item: &str) {
     app.handle_key(press(KeyCode::Enter)).unwrap();
 }
 
-/// Pressing `t` on a child Application row in `:argocd` opens the Application
-/// action menu in place, patches the child (not the parent), stays in
-/// `:argocd`, refreshes quietly to show `Syncing`, and follows until it finishes.
 #[tokio::test]
 async fn argocd_view_syncs_child_application_in_place_and_follows_until_done() {
     let root = app_of_apps_root(
@@ -32471,7 +31593,6 @@ async fn argocd_view_syncs_child_application_in_place_and_follows_until_done() {
     assert!(app.action_menu_over_argocd());
     assert_eq!(app.action_menu_subject(), "ArgoCD");
     assert_eq!(app.action_menu_items(), ARGOCD_MENU_ITEMS);
-    // Cancelling the menu returns to `:argocd` without patching.
     app.handle_key(press(KeyCode::Esc)).unwrap();
     assert_eq!(app.mode, Mode::Argocd);
     assert!(patches.lock().unwrap().is_empty());
@@ -32480,7 +31601,6 @@ async fn argocd_view_syncs_child_application_in_place_and_follows_until_done() {
     assert_eq!(app.mode, Mode::Argocd, "stays in the Argo CD view");
     assert_eq!(app.marked.len(), 1, "table marks are not cleared");
 
-    // Wait for the patch flash, which triggers a quiet refresh of `:argocd`.
     drain_until(&mut app, &mut rx, |app| {
         app.flash.contains("sync requested: child-a")
     })
@@ -32512,7 +31632,6 @@ async fn argocd_view_syncs_child_application_in_place_and_follows_until_done() {
         "cursor stays on child-a across quiet refresh"
     );
 
-    // Child finishes syncing; follow-up read updates row and stops following.
     objects.lock().unwrap().insert(
         child_path,
         child_application("child-a", "Synced", "Healthy", false),
@@ -32575,8 +31694,6 @@ async fn argocd_view_child_sync_carries_spec_sync_options_and_retry() {
     );
 }
 
-/// `Sync with prune` on a child Application in `:argocd` confirms over `:argocd`,
-/// respects `prune` guardrails, and returns to `:argocd` on cancel or accept.
 #[tokio::test]
 async fn argocd_view_child_sync_with_prune_confirms_and_respects_guardrails() {
     let root = app_of_apps_root(
@@ -32601,7 +31718,6 @@ async fn argocd_view_child_sync_with_prune_confirms_and_respects_guardrails() {
     receive_argocd_report(&mut app, &mut rx).await;
     select_argocd_row(&mut app, "Application/child-a:");
 
-    // Plain confirm: decline returns to Mode::Argocd without patching.
     choose_argocd_menu_item(&mut app, "Sync with prune");
     assert_eq!(app.mode, Mode::Confirm);
     assert!(app.over_argocd_view());
@@ -32613,7 +31729,6 @@ async fn argocd_view_child_sync_with_prune_confirms_and_respects_guardrails() {
     assert_eq!(app.mode, Mode::Argocd);
     assert!(patches.lock().unwrap().is_empty());
 
-    // Deny guardrail blocks the prune and stays in Mode::Argocd.
     app.guardrails = vec![crate::config::Guardrail {
         actions: vec!["prune".into()],
         resources: vec!["applications".into()],
@@ -32626,7 +31741,6 @@ async fn argocd_view_child_sync_with_prune_confirms_and_respects_guardrails() {
     assert!(app.flash.contains("no prune here"), "{}", app.flash);
     assert!(patches.lock().unwrap().is_empty());
 
-    // Typed confirmation guardrail prompts over Mode::Argocd and returns there.
     app.guardrails = vec![crate::config::Guardrail {
         actions: vec!["prune".into()],
         resources: vec!["applications".into()],
@@ -32659,8 +31773,6 @@ async fn argocd_view_child_sync_with_prune_confirms_and_respects_guardrails() {
     );
 }
 
-/// Non-Application rows, remote destinations, and read-only mode do not open
-/// the child action menu.
 #[tokio::test]
 async fn argocd_view_gates_t_on_local_child_applications_and_readonly() {
     let root = app_of_apps_root(
@@ -32682,20 +31794,17 @@ async fn argocd_view_gates_t_on_local_child_applications_and_readonly() {
     app.handle_key(press(KeyCode::Enter)).unwrap();
     receive_argocd_report(&mut app, &mut rx).await;
 
-    // Non-Application managed row.
     select_argocd_row(&mut app, "ConfigMap/cfg:");
     app.handle_key(press(KeyCode::Char('t'))).unwrap();
     assert_eq!(app.mode, Mode::Argocd);
     assert!(app.flash.contains("Application"), "{}", app.flash);
 
-    // Read-only mode blocks `t` even on a child Application.
     select_argocd_row(&mut app, "Application/child-a:");
     app.readonly = true;
     app.handle_key(press(KeyCode::Char('t'))).unwrap();
     assert_eq!(app.mode, Mode::Argocd);
     assert!(app.flash.contains("read-only"), "{}", app.flash);
 
-    // Remote destination blocks `t` so it cannot patch the wrong cluster.
     let remote =
         app_of_apps_root(json!({"server": "https://other.example:6443", "namespace": "argocd"}));
     let (mut remote_app, mut remote_rx, _, _, _) = argocd_child_action_app(
@@ -32716,9 +31825,6 @@ async fn argocd_view_gates_t_on_local_child_applications_and_readonly() {
     );
 }
 
-/// Opening `:argocd` on an ApplicationSet exposes the full Application `t`
-/// menu on each produced Application and targets `applications` (not
-/// `applicationsets`), showing `(suspended)` after a suspend patch lands.
 #[tokio::test]
 async fn argocd_view_on_applicationset_acts_on_produced_application() {
     let appset = argocd_applicationset();
@@ -32774,7 +31880,6 @@ async fn argocd_view_on_applicationset_acts_on_produced_application() {
     );
 }
 
-/// A managed child ApplicationSet gets the ApplicationSet suspend/resume menu.
 #[tokio::test]
 async fn argocd_view_supports_child_applicationset_menu() {
     let mut root = app_of_apps_root(
@@ -32798,9 +31903,6 @@ async fn argocd_view_supports_child_applicationset_menu() {
     assert_eq!(app.action_menu_items(), ARGOCD_APPSET_MENU_ITEMS);
 }
 
-/// Opening another `t` menu (or help) before a child sync's patch finishes
-/// must not drop the quiet refresh: closing the overlay still shows `Syncing`
-/// and starts the follow loop.
 #[tokio::test]
 async fn argocd_view_refreshes_child_sync_while_another_overlay_is_open() {
     let mut root = app_of_apps_root(
@@ -32835,8 +31937,6 @@ async fn argocd_view_refreshes_child_sync_while_another_overlay_is_open() {
     app.handle_key(press(KeyCode::Enter)).unwrap();
     receive_argocd_report(&mut app, &mut rx).await;
 
-    // Trigger sync on child-a, then immediately open the `t` menu on child-b
-    // before child-a's Msg::Flash has been processed.
     select_argocd_row(&mut app, "Application/child-a:");
     choose_argocd_menu_item(&mut app, "Sync now");
     select_argocd_row(&mut app, "Application/child-b:");
@@ -32849,7 +31949,6 @@ async fn argocd_view_refreshes_child_sync_while_another_overlay_is_open() {
     .await;
     receive_argocd_report(&mut app, &mut rx).await;
 
-    // Dismiss child-b's menu and verify child-a's sync is reflected and followed.
     app.handle_key(press(KeyCode::Esc)).unwrap();
     assert_eq!(app.mode, Mode::Argocd);
     assert!(
@@ -32872,8 +31971,6 @@ fn choose_argocd_selective_item(app: &mut App, item: &str) {
     app.handle_key(press(KeyCode::Enter)).unwrap();
 }
 
-/// Pressing `t` on row 0 in `:argocd` acts on the current Application (even
-/// when its destination is a remote cluster) or ApplicationSet itself.
 #[tokio::test]
 async fn argocd_view_row_zero_t_acts_on_current_application_and_applicationset() {
     let remote =
@@ -32889,7 +31986,6 @@ async fn argocd_view_row_zero_t_acts_on_current_application_and_applicationset()
     receive_argocd_report(&mut app, &mut rx).await;
     assert!(app.argocd_can_act());
 
-    // Jump to row 0 (`g`) and trigger Sync now on the current Application.
     app.handle_key(press(KeyCode::Char('g'))).unwrap();
     assert_eq!(app.argocd_state.selected(), Some(0));
     choose_argocd_menu_item(&mut app, "Sync now");
@@ -32917,7 +32013,6 @@ async fn argocd_view_row_zero_t_acts_on_current_application_and_applicationset()
     assert!(app.argocd_following);
     assert_eq!(app.argocd_state.selected(), Some(0));
 
-    // Row 0 on an ApplicationSet opens the ApplicationSet menu and patches it.
     let appset = argocd_applicationset();
     let (mut set_app, mut set_rx, _, set_patches, set_api_version) = argocd_child_action_app(
         "applicationsets",
@@ -32941,9 +32036,6 @@ async fn argocd_view_row_zero_t_acts_on_current_application_and_applicationset()
     assert_eq!(set_log[0]["path"], set_path);
 }
 
-/// Opening `:argocd` from a managed Deployment still resolves the owning
-/// Application as `argocd_subject`, so row-0 `t` and `s` selective sync both
-/// patch that Application.
 #[tokio::test]
 async fn argocd_view_row_zero_t_and_s_work_when_opened_from_managed_deployment() {
     use http_body_util::BodyExt;
@@ -33049,7 +32141,6 @@ async fn argocd_view_row_zero_t_and_s_work_when_opened_from_managed_deployment()
     open_argocd_view(&mut app);
     receive_argocd_report(&mut app, &mut rx).await;
 
-    // Row 0 `t` targets Application/root, not Deployment/web.
     app.handle_key(press(KeyCode::Char('g'))).unwrap();
     choose_argocd_menu_item(&mut app, "Sync now");
     drain_until(&mut app, &mut rx, |app| {
@@ -33058,10 +32149,8 @@ async fn argocd_view_row_zero_t_and_s_work_when_opened_from_managed_deployment()
     .await;
     receive_argocd_report(&mut app, &mut rx).await;
 
-    // The controller finishes the first sync; a new one is refused while it is pending.
     objects.lock().unwrap().get_mut(&root_path).unwrap()["operation"] = Value::Null;
 
-    // `s` on ConfigMap/cfg patches Application/root with `operation.sync.resources`.
     select_argocd_row(&mut app, "ConfigMap/cfg:");
     choose_argocd_selective_item(&mut app, "Sync selected");
     drain_until(&mut app, &mut rx, |app| {
@@ -33091,9 +32180,6 @@ async fn argocd_view_row_zero_t_and_s_work_when_opened_from_managed_deployment()
     );
 }
 
-/// `space` marks managed rows in `:argocd` (separate from table marks), `esc`
-/// clears marks before closing, `t` acts on marked local child Applications in
-/// bulk while rejecting mixed kinds, and refreshes prune vanished marks.
 #[tokio::test]
 async fn argocd_view_space_marking_and_bulk_child_actions() {
     let mut root = app_of_apps_root(
@@ -33136,19 +32222,16 @@ async fn argocd_view_space_marking_and_bulk_child_actions() {
     app.handle_key(press(KeyCode::Enter)).unwrap();
     receive_argocd_report(&mut app, &mut rx).await;
 
-    // Row 0 cannot be marked.
     app.handle_key(press(KeyCode::Char('g'))).unwrap();
     app.handle_key(press(KeyCode::Char(' '))).unwrap();
     assert!(app.argocd_marked.is_empty());
     assert!(app.flash.contains("managed resource"), "{}", app.flash);
 
-    // Mark child-a and child-b; cursor stays on each row on `space`.
     select_argocd_row(&mut app, "Application/child-a:");
     let idx_a = app.argocd_state.selected().unwrap();
     app.handle_key(press(KeyCode::Char(' '))).unwrap();
     assert_eq!(app.argocd_state.selected(), Some(idx_a));
     assert!(app.argocd_row_marked(idx_a));
-    // Toggle off and back on.
     app.handle_key(press(KeyCode::Char(' '))).unwrap();
     assert!(!app.argocd_row_marked(idx_a));
     app.handle_key(press(KeyCode::Char(' '))).unwrap();
@@ -33158,14 +32241,12 @@ async fn argocd_view_space_marking_and_bulk_child_actions() {
     app.handle_key(press(KeyCode::Char(' '))).unwrap();
     assert_eq!(app.argocd_marked.len(), 2);
 
-    // First `esc` clears marks and stays in `:argocd`; second `esc` leaves.
     app.handle_key(press(KeyCode::Esc)).unwrap();
     assert_eq!(app.mode, Mode::Argocd);
     assert!(app.argocd_marked.is_empty());
     app.handle_key(press(KeyCode::Esc)).unwrap();
     assert_eq!(app.mode, Mode::Table);
 
-    // Re-open `:argocd`; `q` closes immediately and clears `:argocd` marks.
     app.handle_key(press(KeyCode::Enter)).unwrap();
     receive_argocd_report(&mut app, &mut rx).await;
     select_argocd_row(&mut app, "Application/child-a:");
@@ -33174,7 +32255,6 @@ async fn argocd_view_space_marking_and_bulk_child_actions() {
     assert_eq!(app.mode, Mode::Table);
     assert!(app.argocd_marked.is_empty());
 
-    // Re-open `:argocd` and test mixed-kind refusals for `t`.
     app.handle_key(press(KeyCode::Enter)).unwrap();
     receive_argocd_report(&mut app, &mut rx).await;
     select_argocd_row(&mut app, "Application/child-a:");
@@ -33184,14 +32264,12 @@ async fn argocd_view_space_marking_and_bulk_child_actions() {
     app.handle_key(press(KeyCode::Char('t'))).unwrap();
     assert_eq!(app.mode, Mode::Argocd);
     assert!(app.flash.contains("use s"), "{}", app.flash);
-    // Unmark ConfigMap, mark ApplicationSet -> mixed Application/ApplicationSet refused.
     app.handle_key(press(KeyCode::Char(' '))).unwrap();
     select_argocd_row(&mut app, "ApplicationSet/team-a:");
     app.handle_key(press(KeyCode::Char(' '))).unwrap();
     app.handle_key(press(KeyCode::Char('t'))).unwrap();
     assert_eq!(app.mode, Mode::Argocd);
     assert!(app.flash.contains("cannot mix"), "{}", app.flash);
-    // Unmark ApplicationSet, mark child-b -> bulk `t` patches both children.
     app.handle_key(press(KeyCode::Char(' '))).unwrap();
     select_argocd_row(&mut app, "Application/child-b:");
     app.handle_key(press(KeyCode::Char(' '))).unwrap();
@@ -33224,7 +32302,6 @@ async fn argocd_view_space_marking_and_bulk_child_actions() {
         "{lines:?}"
     );
 
-    // Refresh prunes marks whose resource disappeared while keeping remaining marks.
     select_argocd_row(&mut app, "Application/child-a:");
     app.handle_key(press(KeyCode::Char(' '))).unwrap();
     select_argocd_row(&mut app, "Application/child-b:");
@@ -33240,9 +32317,6 @@ async fn argocd_view_space_marking_and_bulk_child_actions() {
     assert_eq!(only.name, "child-a");
 }
 
-/// `s` in `:argocd` selectively syncs a single managed row or marked managed
-/// rows in the current Application (including remote destinations), enforces
-/// prune confirmation & guardrails, and refuses ApplicationSets / row 0.
 #[tokio::test]
 async fn argocd_view_selective_sync_single_marked_prune_and_remote() {
     let mut root = app_of_apps_root(
@@ -33281,14 +32355,11 @@ async fn argocd_view_selective_sync_single_marked_prune_and_remote() {
         argocd_texts(&app)
     );
 
-    // Row 0 with no marks points the user to `t`.
     app.handle_key(press(KeyCode::Char('g'))).unwrap();
     app.handle_key(press(KeyCode::Char('s'))).unwrap();
     assert_eq!(app.mode, Mode::Argocd);
     assert!(app.flash.contains("t on row 0"), "{}", app.flash);
 
-    // Single managed row selective sync without marks: prune confirmation names
-    // the resource's own namespace ("default") distinctly from the app's ("argocd").
     select_argocd_row(&mut app, "ConfigMap/cfg:");
     choose_argocd_selective_item(&mut app, "Sync selected with prune");
     assert_eq!(app.mode, Mode::Confirm);
@@ -33321,10 +32392,8 @@ async fn argocd_view_selective_sync_single_marked_prune_and_remote() {
     );
     assert!(app.argocd_following);
 
-    // The controller finishes the first sync; a new one is refused while it is pending.
     objects.lock().unwrap().get_mut(&root_path).unwrap()["operation"] = Value::Null;
 
-    // Multi-row selective sync with prune: confirm, guardrail deny, typed confirm.
     select_argocd_row(&mut app, "Application/child-a:");
     app.handle_key(press(KeyCode::Char(' '))).unwrap();
     select_argocd_row(&mut app, "Deployment/web:");
@@ -33339,12 +32408,10 @@ async fn argocd_view_selective_sync_single_marked_prune_and_remote() {
         "{}",
         app.confirm_label
     );
-    // Declining keeps marks intact.
     app.handle_key(press(KeyCode::Char('n'))).unwrap();
     assert_eq!(app.mode, Mode::Argocd);
     assert_eq!(app.argocd_marked.len(), 2);
 
-    // Deny guardrail blocks selective sync with prune.
     app.guardrails = vec![crate::config::Guardrail {
         actions: vec!["prune".into()],
         resources: vec!["applications".into()],
@@ -33356,7 +32423,6 @@ async fn argocd_view_selective_sync_single_marked_prune_and_remote() {
     assert_eq!(app.mode, Mode::Argocd);
     assert!(app.flash.contains("no selective prune"), "{}", app.flash);
 
-    // Typed-confirmation guardrail expects the Application name ("root").
     app.guardrails = vec![crate::config::Guardrail {
         actions: vec!["prune".into()],
         resources: vec!["applications".into()],
@@ -33410,8 +32476,6 @@ async fn argocd_view_selective_sync_single_marked_prune_and_remote() {
         "{lines:?}"
     );
 
-    // Remote-destination Application still permits `s` selective sync because the
-    // Application CRD itself lives in the current cluster.
     let remote =
         app_of_apps_root(json!({"server": "https://other.example:6443", "namespace": "argocd"}));
     let (mut remote_app, mut remote_rx, _, remote_patches, remote_api_version) =
@@ -33439,7 +32503,6 @@ async fn argocd_view_selective_sync_single_marked_prune_and_remote() {
         "remote managed row stays selected when Sync operation section appears"
     );
 
-    // ApplicationSet refuses `s`.
     let appset = argocd_applicationset();
     let (mut set_app, mut set_rx, _, _, _) = argocd_child_action_app(
         "applicationsets",
@@ -33458,8 +32521,6 @@ async fn argocd_view_selective_sync_single_marked_prune_and_remote() {
     );
 }
 
-/// Leaving the view must drop a report still in flight, not let it land on a
-/// list the user has already walked away from.
 #[tokio::test]
 async fn argocd_esc_cancels_a_pending_report() {
     let root = argocd_application(json!({"server": "https://kubernetes.default.svc",
@@ -33476,7 +32537,6 @@ async fn argocd_esc_cancels_a_pending_report() {
     app.handle_key(press(KeyCode::Esc)).unwrap();
     assert_eq!(app.mode, Mode::Table);
 
-    // The in-flight gather still answers; the view must ignore it.
     receive_argocd_report(&mut app, &mut rx).await;
     assert!(
         app.argocd_items.is_empty(),
@@ -33501,9 +32561,9 @@ async fn receive_argocd_children(app: &mut App, rx: &mut Receiver<Msg>) {
     .expect("argocd children did not arrive");
 }
 
-/// The job controller marks the outcome with `SuccessCriteriaMet` or
-/// `FailureTarget` before it sets the terminal condition, so the tree must read
-/// a Job's outcome by condition type rather than taking whichever is true first.
+// The job controller marks the outcome with `SuccessCriteriaMet` or
+// `FailureTarget` before it sets the terminal condition, so the tree must read
+// a Job's outcome by condition type rather than taking whichever is true first.
 #[tokio::test]
 async fn argocd_tree_reads_a_failed_job_behind_a_newer_condition() {
     let mut root = argocd_application(json!({"server": "https://kubernetes.default.svc",
@@ -33529,7 +32589,6 @@ async fn argocd_tree_reads_a_failed_job_behind_a_newer_condition() {
                        "metadata": {"name": "backup", "namespace": "default", "uid": "cj"}}),
             ),
         );
-        // The condition order the job controller actually writes.
         replies.insert(
             "/apis/batch/v1/namespaces/default/jobs".into(),
             (
@@ -33571,8 +32630,6 @@ async fn argocd_tree_reads_a_failed_job_behind_a_newer_condition() {
     );
 }
 
-/// Children arriving above the cursor must not slide the selection onto a
-/// different line; results land while the user is still moving around.
 #[tokio::test]
 async fn argocd_expansion_keeps_the_cursor_on_its_row() {
     let root = argocd_application(json!({"server": "https://kubernetes.default.svc",
@@ -33621,7 +32678,6 @@ async fn argocd_expansion_keeps_the_cursor_on_its_row() {
         .expect("managed resource row");
     app.argocd_state.select(Some(row));
     app.handle_key(press(KeyCode::Char('c'))).unwrap();
-    // Move on while the expansion is still in flight.
     app.handle_key(press(KeyCode::Char('j'))).unwrap();
     let parked = app.argocd_items[app.argocd_state.selected().unwrap()]
         .text
@@ -33636,9 +32692,6 @@ async fn argocd_expansion_keeps_the_cursor_on_its_row() {
     );
 }
 
-/// Rows expand independently. Starting a second expansion before the first
-/// lands must not cancel it, or the row stays marked expanded while showing
-/// nothing and needs two more presses to recover.
 #[tokio::test]
 async fn argocd_expansions_of_two_rows_both_land() {
     let mut root = argocd_application(json!({"server": "https://kubernetes.default.svc",
@@ -33711,7 +32764,6 @@ async fn argocd_expansions_of_two_rows_both_land() {
     open_argocd_view(&mut app);
     receive_argocd_report(&mut app, &mut rx).await;
 
-    // Both presses go out before either result is handled.
     for name in ["Deployment/one", "Deployment/two"] {
         let row = app
             .argocd_items
@@ -33735,8 +32787,6 @@ async fn argocd_expansions_of_two_rows_both_land() {
     );
 }
 
-/// Kind names collide across groups. Expanding a Knative `Service` must read
-/// the Knative object, not the core one that shares its plural.
 #[tokio::test]
 async fn argocd_expansion_reads_the_parent_in_its_own_api_group() {
     let mut root = argocd_application(json!({"server": "https://kubernetes.default.svc",
@@ -33748,8 +32798,6 @@ async fn argocd_expansion_reads_the_parent_in_its_own_api_group() {
     let (mut app, mut rx, responses, requests) = health_report_app("applications", root.clone());
     app.cluster
         .register_kind("serving.knative.dev", "Service", "services", true);
-    // Registered last, so a bare `resolve("services")` lands here. Only a
-    // group-aware lookup still finds the Knative kind.
     app.cluster
         .register_kind("decoy.example.com", "Service", "services", true);
     app.cluster
@@ -33821,8 +32869,6 @@ async fn receive_argocd_cause(app: &mut App, rx: &mut Receiver<Msg>) {
     .expect("argocd cause did not arrive");
 }
 
-/// The Applications list for `root`, a Degraded Application whose status names
-/// no cause, with the Deployment behind it crash-looping.
 fn unexplained_degraded_app(
     root: serde_json::Value,
 ) -> (
@@ -33892,9 +32938,9 @@ fn unexplained_degraded_application() -> serde_json::Value {
     root
 }
 
-/// With Argo CD's default settings `status.resources[]` carries no health, so an
-/// unhealthy Application says nothing about why. The cause is then only in the
-/// objects themselves.
+// With Argo CD's default settings `status.resources[]` carries no health, so an
+// unhealthy Application says nothing about why. The cause is then only in the
+// objects themselves.
 #[tokio::test]
 async fn argocd_view_finds_the_cause_of_an_unexplained_degraded_application() {
     let (mut app, mut rx, _, _) = unexplained_degraded_app(unexplained_degraded_application());
@@ -33923,9 +32969,6 @@ async fn argocd_view_finds_the_cause_of_an_unexplained_degraded_application() {
     );
 }
 
-/// A sync started to fix a broken Application is re-read every few seconds.
-/// Those reads keep showing the cause already found rather than searching
-/// again each time, and the search runs once more when the sync is over.
 #[tokio::test]
 async fn argocd_follow_up_reads_keep_the_cause_without_searching_again() {
     let mut root = unexplained_degraded_application();
@@ -33986,9 +33029,6 @@ async fn argocd_follow_up_reads_keep_the_cause_without_searching_again() {
     assert_eq!(pod_lists(&requests), 2);
 }
 
-/// Causes found before a recovery do not explain a later failure. Once a
-/// follow-up read shows the Application healthy, the next unexplained
-/// failure in the same sync is searched afresh.
 #[tokio::test]
 async fn argocd_follow_searches_again_after_a_recovery() {
     let mut root = unexplained_degraded_application();
@@ -34025,8 +33065,6 @@ async fn argocd_follow_searches_again_after_a_recovery() {
     assert_eq!(pod_lists(), 2);
 }
 
-/// The Application's own status already names a cause, so there is nothing to
-/// go looking for and no reads to pay for.
 #[tokio::test]
 async fn argocd_view_does_not_search_when_the_status_explains_itself() {
     let mut root = argocd_application(json!({"server": "https://kubernetes.default.svc",
@@ -34057,9 +33095,6 @@ async fn argocd_view_does_not_search_when_the_status_explains_itself() {
     );
 }
 
-/// One Application can deploy across namespaces. Fetching every parent from the
-/// first one finds nothing, or finds a same-named object belonging to someone
-/// else.
 #[tokio::test]
 async fn argocd_cause_search_uses_each_resources_own_namespace() {
     let mut root = argocd_application(json!({"server": "https://kubernetes.default.svc",
@@ -34105,7 +33140,6 @@ async fn argocd_cause_search_uses_each_resources_own_namespace() {
                 ),
             );
         }
-        // Only the second namespace holds the broken pod.
         replies.insert(
             "/api/v1/namespaces/default/pods".into(),
             (
@@ -34139,9 +33173,6 @@ async fn argocd_cause_search_uses_each_resources_own_namespace() {
     );
 }
 
-/// The dead-end line is followed by drift lines, which sit above the search
-/// insertion point. A cursor parked on one of them must not slide onto a
-/// different row when the causes land.
 #[tokio::test]
 async fn argocd_cause_search_does_not_move_the_cursor_off_a_drift_line() {
     let mut root = argocd_application(json!({"server": "https://kubernetes.default.svc",
@@ -34229,8 +33260,6 @@ async fn argocd_cause_search_does_not_move_the_cursor_off_a_drift_line() {
     );
 }
 
-/// A suspended sync policy explains why nothing is being fixed, not why
-/// something is broken, so it must not stop the search for a degraded cause.
 #[tokio::test]
 async fn a_suspended_application_still_searches_for_a_degraded_cause() {
     let mut root = argocd_application(json!({"server": "https://kubernetes.default.svc",
@@ -34304,8 +33333,6 @@ async fn a_suspended_application_still_searches_for_a_degraded_cause() {
     );
 }
 
-/// Two parents in the same namespace must not each re-list it: the cache is
-/// shared across the whole search, not rebuilt per parent.
 #[tokio::test]
 async fn argocd_cause_search_lists_one_namespace_once_for_all_its_parents() {
     let mut root = argocd_application(json!({"server": "https://kubernetes.default.svc",
@@ -34360,8 +33387,6 @@ async fn argocd_cause_search_lists_one_namespace_once_for_all_its_parents() {
     );
 }
 
-/// Opening a new report while a cause search is still in flight must not leave
-/// its status claim behind for the new gather to inherit.
 #[tokio::test]
 async fn opening_a_new_report_clears_a_stale_cause_claim() {
     let mut root = argocd_application(json!({"server": "https://kubernetes.default.svc",
@@ -34407,9 +33432,6 @@ async fn opening_a_new_report_clears_a_stale_cause_claim() {
         "the search never claimed anything to leak"
     );
 
-    // `r` re-gathers without leaving the view. The old request is now stale, so
-    // its eventual `Msg::ArgocdCause` will fail the request guard and never
-    // reach `clear_claimed_status`; only the new gather itself can free it.
     app.handle_key(press(KeyCode::Char('r'))).unwrap();
 
     assert!(
@@ -34418,8 +33440,6 @@ async fn opening_a_new_report_clears_a_stale_cause_claim() {
     );
 }
 
-/// Drift and degradation are different faults. An Application that is both
-/// OutOfSync and Degraded still has nothing saying why it is Degraded.
 #[tokio::test]
 async fn argocd_view_searches_for_a_cause_despite_unrelated_drift() {
     let mut root = argocd_application(json!({"server": "https://kubernetes.default.svc",
@@ -34488,8 +33508,6 @@ async fn argocd_view_searches_for_a_cause_despite_unrelated_drift() {
     );
 }
 
-/// Leaving the view while the search is still running must hand the status line
-/// back, or it reads "looking for the cause…" for the rest of the session.
 #[tokio::test]
 async fn leaving_the_argocd_view_clears_the_cause_status() {
     let mut root = argocd_application(json!({"server": "https://kubernetes.default.svc",
@@ -34545,8 +33563,6 @@ async fn leaving_the_argocd_view_clears_the_cause_status() {
     );
 }
 
-/// Reading objects in the connected cluster to explain an Application that
-/// deploys somewhere else would describe the wrong objects.
 #[tokio::test]
 async fn argocd_view_does_not_search_for_a_cause_in_another_cluster() {
     let mut root = argocd_application(json!({"server": "https://other.example",
@@ -34583,8 +33599,6 @@ async fn argocd_view_does_not_search_for_a_cause_in_another_cluster() {
     );
 }
 
-/// `c` on a managed resource walks `ownerReferences` down from it, indenting
-/// Deployment → ReplicaSet → Pod under the row, and `c` again collapses.
 #[tokio::test]
 async fn argocd_view_expands_and_collapses_owned_workloads() {
     let root = argocd_application(json!({"server": "https://kubernetes.default.svc",
@@ -34649,7 +33663,6 @@ async fn argocd_view_expands_and_collapses_owned_workloads() {
                                                                     "name": "web-abc",
                                                                     "uid": "rs-uid"}]},
                                   "status": {"phase": "Running"}},
-                                 // Not owned by anything in this chain.
                                  {"apiVersion": "v1", "kind": "Pod",
                                   "metadata": {"name": "unrelated", "namespace": "default",
                                                "uid": "other-uid"},
@@ -34682,7 +33695,6 @@ async fn argocd_view_expands_and_collapses_owned_workloads() {
         !texts.iter().any(|t| t.contains("unrelated")),
         "a pod owned by nothing in the chain leaked in: {texts:?}"
     );
-    // Indented under the row, deepest last.
     let rs = app
         .argocd_items
         .iter()
@@ -34697,13 +33709,11 @@ async fn argocd_view_expands_and_collapses_owned_workloads() {
     assert!(app.argocd_items[rs].indent > app.argocd_items[row].indent);
     assert!(app.argocd_items[pod].indent > app.argocd_items[rs].indent);
 
-    // A descendant is navigable in its own right.
     app.argocd_state.select(Some(pod));
     app.handle_key(press(KeyCode::Enter)).unwrap();
     assert_eq!(app.kind_plural, "pods");
     assert_eq!(app.fields.as_deref(), Some("metadata.name=web-abc-1"));
 
-    // Back into the view, collapse again.
     app.mode = Mode::Argocd;
     app.argocd_state.select(Some(row));
     app.handle_key(press(KeyCode::Char('c'))).unwrap();
@@ -34714,8 +33724,6 @@ async fn argocd_view_expands_and_collapses_owned_workloads() {
     );
 }
 
-/// With the default `revisionHistoryLimit` a Deployment drags ten superseded
-/// ReplicaSets around. One scaled to zero that owns no pod is history.
 #[tokio::test]
 async fn argocd_expansion_hides_superseded_replicasets() {
     let mut root = argocd_application(json!({"server": "https://kubernetes.default.svc",
@@ -34797,9 +33805,6 @@ async fn argocd_expansion_hides_superseded_replicasets() {
     );
 }
 
-/// Two managed resources can share a kind, namespace and name when their API
-/// groups differ. They must render distinguishably and expand independently,
-/// each reading its own object.
 #[tokio::test]
 async fn argocd_expansion_separates_kinds_that_collide_across_groups() {
     let mut root = argocd_application(json!({"server": "https://kubernetes.default.svc",
@@ -34829,7 +33834,6 @@ async fn argocd_expansion_separates_kinds_that_collide_across_groups() {
                        "metadata": {"name": "web", "namespace": "default", "uid": "kn"}}),
             ),
         );
-        // Answers too, so a wrong lookup fails the assertion rather than the mock.
         replies.insert(
             "/api/v1/namespaces/default/services/web".into(),
             (
@@ -34843,9 +33847,6 @@ async fn argocd_expansion_separates_kinds_that_collide_across_groups() {
     open_argocd_view(&mut app);
     receive_argocd_report(&mut app, &mut rx).await;
 
-    // The fake registry keeps one kind per plural, so the core Service resolves
-    // to nothing. Give it the plural it would really have, or both rows do not
-    // collide and there is nothing to tell apart.
     app.argocd_resources[0].plural = "services".into();
 
     let texts: Vec<&str> = app.argocd_items.iter().map(|f| f.text.as_str()).collect();
@@ -34855,7 +33856,6 @@ async fn argocd_expansion_separates_kinds_that_collide_across_groups() {
         "colliding rows must be told apart: {texts:?}"
     );
 
-    // The second row, so the lookup has to use that row's own group.
     let row = app
         .argocd_items
         .iter()
@@ -34879,8 +33879,6 @@ async fn argocd_expansion_separates_kinds_that_collide_across_groups() {
     );
 }
 
-/// `c` on a heading has nothing to walk and must say so rather than do
-/// something arbitrary.
 #[tokio::test]
 async fn argocd_expansion_on_a_heading_does_nothing() {
     let root = argocd_application(json!({"server": "https://kubernetes.default.svc",
@@ -34913,9 +33911,6 @@ async fn argocd_expansion_on_a_heading_does_nothing() {
     );
 }
 
-/// `⏎` on a managed resource of an Application deploying to a cluster a
-/// kubeconfig context serves switches to that context and opens the object
-/// there, scoped by name, once the switch lands.
 #[tokio::test]
 async fn argocd_view_enter_on_a_remote_resource_opens_it_in_its_context() {
     use crate::argocd::Destination;
@@ -34928,13 +33923,10 @@ async fn argocd_view_enter_on_a_remote_resource_opens_it_in_its_context() {
     );
     responses.lock().unwrap().insert(path, (200, root));
 
-    // All namespaces with a filter, to come back to.
     app.namespace = String::new();
     app.filter = "web".into();
     open_argocd_view(&mut app);
     receive_argocd_report(&mut app, &mut rx).await;
-    // What the kubeconfig lookup (covered by
-    // `argocd_destination_classification`) would have produced for `west`.
     app.argocd_destination = Destination::Context("west".into());
 
     let row = app
@@ -34942,8 +33934,6 @@ async fn argocd_view_enter_on_a_remote_resource_opens_it_in_its_context() {
         .iter()
         .position(|f| f.text.starts_with("Service/web:"))
         .expect("managed resource row");
-    // The row is marked as a jump even though it carries no local target;
-    // the heading above it is not.
     assert!(app.argocd_row_jumps(row));
     let heading = app
         .argocd_items
@@ -34960,12 +33950,10 @@ async fn argocd_view_enter_on_a_remote_resource_opens_it_in_its_context() {
         "{}",
         app.flash
     );
-    assert_eq!(
-        app.pending_argocd_target
-            .as_ref()
-            .map(|j| j.resource.name.as_str()),
-        Some("web")
-    );
+    assert!(matches!(
+        app.pending_switch.as_ref(),
+        Some(PendingSwitchDestination::ArgocdTarget(j)) if j.resource.name == "web"
+    ));
     assert_ne!(app.mode, Mode::Argocd);
 
     let hub = app.cluster.context.clone();
@@ -34975,10 +33963,9 @@ async fn argocd_view_enter_on_a_remote_resource_opens_it_in_its_context() {
     assert_eq!(app.kind_plural, "services");
     assert_eq!(app.namespace, "default");
     assert_eq!(app.fields.as_deref(), Some("metadata.name=web"));
-    assert!(app.pending_argocd_target.is_none());
+    assert!(app.pending_switch.is_none());
     assert!(app.flash.contains("in west"), "{}", app.flash);
 
-    // `esc` at the root of the jumped view goes back to the Application.
     app.handle_key(press(KeyCode::Esc)).unwrap();
     assert_eq!(
         app.context_switch_target.as_ref().map(|(_, n)| n.as_str()),
@@ -34994,11 +33981,9 @@ async fn argocd_view_enter_on_a_remote_resource_opens_it_in_its_context() {
     assert_eq!(app.kind_plural, "applications");
     assert_eq!(app.namespace, "", "the table comes back as it was left");
     assert_eq!(app.filter, "web");
-    assert!(app.pending_argocd_return.is_none());
+    assert!(app.pending_switch.is_none());
 }
 
-/// A kind the destination cluster does not know lands on pods with a warning
-/// — and `esc` from there still returns to the Application.
 #[tokio::test]
 async fn argocd_remote_jump_unknown_kind_falls_back_to_pods_and_esc_returns() {
     use crate::argocd::Destination;
@@ -35013,7 +33998,6 @@ async fn argocd_remote_jump_unknown_kind_falls_back_to_pods_and_esc_returns() {
     open_argocd_view(&mut app);
     receive_argocd_report(&mut app, &mut rx).await;
     app.argocd_destination = Destination::Context("west".into());
-    // What Argo listed is a CRD the fake destination has never heard of.
     app.argocd_resources[0].kind = "Widget".into();
     app.argocd_resources[0].group = "example.com".into();
     let hub = app.cluster.context.clone();
@@ -35045,9 +34029,6 @@ async fn argocd_remote_jump_unknown_kind_falls_back_to_pods_and_esc_returns() {
     assert_eq!(app.mode, Mode::Argocd);
 }
 
-/// `Tab` through the default kinds in the remote cluster is still browsing
-/// where the jump landed: the way back survives it, and `esc` at the root of
-/// whatever kind is showing returns to the Application.
 #[tokio::test]
 async fn argocd_remote_jump_return_survives_tab_cycling() {
     use crate::argocd::Destination;
@@ -35088,8 +34069,6 @@ async fn argocd_remote_jump_return_survives_tab_cycling() {
     assert_eq!(app.mode, Mode::Argocd);
 }
 
-/// Past the cap the view shows "… and N more": another indent-1 row that
-/// names no resource. `⏎` on it opens nothing — not the first hidden one.
 #[tokio::test]
 async fn argocd_view_summary_row_is_not_a_jump() {
     use crate::argocd::Destination;
@@ -35126,11 +34105,6 @@ async fn argocd_view_summary_row_is_not_a_jump() {
     assert!(app.flash.contains("live in west"), "{}", app.flash);
 }
 
-/// A destination name that resolves to a context serving the cluster we are
-/// connected to is local: rows carry ordinary targets and `⏎` opens the
-/// object here. Locality is decided by server, not by the context's name —
-/// the same name pointing at another server is remote, and `⏎` reconnects
-/// through it rather than treating the switch as a no-op.
 #[tokio::test]
 async fn argocd_destination_resolving_to_the_current_context_is_local() {
     use crate::argocd::Destination;
@@ -35169,7 +34143,6 @@ clusters:
         .expect("managed resource row");
     assert!(app.argocd_items[row].target.is_some());
 
-    // The kubeconfig now points the connected context's name elsewhere.
     app.context_index_override = Some(index("https://elsewhere.example"));
     app.handle_key(press(KeyCode::Char('r'))).unwrap();
     receive_argocd_report(&mut app, &mut rx).await;
@@ -35192,8 +34165,6 @@ clusters:
     assert_eq!(app.fields.as_deref(), Some("metadata.name=web"));
 }
 
-/// The switch back can fail (a transient connection error). The remote table
-/// is still on screen, so it keeps its way back and `esc` can try again.
 #[tokio::test]
 async fn argocd_remote_jump_failed_return_keeps_the_way_back() {
     use crate::argocd::Destination;
@@ -35240,8 +34211,6 @@ async fn argocd_remote_jump_failed_return_keeps_the_way_back() {
     assert_eq!(app.mode, Mode::Argocd);
 }
 
-/// An Application reporting no resources shows "none reported" under the
-/// heading: an indent-1 row that is not a resource, so `⏎` opens nothing.
 #[tokio::test]
 async fn argocd_view_none_reported_row_is_not_a_jump() {
     use crate::argocd::Destination;
@@ -35270,8 +34239,6 @@ async fn argocd_view_none_reported_row_is_not_a_jump() {
     assert!(app.flash.contains("live in west"), "{}", app.flash);
 }
 
-/// `esc` comes back to the managed row the jump left, not to the top. The
-/// keys arm the row; the reopened view's report puts the cursor on it.
 #[tokio::test]
 async fn argocd_remote_jump_esc_returns_to_the_row_it_left() {
     use crate::argocd::Destination;
@@ -35314,8 +34281,6 @@ async fn argocd_remote_jump_esc_returns_to_the_row_it_left() {
         "armed for the reopened view's report"
     );
 
-    // The plain fake the landing installed cannot serve the re-read; give the
-    // reopened view the hub's mock and gather again with the row still armed.
     receive_argocd_report(&mut app, &mut rx).await;
     app.cluster.client = hub_client;
     app.argocd_reselect = Some(3);
@@ -35333,8 +34298,6 @@ async fn argocd_remote_jump_esc_returns_to_the_row_it_left() {
     assert_eq!(app.argocd_reselect, None, "consumed by the report");
 }
 
-/// Leaving the restored view before its report arrives drops the armed row,
-/// so a later, unrelated Argo CD report does not select it.
 #[tokio::test]
 async fn argocd_reselect_is_dropped_when_the_restored_view_is_left() {
     use crate::argocd::Destination;
@@ -35365,9 +34328,6 @@ async fn argocd_reselect_is_dropped_when_the_restored_view_is_left() {
     assert_eq!(app.argocd_reselect, None);
 }
 
-/// Rendered, not just computed: a remote managed row carries the `→` that
-/// marks rows `⏎` goes somewhere from — the same mark a local target gets —
-/// while headings and the rows that name no resource do not.
 #[tokio::test]
 async fn argocd_view_renders_the_jump_marker_on_remote_managed_rows() {
     use crate::argocd::Destination;
@@ -35412,12 +34372,10 @@ async fn argocd_view_renders_the_jump_marker_on_remote_managed_rows() {
             .clone()
     };
 
-    // Unresolved destination (no kubeconfig context): nothing jumps.
     app.argocd_destination = Destination::Unresolved("https://other.example".into());
     let lines = rendered(&mut app);
     assert!(!line(&lines, "Service/web-0:").contains('→'));
 
-    // Resolved to a context: the managed rows jump, the rest does not.
     app.argocd_destination = Destination::Context("west".into());
     let lines = rendered(&mut app);
     assert!(line(&lines, "Service/web-0:").contains('→'));
@@ -35427,9 +34385,6 @@ async fn argocd_view_renders_the_jump_marker_on_remote_managed_rows() {
     assert!(!line(&lines, "Source").contains('→'));
 }
 
-/// A managed resource of a local Application opens the same way as a remote
-/// one — a root view scoped to its name, no context switch — and `esc`
-/// reopens the Argo CD view on the row it left.
 #[tokio::test]
 async fn argocd_local_jump_esc_returns_to_the_view() {
     let root = argocd_application(json!({"server": "https://kubernetes.default.svc",
@@ -35461,12 +34416,9 @@ async fn argocd_local_jump_esc_returns_to_the_view() {
     assert_eq!(app.argocd_title, "web — Argo CD");
     assert_eq!(app.cluster.context, hub);
     assert!(app.context_switch_target.is_none());
-    // Armed for the report; applying it is covered by the remote round trip.
     assert_eq!(app.argocd_reselect, Some(0));
 }
 
-/// A jump whose switch fails (spoke unreachable) reopens the Argo CD view
-/// it left, on the same row, instead of stranding the user on the hub table.
 #[tokio::test]
 async fn argocd_remote_jump_failed_switch_reopens_the_view() {
     use crate::argocd::Destination;
@@ -35496,12 +34448,10 @@ async fn argocd_remote_jump_failed_switch_reopens_the_view() {
     assert_eq!(app.mode, Mode::Argocd);
     assert_eq!(app.argocd_title, "web — Argo CD");
     assert_eq!(app.argocd_reselect, Some(0));
-    assert!(app.pending_argocd_target.is_none());
+    assert!(app.pending_switch.is_none());
     assert!(app.flash.contains("context switch failed"), "{}", app.flash);
 }
 
-/// The landing shows the table whatever the Argo CD view was opened from —
-/// Xray, Explain or Adjacent must not come back instead of the object.
 #[tokio::test]
 async fn argocd_jump_lands_in_the_table_whatever_the_view_was_opened_from() {
     let root = argocd_application(json!({"server": "https://kubernetes.default.svc",
@@ -35515,7 +34465,6 @@ async fn argocd_jump_lands_in_the_table_whatever_the_view_was_opened_from() {
     responses.lock().unwrap().insert(path, (200, root));
     open_argocd_view(&mut app);
     receive_argocd_report(&mut app, &mut rx).await;
-    // As if the view had been opened from the xray tree.
     app.return_mode = Mode::Xray;
 
     let row = app.managed_row_at(0).expect("managed row");
@@ -35524,7 +34473,6 @@ async fn argocd_jump_lands_in_the_table_whatever_the_view_was_opened_from() {
     assert_eq!(app.mode, Mode::Table);
     assert_eq!(app.kind_plural, "services");
 
-    // And the reopened view still returns to where it was opened from.
     app.handle_key(press(KeyCode::Esc)).unwrap();
     assert_eq!(app.mode, Mode::Argocd);
     assert_eq!(app.return_mode, Mode::Xray);
@@ -35532,8 +34480,6 @@ async fn argocd_jump_lands_in_the_table_whatever_the_view_was_opened_from() {
     assert_eq!(app.mode, Mode::Xray);
 }
 
-/// Leaving the jumped view for another root view drops the way back: `esc`
-/// there is an ordinary root `esc`, not a context switch.
 #[tokio::test]
 async fn argocd_remote_jump_return_is_dropped_by_a_new_root_view() {
     use crate::argocd::Destination;
@@ -35566,8 +34512,6 @@ async fn argocd_remote_jump_return_is_dropped_by_a_new_root_view() {
     assert_eq!(app.cluster.context, "west");
 }
 
-/// A heading or a source line under a remote destination still has nothing to
-/// open: no switch starts, and the flash says why.
 #[tokio::test]
 async fn argocd_view_enter_on_a_remote_heading_does_not_switch() {
     use crate::argocd::Destination;
@@ -35597,11 +34541,6 @@ async fn argocd_view_enter_on_a_remote_heading_does_not_switch() {
     assert!(app.flash.contains("live in west"), "{}", app.flash);
 }
 
-/// A destination registered under Argo's spelling resolves, through the
-/// kubeconfig, to the context that actually serves it — an alias when that is
-/// what the kubeconfig has — and `⏎` switches to that alias. A stale context
-/// named exactly like the destination but pointing at a missing cluster must
-/// not win over it.
 #[tokio::test]
 async fn argocd_view_enter_switches_to_the_alias_context_for_a_remote_name() {
     let root = argocd_application(json!({"name": "eks-prod-general", "namespace": "default"}));
@@ -35647,7 +34586,6 @@ clusters:
         );
     }
 
-    // `⏎` on a managed resource goes through the alias, not Argo's spelling.
     let row = app
         .argocd_items
         .iter()
@@ -35664,9 +34602,6 @@ clusters:
     );
 }
 
-/// A remote destination has no jump targets, so there is nothing to walk —
-/// pressing `c` must say where the resources are rather than list this
-/// cluster's workloads.
 #[tokio::test]
 async fn argocd_view_will_not_expand_a_remote_destination() {
     let root = argocd_application(json!({"server": "https://other.example:6443",
@@ -35699,9 +34634,6 @@ async fn argocd_view_will_not_expand_a_remote_destination() {
     );
 }
 
-/// The destination decision, exercised without a kubeconfig. The property that
-/// matters: anything that is not provably this cluster must not read as
-/// `Current`, because only `Current` yields jump targets.
 #[test]
 fn argocd_destination_classification() {
     use crate::argocd::Destination;
@@ -35713,7 +34645,6 @@ fn argocd_destination_classification() {
         super::argocd::classify_destination(server, name, here, none, none, no_contexts)
     };
 
-    // The service URL, in each spelling Argo may write.
     for s in [
         "https://kubernetes.default.svc",
         "https://kubernetes.default.svc/",
@@ -35722,29 +34653,23 @@ fn argocd_destination_classification() {
     ] {
         assert_eq!(classify(s, ""), Destination::Current, "{s}");
     }
-    // The very cluster we are connected to, spelled loosely.
     assert_eq!(classify(here, ""), Destination::Current);
     assert_eq!(
         classify(&format!("{here}/"), ""),
         Destination::Current,
         "trailing slash"
     );
-    // Somewhere else, with nothing in the kubeconfig to name it.
     assert_eq!(
         classify("https://other.example:6443", ""),
         Destination::Unresolved("https://other.example:6443".into())
     );
-    // A registered name with no matching context.
     assert_eq!(
         classify("", "prod-eu"),
         Destination::Unresolved("prod-eu".into())
     );
-    // Argo's reserved name for the cluster it runs in.
     assert_eq!(classify("", "in-cluster"), Destination::Current);
-    // Nothing at all.
     assert_eq!(classify("", ""), Destination::Unresolved(String::new()));
 
-    // A server that a kubeconfig context serves resolves to that context.
     assert_eq!(
         super::argocd::classify_destination(
             "https://other.example:6443",
@@ -35756,26 +34681,18 @@ fn argocd_destination_classification() {
         ),
         Destination::Context("prod-eu".into())
     );
-    // A context named `in-cluster` wins over the convention, so a remote
-    // cluster registered under that name cannot pass as the local one.
     assert_eq!(
         super::argocd::classify_destination("", "in-cluster", here, none, none, |n| {
             (n == "in-cluster").then(|| n.to_string())
         }),
         Destination::Context("in-cluster".into())
     );
-    // A registered name resolves to whatever context the kubeconfig lookup
-    // names for it — the alias, not the Argo spelling.
     assert_eq!(
         super::argocd::classify_destination("", "eks-prod-general", here, none, none, |_| {
             Some("prod".to_string())
         }),
         Destination::Context("prod".into())
     );
-    // A name (or server) that resolves to a context serving the connected
-    // cluster is local: switching to it would be a no-op with nothing to land
-    // the jump. Locality is by server — the same context *name* pointing at
-    // another server stays remote.
     let serves_here = |c: &str| (c == "hub").then(|| format!("{here}/"));
     let serves_elsewhere = |c: &str| (c == "hub").then(|| "https://other.example".to_string());
     assert_eq!(
@@ -35808,9 +34725,9 @@ fn argocd_destination_classification() {
     );
 }
 
-/// A label value stops at 63 characters, so a long Application name reaches the
-/// managed object truncated. An exact-name selector never matches it, so the
-/// lookup has to fall back to a prefix scan.
+// A label value stops at 63 characters, so a long Application name reaches the
+// managed object truncated. An exact-name selector never matches it, so the
+// lookup has to fall back to a prefix scan.
 #[tokio::test]
 async fn argocd_view_follows_a_truncated_instance_label() {
     let full = "alpha-address-importer-with-a-very-long-name-that-argo-must-truncate";
@@ -35833,8 +34750,6 @@ async fn argocd_view_follows_a_truncated_instance_label() {
 
     let selectors = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let seen = selectors.clone();
-    // Unlike the shared fixture, this client honours the field selector the way
-    // an API server does, so a selector on the truncated name matches nothing.
     app.cluster.client = kube::Client::new(
         tower::service_fn(move |request: http::Request<kube::client::Body>| {
             let path = request.uri().path().to_string();
@@ -35883,8 +34798,6 @@ async fn argocd_view_follows_a_truncated_instance_label() {
     );
 }
 
-/// Running out of pages is not an answer. Reporting "not managed by Argo CD"
-/// because the scan gave up would be a confident wrong result.
 #[tokio::test]
 async fn argocd_truncated_label_scan_reports_when_it_runs_out_of_pages() {
     let truncated: String = "a".repeat(63);
@@ -35896,7 +34809,6 @@ async fn argocd_truncated_label_scan_reports_when_it_runs_out_of_pages() {
     apply(&mut app, deployment.clone());
     app.table_state.select(Some(0));
 
-    // Always hands back another continuation token and never a match.
     app.cluster.client = kube::Client::new(
         tower::service_fn(move |request: http::Request<kube::client::Body>| {
             let path = request.uri().path().to_string();
@@ -35936,9 +34848,9 @@ async fn argocd_truncated_label_scan_reports_when_it_runs_out_of_pages() {
     );
 }
 
-/// Helm labels a release `app.kubernetes.io/instance: <release>`. If an
-/// unrelated Argo Application happens to share that name, the view must not
-/// claim it manages the object — the label alone is not evidence.
+// Helm labels a release `app.kubernetes.io/instance: <release>`. If an
+// unrelated Argo Application happens to share that name, the view must not
+// claim it manages the object — the label alone is not evidence.
 #[tokio::test]
 async fn argocd_view_does_not_claim_an_object_a_same_named_application_disclaims() {
     let mut root = expression_workload(true);
@@ -35946,7 +34858,6 @@ async fn argocd_view_does_not_claim_an_object_a_same_named_application_disclaims
     let (mut app, mut rx, responses, _) = health_report_app("deployments", root.clone());
     let app_kind = app.cluster.resolve("applications").unwrap();
 
-    // One Application called `web` exists, but it manages something else.
     let mut unrelated = argocd_application(json!({"server": "https://kubernetes.default.svc",
                                                   "namespace": "default"}));
     unrelated["status"]["resources"] = json!([
@@ -35980,8 +34891,6 @@ async fn argocd_view_does_not_claim_an_object_a_same_named_application_disclaims
     assert!(app.argocd_items.iter().all(|f| f.target.is_none()));
 }
 
-/// The mirror of the above: an exact tracking annotation is Argo's own word
-/// that it owns the object, so a stale `status.resources[]` must not drop it.
 #[tokio::test]
 async fn argocd_view_trusts_the_tracking_annotation_over_a_stale_status() {
     let mut root = expression_workload(true);
@@ -36021,9 +34930,6 @@ async fn argocd_view_trusts_the_tracking_annotation_over_a_stale_status() {
     );
 }
 
-/// Two Argo CD instances in one cluster, each with an Application called `web`.
-/// The tracking metadata names only `web`, so the right one is the one that
-/// actually claims this Deployment.
 #[tokio::test]
 async fn argocd_view_picks_the_instance_that_claims_the_object() {
     let mut root = expression_workload(true);
@@ -36033,7 +34939,6 @@ async fn argocd_view_picks_the_instance_that_claims_the_object() {
     let (mut app, mut rx, responses, _) = health_report_app("deployments", root.clone());
     let app_kind = app.cluster.resolve("applications").unwrap();
 
-    // The decoy comes first in the list and manages something else entirely.
     let mut decoy = argocd_application(json!({"server": "https://kubernetes.default.svc",
                                               "namespace": "default"}));
     decoy["metadata"]["namespace"] = json!("argocd-dev");
@@ -36076,8 +34981,6 @@ async fn argocd_view_picks_the_instance_that_claims_the_object() {
     assert!(texts.contains(&"Deployment/web: Synced / Healthy"));
 }
 
-/// The reverse direction: a managed object's tracking annotation names the
-/// Application, which is then fetched and reported.
 #[tokio::test]
 async fn argocd_view_follows_a_managed_object_to_its_application() {
     let mut root = expression_workload(true);
@@ -36094,8 +34997,6 @@ async fn argocd_view_follows_a_managed_object_to_its_application() {
             "/apis/apps/v1/namespaces/default/deployments/web".into(),
             (200, root),
         );
-        // No namespace in the tracking id, so the lookup is a field-selector
-        // list across every namespace.
         replies.insert(
             format!("/apis/{}/applications", app_kind.ar.api_version),
             (
@@ -36117,7 +35018,6 @@ async fn argocd_view_follows_a_managed_object_to_its_application() {
     assert!(texts.contains(&"Managed resources (1)"));
 }
 
-/// `r` re-reads the Application rather than replaying the watch's copy.
 #[tokio::test]
 async fn argocd_refresh_reads_the_application_again() {
     let root = argocd_application(json!({"server": "https://kubernetes.default.svc",
@@ -36798,7 +35698,13 @@ async fn memory_filter_accepts_kubernetes_quantity_suffixes() {
         );
         app.handle_msg(Msg::Metrics {
             generation: app.generation,
-            data: HashMap::from([("sample".into(), (100, bytes))]),
+            data: HashMap::from([(
+                "sample".into(),
+                ResourceUsage {
+                    cpu_milli: 100,
+                    mem_bytes: bytes,
+                },
+            )]),
             containers: HashMap::new(),
         });
         type_filter(&mut app, &format!("memory={quantity}"));
@@ -36824,7 +35730,13 @@ async fn memory_filter_rounds_fractional_bytes_up() {
         );
         app.handle_msg(Msg::Metrics {
             generation: app.generation,
-            data: HashMap::from([("sample".into(), (100, bytes))]),
+            data: HashMap::from([(
+                "sample".into(),
+                ResourceUsage {
+                    cpu_milli: 100,
+                    mem_bytes: bytes,
+                },
+            )]),
             containers: HashMap::new(),
         });
         type_filter(&mut app, &format!("memory={quantity}"));
@@ -36879,8 +35791,20 @@ async fn missing_metrics_do_not_match_usage_filters() {
             app.handle_msg(Msg::Metrics {
                 generation: app.generation,
                 data: HashMap::from([
-                    (key("idle"), (0, 0)),
-                    (key("busy"), (100, 10 * 1024 * 1024)),
+                    (
+                        key("idle"),
+                        ResourceUsage {
+                            cpu_milli: 0,
+                            mem_bytes: 0,
+                        },
+                    ),
+                    (
+                        key("busy"),
+                        ResourceUsage {
+                            cpu_milli: 100,
+                            mem_bytes: 10 * 1024 * 1024,
+                        },
+                    ),
                 ]),
                 containers: HashMap::new(),
             });
@@ -36915,8 +35839,20 @@ async fn missing_node_metrics_stay_distinct_in_render_capture_and_sort() {
         app.handle_msg(Msg::Metrics {
             generation: app.generation,
             data: HashMap::from([
-                ("idle".into(), (0, 0)),
-                ("busy".into(), (100, 10 * 1024 * 1024)),
+                (
+                    "idle".into(),
+                    ResourceUsage {
+                        cpu_milli: 0,
+                        mem_bytes: 0,
+                    },
+                ),
+                (
+                    "busy".into(),
+                    ResourceUsage {
+                        cpu_milli: 100,
+                        mem_bytes: 10 * 1024 * 1024,
+                    },
+                ),
             ]),
             containers: HashMap::new(),
         });
@@ -37633,7 +36569,13 @@ async fn boolean_groups_preserve_literal_and_regex_terms() {
     assert!(row_names(&app).is_empty());
     app.handle_msg(Msg::Metrics {
         generation: app.generation,
-        data: HashMap::from([("default/auth-api-0".into(), (600, 0))]),
+        data: HashMap::from([(
+            "default/auth-api-0".into(),
+            ResourceUsage {
+                cpu_milli: 600,
+                mem_bytes: 0,
+            },
+        )]),
         containers: HashMap::new(),
     });
     assert_eq!(row_names(&app), ["auth-api-0"]);
@@ -37648,7 +36590,10 @@ async fn invalid_local_query_keeps_pending_context_destination() {
     type_resource_query(&mut app, "missing-resource /status=Running");
     assert!(app.flash_err);
     assert_eq!(app.generation, generation);
-    assert!(app.pending_resource_query.is_some());
+    assert!(matches!(
+        app.pending_switch,
+        Some(PendingSwitchDestination::ResourceQuery(_))
+    ));
     land_context(&mut app, "west");
     assert_eq!(app.cluster.context, "west");
     assert_eq!(app.kind_plural, "pods");
@@ -37675,7 +36620,7 @@ async fn local_bookmark_rejects_original_context_connection_result() {
     assert_eq!(app.cluster.context, home);
     assert_eq!(app.kind_plural, "services");
     assert!(app.context_switch_target.is_none());
-    assert!(app.pending_resource_query.is_none());
+    assert!(app.pending_switch.is_none());
 }
 
 #[tokio::test]
@@ -37686,9 +36631,7 @@ async fn local_query_clears_canceled_bookmark_destination() {
     app.handle_key(ctrl(KeyCode::Char('y'))).unwrap();
     type_resource_query(&mut app, "pods /status=Running");
     assert!(app.context_switch_target.is_none());
-    assert!(app.pending_bookmark.is_none());
-    assert!(app.pending_resource_query.is_none());
-    assert!(app.pending_workspace.is_none());
+    assert!(app.pending_switch.is_none());
 }
 
 #[tokio::test]
@@ -37709,7 +36652,7 @@ async fn local_query_clears_canceled_workspace_destination() {
     let generation = app.generation;
     type_resource_query(&mut app, "pods /status=Running");
     assert!(app.context_switch_target.is_none());
-    assert!(app.pending_workspace.is_none());
+    assert!(app.pending_switch.is_none());
     app.handle_msg(Msg::ContextSwitched {
         generation,
         name: "west".into(),
@@ -38029,7 +36972,6 @@ async fn namespace_views_follow_navigation_bookmarks_and_wide_mode() {
         path = "/metadata/name"
     "#,
     );
-    // Startup sets the CLI namespace before it opens the resource.
     app.namespace = "matlab".into();
     app.switch_kind("pods");
     assert!(app.display_headers().contains(&"TENANT".to_string()));
@@ -38440,8 +37382,20 @@ async fn configured_metric_columns_keep_order_values_and_live_filters() {
         app.handle_msg(Msg::Metrics {
             generation: app.generation,
             data: HashMap::from([
-                ("default/api".into(), (api, 0)),
-                ("default/worker".into(), (420, 0)),
+                (
+                    "default/api".into(),
+                    ResourceUsage {
+                        cpu_milli: api,
+                        mem_bytes: 0,
+                    },
+                ),
+                (
+                    "default/worker".into(),
+                    ResourceUsage {
+                        cpu_milli: 420,
+                        mem_bytes: 0,
+                    },
+                ),
             ]),
             containers: HashMap::new(),
         });
@@ -38473,7 +37427,6 @@ async fn configured_metric_columns_keep_order_values_and_live_filters() {
         if line.contains("api")
             && let Some(x) = line.find("100%")
         {
-            // The table prefix can contain a multi-byte border or marker.
             let x = line[..x].chars().count() as u16;
             found_red = buffer[(x, y)].fg == crate::theme::red();
         }
@@ -38511,7 +37464,13 @@ async fn configured_node_trend_columns_show_history_in_wide_mode() {
     let metrics = |app: &mut App, cpu| {
         app.handle_msg(Msg::Metrics {
             generation: app.generation,
-            data: HashMap::from([("node".into(), (cpu, 512 * 1024 * 1024))]),
+            data: HashMap::from([(
+                "node".into(),
+                ResourceUsage {
+                    cpu_milli: cpu,
+                    mem_bytes: 512 * 1024 * 1024,
+                },
+            )]),
             containers: HashMap::new(),
         });
     };
@@ -38590,7 +37549,13 @@ async fn configured_node_metrics_filter_and_refresh_by_source() {
     );
     app.handle_msg(Msg::Metrics {
         generation: app.generation,
-        data: HashMap::from([("node".into(), (1000, 1024 * 1024 * 1024))]),
+        data: HashMap::from([(
+            "node".into(),
+            ResourceUsage {
+                cpu_milli: 1000,
+                mem_bytes: 1024 * 1024 * 1024,
+            },
+        )]),
         containers: HashMap::new(),
     });
     type_filter(&mut app, "count>0 load>=50 used>=1Gi");
@@ -38670,14 +37635,26 @@ async fn metric_overlay_retains_defaults_and_filters_percent_headers() {
     );
     app.handle_msg(Msg::Metrics {
         generation: app.generation,
-        data: HashMap::from([("default/api".into(), (900, 0))]),
+        data: HashMap::from([(
+            "default/api".into(),
+            ResourceUsage {
+                cpu_milli: 900,
+                mem_bytes: 0,
+            },
+        )]),
         containers: HashMap::new(),
     });
     type_filter(&mut app, "%cpu/r>=90%");
     assert_eq!(row_names(&app), ["api"]);
     app.handle_msg(Msg::Metrics {
         generation: app.generation,
-        data: HashMap::from([("default/api".into(), (800, 0))]),
+        data: HashMap::from([(
+            "default/api".into(),
+            ResourceUsage {
+                cpu_milli: 800,
+                mem_bytes: 0,
+            },
+        )]),
         containers: HashMap::new(),
     });
     assert!(row_names(&app).is_empty());
@@ -38750,7 +37727,6 @@ async fn edit_and_describe_use_selected_api_resource() {
         ("", "v1", true),
         ("", "v1", false),
     ] {
-        // `y` then `e` edits from the YAML view.
         for key in ['e', 'd', 'y'] {
             let (mut app, _rx) = test_app();
             let (kind, plural) = if group.is_empty() {
@@ -39608,8 +38584,20 @@ async fn quantity_formats_with_metric_headers_filter_the_source_without_rounding
     app.handle_msg(Msg::Metrics {
         generation: app.generation,
         data: HashMap::from([
-            ("a-high".into(), (100, 100)),
-            ("z-low".into(), (10000, 10000)),
+            (
+                "a-high".into(),
+                ResourceUsage {
+                    cpu_milli: 100,
+                    mem_bytes: 100,
+                },
+            ),
+            (
+                "z-low".into(),
+                ResourceUsage {
+                    cpu_milli: 10000,
+                    mem_bytes: 10000,
+                },
+            ),
         ]),
         containers: HashMap::new(),
     });
@@ -40030,7 +39018,10 @@ async fn contexts_action_is_unbound_and_leaves_its_key_to_bookmarks() {
     assert_eq!(app.keymap.label("table", Action::Contexts), "unbound");
     app.handle_key(ctrl(KeyCode::Char('y'))).unwrap();
     assert_ne!(app.mode, Mode::Contexts);
-    assert!(app.pending_bookmark.is_some());
+    assert!(matches!(
+        app.pending_switch,
+        Some(PendingSwitchDestination::Bookmark(_))
+    ));
 }
 
 #[tokio::test]
@@ -40043,7 +39034,7 @@ async fn configured_contexts_key_opens_the_context_picker_like_ctx() {
     assert_eq!(app.keymap.label("table", Action::Contexts), "ctrl-y");
     app.handle_key(ctrl(KeyCode::Char('y'))).unwrap();
     assert_eq!(app.mode, Mode::Contexts);
-    assert!(app.pending_bookmark.is_none());
+    assert!(app.pending_switch.is_none());
     app.handle_msg(Msg::Contexts {
         generation: app.generation,
         list: vec!["test".into(), "west".into()],
@@ -40494,7 +39485,7 @@ fn key_action_state(app: &App) -> serde_json::Value {
         "logs": {
             "scroll": app.logs.view.scroll, "follow": app.logs.follow, "wrap": app.logs.wrap,
             "fullscreen": app.logs.fullscreen, "timestamps": app.logs.timestamps,
-            "warnings_only": app.logs.warnings_only, "stopped": app.logs.stopped, "since": app.logs.since_anchor, "filter": app.logs.filter,
+            "warnings_only": app.logs.warnings_only, "stopped": app.logs.stopped, "since": format!("{:?}", app.logs.since_anchor), "filter": app.logs.filter,
         },
         "lists": [app.xray_state.selected(), app.timeline_state.selected(), app.explain_state.selected(),
             app.gitops_state.selected(), app.adjacent_state.selected(), app.find_state.selected(),
@@ -40639,7 +39630,6 @@ async fn custom_keys_are_visible_in_help_header_and_footer() {
             .map(|c| c.symbol())
             .collect::<String>()
     };
-    // The header shows the reassigned delete key and disabled YAML action.
     let text = screen(&mut app, &mut terminal);
     assert!(text.contains("alt-d"), "{text}");
     assert!(text.contains("unbound yaml"), "{text}");
@@ -40915,7 +39905,6 @@ async fn shifted_navigation_keeps_default_list_behavior() {
         scopes.insert(scope);
     }
     for scope in scopes {
-        // Palette completion already used exact chord matching before this PR.
         if scope == "command" {
             continue;
         }
@@ -41227,8 +40216,6 @@ async fn wheel_and_keyboard_arrows_cancel_default_confirmations() {
                 app.handle_key(ctrl(KeyCode::Char('d'))).unwrap();
                 assert_eq!(app.mode, Mode::Confirm);
             }
-            // One wheel event cancels the confirm and stops there, so it
-            // matches a single arrow press, not three.
             keyboard.handle_key(press(code)).unwrap();
             wheel
                 .handle_mouse(MouseEvent {
@@ -41316,7 +40303,6 @@ columns = [{ name = "NAME", path = "/metadata/name" }]
         app.handle_key(alt(KeyCode::Char('b'))).unwrap();
         assert_eq!(app.kind_plural, "services");
     }
-    // A later key shape error retains the existing keymap but applies other settings.
     write_config(&dir, "[keys.table]\npage_down = 'f8'");
     let (mut app, _rx) = key_action_fixture("table");
     app.config = crate::config::ConfigLoader::from_dir(Some(dir.clone()));
@@ -41890,7 +40876,6 @@ async fn yaml_refresh_uses_the_original_resource_api_and_context() {
         let mut fresh = root;
         fresh["status"]["state"] = json!("new");
         responses.lock().unwrap().insert(path.into(), (200, fresh));
-        // A different client must not affect the source captured by the view.
         app.cluster.client = Cluster::fake().client;
         app.handle_key(press(KeyCode::Char('r'))).unwrap();
         app.handle_msg(take_resource_refresh(&mut rx).await);
@@ -42437,7 +41422,6 @@ async fn explain_refresh_clears_a_removed_selection_and_blocks_implicit_root_act
         assert_eq!(app.mode, Mode::Explain);
         assert!(app.flash.contains("select a finding"));
     }
-    // Another refresh must not silently choose a new target.
     app.handle_key(press(KeyCode::Char('r'))).unwrap();
     app.handle_msg(take_resource_refresh(&mut rx).await);
     assert!(app.explain_state.selected().is_none());
@@ -42468,8 +41452,20 @@ async fn container_trends_follow_keys_and_reject_stale_samples() {
         generation,
         data: HashMap::new(),
         containers: HashMap::from([
-            ("default/api/app".into(), (100, 2000)),
-            ("default/api/sidecar".into(), (0, 0)),
+            (
+                "default/api/app".into(),
+                ResourceUsage {
+                    cpu_milli: 100,
+                    mem_bytes: 2000,
+                },
+            ),
+            (
+                "default/api/sidecar".into(),
+                ResourceUsage {
+                    cpu_milli: 0,
+                    mem_bytes: 0,
+                },
+            ),
         ]),
     };
     app.handle_msg(metrics(app.generation.wrapping_sub(1)));
@@ -42916,29 +41912,35 @@ async fn log_marker_shortcut_keeps_order_across_appends_and_filters() {
     app.mode = Mode::Logs;
     app.handle_key(press(KeyCode::Char('m'))).unwrap();
     app.handle_key(press(KeyCode::Char('m'))).unwrap();
-    assert_eq!(app.logs.refresh_index(0).shown, [None, None]);
+    assert_eq!(app.logs.refresh_index(None).shown, [None, None]);
     shortcut_log_lines(&mut app, vec!["before".into()]);
     app.handle_key(press(KeyCode::Char('m'))).unwrap();
-    assert_eq!(app.logs.refresh_index(0).shown, [None, None, Some(0), None]);
+    assert_eq!(
+        app.logs.refresh_index(None).shown,
+        [None, None, Some(0), None]
+    );
     shortcut_log_lines(&mut app, vec!["after".into()]);
     assert_eq!(
-        app.logs.refresh_index(0).shown,
+        app.logs.refresh_index(None).shown,
         [None, None, Some(0), None, Some(1)]
     );
-    assert_eq!(app.logs.refresh_index(0).total_rows(), 5);
+    assert_eq!(app.logs.refresh_index(None).total_rows(), 5);
     assert_eq!(app.logs.index().matched_lines(), 2);
     app.handle_key(press(KeyCode::Char('/'))).unwrap();
     for c in "after".chars() {
         app.handle_key(press(KeyCode::Char(c))).unwrap();
     }
     app.handle_key(press(KeyCode::Enter)).unwrap();
-    assert_eq!(app.logs.refresh_index(2).shown, [None, None, None, Some(1)]);
+    assert_eq!(
+        app.logs.refresh_index(std::num::NonZeroUsize::new(2)).shown,
+        [None, None, None, Some(1)]
+    );
     assert_eq!(app.logs.index().total_rows(), 6);
     assert_eq!(app.logs.index().matched_lines(), 1);
     assert_eq!(app.filtered_log_text(), "after");
     app.handle_key(press(KeyCode::Char('z'))).unwrap();
     assert!(app.logs.markers.is_empty());
-    assert_eq!(app.logs.refresh_index(0).total_rows(), 0);
+    assert_eq!(app.logs.refresh_index(None).total_rows(), 0);
 }
 
 #[tokio::test]
@@ -42979,11 +41981,11 @@ async fn log_marker_shortcut_is_bounded_and_tracks_trimmed_positions() {
     shortcut_log_lines(&mut app, vec!["old".into()]);
     app.handle_key(press(KeyCode::Char('m'))).unwrap();
     shortcut_log_lines(&mut app, vec!["keep".into(), "new".into()]);
-    assert_eq!(app.logs.refresh_index(0).shown, [None, Some(0), Some(1)]);
+    assert_eq!(app.logs.refresh_index(None).shown, [None, Some(0), Some(1)]);
     app.handle_key(press(KeyCode::Char('m'))).unwrap();
     app.handle_key(press(KeyCode::Char('m'))).unwrap();
     assert_eq!(
-        app.logs.refresh_index(0).shown,
+        app.logs.refresh_index(None).shown,
         [Some(0), Some(1), None, None]
     );
     for resume in ['s', 'G'] {
@@ -43007,7 +42009,7 @@ async fn log_marker_shortcut_preserves_paused_scroll_during_trim() {
     let (mut app, _rx) = test_app();
     app.mode = Mode::Logs;
     app.handle_key(press(KeyCode::Home)).unwrap();
-    app.logs.last_wrap_width = 10;
+    app.logs.last_wrap_width = std::num::NonZeroUsize::new(10);
     app.handle_key(press(KeyCode::Char('m'))).unwrap();
     shortcut_log_lines(&mut app, vec!["a".repeat(25)]);
     app.handle_key(press(KeyCode::Char('m'))).unwrap();
@@ -43022,7 +42024,12 @@ async fn log_marker_shortcut_preserves_paused_scroll_during_trim() {
     assert!(!app.logs.follow);
     assert_eq!(app.logs.view.scroll, 496);
     assert_eq!(app.logs.markers.len(), 2);
-    assert_eq!(app.logs.refresh_index(10).line_at(0), None);
+    assert_eq!(
+        app.logs
+            .refresh_index(std::num::NonZeroUsize::new(10))
+            .line_at(0),
+        None
+    );
     assert_eq!(app.logs.index().line_at(1), Some(0));
 }
 
@@ -43110,7 +42117,7 @@ async fn log_marker_shortcut_handles_stopped_provider_and_replaced_buffers() {
     app.handle_key(press(KeyCode::Char('l'))).unwrap();
     assert_eq!(app.mode, Mode::Logs);
     assert!(app.logs.markers.is_empty());
-    assert_eq!(app.logs.refresh_index(0).total_rows(), 0);
+    assert_eq!(app.logs.refresh_index(None).total_rows(), 0);
 }
 
 #[tokio::test]
@@ -43478,7 +42485,6 @@ async fn container_spacing_preserves_wrapped_details_at_height_limit() {
         .skip_while(|line| !line.contains("Container:"))
         .map(|line| line.trim().to_owned())
         .collect();
-    // Reserve nine outer rows, three popup rows, and three container rows.
     let minimum_height = 9 + 3 + 3 + expected.len() as u16;
     for extra in [0, 1] {
         let lines = render_container_popup(&mut app, 50, minimum_height + extra);
@@ -43792,14 +42798,14 @@ async fn log_warnings_shortcut_filters_formats_and_restores_buffer() {
         "ts level=debug msg=error",
     ];
     shortcut_log_lines(&mut app, lines.iter().map(|s| (*s).into()).collect());
-    assert_eq!(app.logs.refresh_index(0).matched_lines(), lines.len());
+    assert_eq!(app.logs.refresh_index(None).matched_lines(), lines.len());
     app.logs.follow = false;
     app.logs.view.scroll = 100;
     app.handle_key(ctrl(KeyCode::Char('z'))).unwrap();
     assert!(app.logs.warnings_only);
     assert!(!app.logs.follow);
     assert_eq!(app.logs.view.scroll, 0);
-    assert_eq!(app.logs.refresh_index(0).matched_lines(), 7);
+    assert_eq!(app.logs.refresh_index(None).matched_lines(), 7);
     assert_eq!(app.filtered_log_text(), lines[1..8].join("\n"));
     let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 24)).unwrap();
     terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
@@ -43813,7 +42819,7 @@ async fn log_warnings_shortcut_filters_formats_and_restores_buffer() {
     assert!(screen.contains("[warn/error]"));
     assert!(!screen.contains("unrecognized continuation"));
     app.handle_key(ctrl(KeyCode::Char('z'))).unwrap();
-    assert_eq!(app.logs.refresh_index(0).matched_lines(), lines.len());
+    assert_eq!(app.logs.refresh_index(None).matched_lines(), lines.len());
     assert_eq!(app.filtered_log_text(), lines.join("\n"));
 }
 
@@ -43912,22 +42918,17 @@ async fn log_filter_finds_record_rows_and_raw_json() {
         app.handle_key(press(KeyCode::Esc)).unwrap();
         text
     };
-    // Raw view shows the raw JSON only, so only the raw text is searched.
     assert_eq!(filtered(&mut app, "ERROR"), "");
     app.handle_key(press(KeyCode::Char('J'))).unwrap();
     assert_eq!(app.logs.json, crate::app::JsonView::Record);
     for (filter, expected) in [
-        // What the row shows.
         ("ERROR", vec![lines[0]]),
         ("http.method=GET", vec![lines[0]]),
         ("INFO", vec![lines[1]]),
-        // What the raw line holds and the row does not.
         (r#""level":50"#, vec![lines[0]]),
         ("1700000000000", vec![lines[0]]),
-        // Both, and lines without a record row.
         ("boom", vec![lines[0]]),
         ("plain", vec![lines[2]]),
-        // A negated filter hides a line when either form matches.
         ("!ERROR", vec![lines[1], lines[2]]),
         (r#"!"level":50"#, vec![lines[1], lines[2]]),
     ] {
@@ -43937,8 +42938,6 @@ async fn log_filter_finds_record_rows_and_raw_json() {
             "filter {filter:?}"
         );
     }
-    // Indented JSON puts a space after each colon, which only the pretty view
-    // shows.
     assert_eq!(filtered(&mut app, r#""level": 50"#), "");
     app.handle_key(press(KeyCode::Char('J'))).unwrap();
     assert_eq!(app.logs.json, crate::app::JsonView::Pretty);
@@ -43968,16 +42967,31 @@ async fn log_warnings_shortcut_combines_filters_and_tracks_appends() {
         app.handle_key(press(KeyCode::Char(c))).unwrap();
     }
     app.handle_key(press(KeyCode::Enter)).unwrap();
-    assert_eq!(app.logs.refresh_index(4).matched_lines(), 1);
+    assert_eq!(
+        app.logs
+            .refresh_index(std::num::NonZeroUsize::new(4))
+            .matched_lines(),
+        1
+    );
     app.handle_key(press(KeyCode::Char('m'))).unwrap();
     shortcut_log_lines(&mut app, vec!["ts error api".into(), "ts info api".into()]);
-    assert_eq!(app.logs.refresh_index(4).matched_lines(), 2);
+    assert_eq!(
+        app.logs
+            .refresh_index(std::num::NonZeroUsize::new(4))
+            .matched_lines(),
+        2
+    );
     assert_eq!(app.filtered_log_text(), "ts warn api\nts error api");
     assert!(app.logs.index().shown.contains(&None));
     assert!(app.logs.follow);
     app.handle_key(ctrl(KeyCode::Char('z'))).unwrap();
     assert_eq!(app.logs.filter, "api");
-    assert_eq!(app.logs.refresh_index(4).matched_lines(), 4);
+    assert_eq!(
+        app.logs
+            .refresh_index(std::num::NonZeroUsize::new(4))
+            .matched_lines(),
+        4
+    );
     app.handle_key(ctrl(KeyCode::Char('z'))).unwrap();
     app.handle_key(press(KeyCode::Esc)).unwrap();
     app.switch_kind("pods");
@@ -44013,7 +43027,7 @@ async fn log_warnings_keep_prefixed_klog_with_timestamps_on_and_off() {
         if app.logs.timestamps != timestamps {
             app.handle_key(press(KeyCode::Char('t'))).unwrap();
         }
-        assert_eq!(app.logs.refresh_index(0).matched_lines(), 10);
+        assert_eq!(app.logs.refresh_index(None).matched_lines(), 10);
         let text = app.filtered_log_text();
         assert!(!text.contains("I0627"));
         assert!(!text.contains("text mentions"));
@@ -44023,7 +43037,7 @@ async fn log_warnings_keep_prefixed_klog_with_timestamps_on_and_off() {
         }
     }
     app.handle_key(ctrl(KeyCode::Char('z'))).unwrap();
-    assert_eq!(app.logs.refresh_index(0).matched_lines(), lines.len());
+    assert_eq!(app.logs.refresh_index(None).matched_lines(), lines.len());
 }
 
 #[tokio::test]
@@ -44956,7 +43970,6 @@ async fn native_describe_opt_in_reload_and_cli_override() {
     palette(&mut app, "reload");
     assert!(!app.native_describe);
     app.handle_key(press(KeyCode::Char('d'))).unwrap();
-    // Abort without yielding so the default-backend test never invokes real kubectl.
     app.describe_task.take().unwrap().abort();
     assert!(matches!(
         app.document_source.as_ref().unwrap().view,
@@ -45443,7 +44456,6 @@ async fn native_describe_key_labels_unsupported_kubectl_fallback_without_yaml() 
             let resource = json!({"apiVersion":"v2","kind":kind,"metadata":{"name":"demo","namespace":"default","uid":"demo-uid"},"data":{"password":"SYNTHETIC-CACHED-SECRET"}});
             let (mut app, _rx, _, requests) = native_describe_app(plural, resource);
             app.handle_key(press(KeyCode::Char('d'))).unwrap();
-            // Stop before yielding: no test may launch the real kubectl.
             app.describe_task.take().unwrap().abort();
             assert!(app.detail.title.contains("kubectl fallback"));
             assert!(app.doc_text().contains("native description unavailable"));
@@ -45826,12 +44838,12 @@ async fn log_json_shortcut_formats_records_and_keeps_raw_save() {
     );
     app.handle_key(press(KeyCode::Char('t'))).unwrap();
     app.logs.set_filter(r#""items":[1,2]"#.into());
-    assert_eq!(app.logs.refresh_index(0).matched_lines(), 1);
-    assert!(app.logs.refresh_index(0).total_rows() > 5);
+    assert_eq!(app.logs.refresh_index(None).matched_lines(), 1);
+    assert!(app.logs.refresh_index(None).total_rows() > 5);
     app.logs.set_filter(String::new());
     app.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL))
         .unwrap();
-    assert_eq!(app.logs.refresh_index(0).matched_lines(), 1);
+    assert_eq!(app.logs.refresh_index(None).matched_lines(), 1);
     app.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL))
         .unwrap();
     app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL))
@@ -45885,14 +44897,11 @@ async fn log_json_view_starts_from_config_and_follows_context_overrides() {
         app.logs.display_line(0)
     );
 
-    // A session choice survives a reload that leaves the value alone.
     app.handle_key(press(KeyCode::Char('J'))).unwrap();
     assert_eq!(app.logs.json, JsonView::Pretty);
     palette(&mut app, "reload");
     assert_eq!(app.logs.json, JsonView::Pretty);
 
-    // A reload that changes the value replaces the session choice and
-    // re-renders the buffered line.
     write_config(&dir, "[logs]\njson_view = \"raw\"\n");
     palette(&mut app, "reload");
     assert_eq!(app.logs.json, JsonView::Raw);
@@ -45906,14 +44915,12 @@ async fn log_json_view_starts_from_config_and_follows_context_overrides() {
             .starts_with("INFO  ready › port=8080")
     );
 
-    // A context with a different value switches to it, buffered lines too.
     land_context(&mut app, "prod");
     assert_eq!(app.logs.json, JsonView::Raw);
     land_context(&mut app, "dev");
     assert_eq!(app.logs.json, JsonView::Record);
     assert!(app.logs.display_line(0).starts_with("INFO  ready"));
 
-    // A context with the same value keeps a `J` choice, buffered lines too.
     app.mode = Mode::Logs;
     app.handle_key(press(KeyCode::Char('J'))).unwrap();
     assert_eq!(app.logs.json, JsonView::Pretty);
@@ -45973,7 +44980,6 @@ async fn log_record_time_format_follows_config_and_reload() {
     assert_eq!(app.logs.display_line(1), "Sep 10 10:00:00.250 INFO  zap");
     assert_eq!(app.logs.display_line(2), "yesterday INFO  odd");
 
-    // A reload renders buffered records again in the new zone.
     write_config(
         &dir,
         "[logs]\nrecord_time_format = \"%H:%M:%S\"\nrecord_time_zone = \"local\"\n",
@@ -45988,7 +44994,6 @@ async fn log_record_time_format_follows_config_and_reload() {
     assert_eq!(app.logs.display_line(0), format!("{local} INFO  ready"));
     assert_eq!(app.logs.json, JsonView::Record);
 
-    // Without a format, times are shown as before.
     write_config(&dir, "[logs]\n");
     palette(&mut app, "reload");
     assert_eq!(
@@ -46000,7 +45005,6 @@ async fn log_record_time_format_follows_config_and_reload() {
         "2025-09-10T10:00:00.25Z INFO  zap"
     );
 
-    // An invalid format or zone is reported and falls back.
     write_config(
         &dir,
         "[logs]\nrecord_time_format = \"%H:%!\"\nrecord_time_zone = \"mars\"\n",
@@ -46058,7 +45062,6 @@ async fn log_record_time_format_reload_keeps_the_paused_line_in_view() {
     let shown = app.logs.index.first_at_row(app.logs.view.scroll);
     let rows = app.logs.viewport_rows;
 
-    // A longer format adds wrapped rows above the paused line.
     write_config(
         &dir,
         "[logs]\nrecord_time_format = \"%A %d %B %Y %H:%M:%S%.9f\"\n",
@@ -46123,11 +45126,11 @@ async fn log_json_shortcut_renders_structured_records_on_one_row() {
         app.logs.display_line(10),
         "[app] request error: connection refused"
     );
-    assert_eq!(app.logs.refresh_index(0).total_rows(), 11);
+    assert_eq!(app.logs.refresh_index(None).total_rows(), 11);
     assert_eq!(app.filtered_log_text(), raw);
 
     app.logs.set_filter(r#""controller":"x""#.into());
-    assert_eq!(app.logs.refresh_index(0).matched_lines(), 1);
+    assert_eq!(app.logs.refresh_index(None).matched_lines(), 1);
     app.logs.set_filter(String::new());
 
     app.handle_key(press(KeyCode::Char('t'))).unwrap();
@@ -46252,7 +45255,7 @@ async fn log_json_record_view_flattens_nested_objects_into_dotted_keys() {
         "{wide_row}"
     );
     assert!(wide_row.ends_with(r#""f64":64} small.x=1"#), "{wide_row}");
-    assert_eq!(app.logs.refresh_index(0).total_rows(), 4);
+    assert_eq!(app.logs.refresh_index(None).total_rows(), 4);
 }
 
 #[tokio::test]
@@ -46292,7 +45295,6 @@ async fn log_json_record_view_shares_the_flatten_limit_across_a_record() {
     shortcut_log_lines(
         &mut app,
         vec![
-            // 30 + 30 fit, the third 30 does not, and 4 more reach exactly 64.
             format!(
                 r#"{{"level":"info","msg":"siblings","a":{},"b":{},"c":{},"d":{}}}"#,
                 object("a", 30),
@@ -46300,7 +45302,6 @@ async fn log_json_record_view_shares_the_flatten_limit_across_a_record() {
                 object("c", 30),
                 object("d", 4)
             ),
-            // The nested object takes 1 + 60, leaving 3 for later siblings.
             format!(
                 r#"{{"level":"info","msg":"nested","outer":{{"inner":{}}},"next":{},"last":{}}}"#,
                 object("i", 60),
@@ -46422,7 +45423,6 @@ async fn log_json_record_view_styles_each_part_of_the_row() {
     assert_eq!(fg("Synced", "\"/a b\""), theme::green());
     assert_eq!(fg("Synced", "x1"), theme::text());
     assert_eq!(fg("Synced", "[1]"), theme::text());
-    // WARN tints the message and values; keys and the separator stay dim.
     assert_eq!(fg("Slow", "WARN"), theme::peach());
     assert_eq!(fg("Slow", "Slow"), theme::peach());
     assert_eq!(fg("Slow", "n="), theme::overlay1());
@@ -46431,7 +45431,6 @@ async fn log_json_record_view_styles_each_part_of_the_row() {
     assert_eq!(fg("Tick", "Tick"), theme::text());
     assert_eq!(fg("Up", "INFO"), theme::green());
 
-    // A match across a key and its value is highlighted as one.
     app.handle_key(press(KeyCode::Char('/'))).unwrap();
     for c in "n=3".chars() {
         app.handle_key(press(KeyCode::Char(c))).unwrap();
@@ -46481,7 +45480,7 @@ async fn log_search_highlight_maps_lowercase_matches_back_to_the_original_text()
     app.handle_key(press(KeyCode::Char('/'))).unwrap();
     app.handle_key(press(KeyCode::Char('i'))).unwrap();
     app.handle_key(press(KeyCode::Enter)).unwrap();
-    assert_eq!(app.logs.refresh_index(0).matched_lines(), 2);
+    assert_eq!(app.logs.refresh_index(None).matched_lines(), 2);
     let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
     terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
     let buffer = terminal.backend().buffer();
@@ -46510,7 +45509,6 @@ async fn log_json_record_view_does_not_depend_on_the_pretty_cache() {
     let (mut app, _rx) = test_app();
     app.mode = Mode::Logs;
     let line = r#"{"msg":"hi","a":{"b":[1,2,3]}}"#;
-    // The record row and its four styled parts fit; the indented form does not.
     app.logs.json_budget = line.len() + 30 + 4 * std::mem::size_of::<crate::app::RecordSpan>();
     shortcut_log_lines(&mut app, vec![line.into()]);
     app.handle_key(press(KeyCode::Char('J'))).unwrap();
@@ -46622,7 +45620,7 @@ async fn log_json_full_buffer_performance_and_cache_limits() {
     let before = app.logs.json_budget;
     let start = std::time::Instant::now();
     for _ in 0..1000 {
-        std::hint::black_box(app.logs.refresh_index(0).total_rows());
+        std::hint::black_box(app.logs.refresh_index(None).total_rows());
     }
     eprintln!(
         "JSON performance: 100000 records, toggle {toggle:?}, 1000 cached index refreshes {:?}, charged bytes {used}",
@@ -47118,7 +46116,6 @@ async fn explain_on_a_node_lists_its_unhealthy_pods() {
         node,
         "/api/v1/nodes/worker",
         vec![
-            // Only a query scoped to this node gets this node's pods.
             (
                 "/api/v1/pods?fieldSelector=spec.nodeName%3Dworker",
                 list(pod("crashy", "worker")),
@@ -47471,7 +46468,6 @@ async fn csr_decision_respects_deny_and_max_bulk_guardrails() {
     app.handle_key(press(KeyCode::Char('N'))).unwrap();
     assert_eq!(app.mode, Mode::Table);
     assert!(app.flash.contains("blocked by guardrail"), "{}", app.flash);
-    // The approve action is a different guardrail target and still runs.
     app.handle_key(press(KeyCode::Char('V'))).unwrap();
     assert_eq!(app.mode, Mode::Confirm);
 
@@ -47716,7 +46712,6 @@ async fn csr_bulk_approval_warns_before_the_per_request_details() {
         "warning not within the first lines: {label}"
     );
 
-    // Denying has nothing to warn about.
     app.handle_key(press(KeyCode::Esc)).unwrap();
     app.handle_key(press(KeyCode::Char('N'))).unwrap();
     assert!(!app.confirm_label.contains('⚠'), "{}", app.confirm_label);
@@ -48245,8 +47240,6 @@ async fn a_bookmark_reports_a_view_that_fails_to_open() {
     );
 }
 
-/// Chars of the drawn screen styled with the filter highlight, grouped into
-/// contiguous runs per line.
 fn highlighted_runs(buf: &ratatui::buffer::Buffer) -> Vec<String> {
     let hl = crate::theme::yellow();
     let mut runs = Vec::new();
@@ -48293,8 +47286,6 @@ async fn filter_highlights_the_match_in_whichever_column_matched() {
         );
     }
     let mut term = Terminal::new(TestBackend::new(160, 20)).unwrap();
-    // Both rows match every filter below; the selection bar repaints the
-    // cursor row, so the highlight is read from the other one.
     let mut draw = |app: &mut App| {
         term.draw(|f| crate::ui::draw(f, app)).unwrap();
         term.backend().buffer().clone()
@@ -48303,7 +47294,6 @@ async fn filter_highlights_the_match_in_whichever_column_matched() {
     retype_filter(&mut app, "4f2c");
     let buf = draw(&mut app);
     assert_eq!(highlighted_runs(&buf), ["4f2c"], "REVISION");
-    // Layered over the column style: the rest of the cell keeps its tint.
     let (x, y) = (0..buf.area.height)
         .flat_map(|y| (0..buf.area.width).map(move |x| (x, y)))
         .find(|&(x, y)| buf[(x, y)].fg == crate::theme::yellow())
@@ -48328,7 +47318,6 @@ async fn filter_highlights_the_match_in_whichever_column_matched() {
     }
 }
 
-/// Top-left cell of the first line containing `text`.
 fn find_text(buf: &ratatui::buffer::Buffer, text: &str) -> Option<(u16, u16)> {
     (0..buf.area.height).find_map(|y| {
         let line: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();

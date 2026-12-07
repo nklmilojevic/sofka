@@ -1,7 +1,5 @@
 use super::*;
 
-/// Interactive-shell entrypoint for `exec`/`debug`: prefer bash when the image
-/// ships it, otherwise fall back to sh, in a single `sh -c` invocation.
 pub(super) const SHELL_FALLBACK: &str = "command -v bash >/dev/null 2>&1 && exec bash || exec sh";
 
 pub(super) enum ActionPatch {
@@ -16,8 +14,6 @@ impl From<Patch<Value>> for ActionPatch {
 }
 
 impl App {
-    // ----- actions -------------------------------------------------------
-
     pub(super) fn request_delete(&mut self, force: bool) {
         if self.deny_readonly() || self.deny_revision_mutation() {
             return;
@@ -63,9 +59,6 @@ impl App {
         );
     }
 
-    /// A short "managed by X — recreated on delete" warning when any object in
-    /// the current delete selection is owned by Flux or a controller (so the
-    /// user knows deletion won't stick). `None` when nothing is managed.
     fn recreated_note(&self) -> Option<String> {
         let objs = self.action_target_objects();
         let managed: Vec<String> = objs.iter().filter_map(managed_by).collect();
@@ -78,8 +71,6 @@ impl App {
         })
     }
 
-    /// The objects targeted by a bulk-or-single action (marked rows, else the
-    /// selection), as owned clones.
     pub(super) fn action_target_objects(&self) -> Vec<DynamicObject> {
         if self.marked.is_empty() {
             self.selected_ref().cloned().into_iter().collect()
@@ -284,8 +275,6 @@ impl App {
             .map(|o| (o.metadata.name.clone().unwrap_or_default(), String::new()))
             .collect();
         let plural = self.kind_plural.clone();
-        // CSRs are cluster-scoped and have no namespace to match, so a rule
-        // with a `namespaces` filter applies to them instead of never matching.
         let Some(level) = self.guard_scope(action, &plural, &targets, ConfirmLevel::Plain, true)
         else {
             return;
@@ -299,8 +288,11 @@ impl App {
             many => many.len().to_string(),
         };
         let details = label.clone();
-        let warning = csr_access_warning(approve, &objs);
-        self.begin_guarded(
+        let prompt_prefix = Some(match csr_access_warning(approve, &objs) {
+            Some(w) => format!("{details}\n\n{w}"),
+            None => details,
+        });
+        self.begin_guarded_with(
             ConfirmAction::CsrDecision {
                 kind,
                 approve,
@@ -309,14 +301,12 @@ impl App {
             label,
             level,
             name_hint,
+            guardrails::GuardPromptOptions {
+                prompt_prefix,
+                prompt_separator: "\n\n",
+                ..Default::default()
+            },
         );
-        // The typed prompt replaces the confirm popup, so carry the review
-        // text into it. It scrolls to the bottom while typing, so the warning
-        // is repeated right above what to type.
-        if self.mode == Mode::Prompt {
-            let warning = warning.map(|w| format!("{w}\n\n")).unwrap_or_default();
-            self.prompt_label = format!("{details}\n\n{warning}{}", self.prompt_label);
-        }
     }
 
     pub(super) fn do_csr_decision(&mut self, kind: Kind, approve: bool, objs: Vec<DynamicObject>) {
@@ -410,10 +400,6 @@ impl App {
         self.pending = Some(Suspend::Shell(argv));
     }
 
-    /// Navigate to the node the selected row names (k9s `o`). Which field
-    /// holds the name comes from the node-reference table — pods name theirs
-    /// in the spec, and `[views."…"].node` says where for any other kind — so
-    /// this stays one jump rather than a branch per kind.
     pub(super) fn show_node(&mut self) {
         let Some(pointer) = self.node_pointer() else {
             self.flash_warn("this kind names no node (see views.\"…\".node)");
@@ -422,8 +408,6 @@ impl App {
         self.show_node_at(&pointer);
     }
 
-    /// The jump itself, for callers that already resolved the pointer (`enter`
-    /// does, to decide between this and the detail view).
     pub(super) fn show_node_at(&mut self, pointer: &str) {
         let Some(obj) = self.selected_ref() else {
             return;
@@ -436,8 +420,6 @@ impl App {
         );
         let node = match value {
             Some(Value::String(name)) if !name.is_empty() => name,
-            // Landing on something that isn't a name is a bad pointer, not a
-            // row still waiting for a node — say which.
             Some(_) => {
                 self.flash_warn(&format!("{pointer} on {target} is not a node name"));
                 return;
@@ -450,7 +432,6 @@ impl App {
         self.goto_node(&node, format!("node of {target}"));
     }
 
-    /// Jump to the selected object's controller/owner (k9s Shift-J).
     pub(super) fn jump_owner(&mut self) {
         let Some(obj) = self.selected_ref() else {
             return;
@@ -486,8 +467,6 @@ impl App {
         self.start_watch();
     }
 
-    /// Copy the (filtered) log buffer to the clipboard (k9s `c` in logs),
-    /// or only the selected lines while a `V` selection is open.
     pub(super) fn copy_logs(&mut self) {
         let selecting = self.logs.selecting();
         let (text, n) = if selecting {
@@ -509,7 +488,6 @@ impl App {
         );
     }
 
-    /// Save the filtered log buffer to `save_dir` (k9s Ctrl-S).
     pub(super) fn save_logs(&mut self) {
         let text = self.filtered_log_text();
         if text.is_empty() {
@@ -520,8 +498,6 @@ impl App {
         self.save_text(text, &title, "log", "logs");
     }
 
-    /// Save the whole open document to `save_dir`, as rendered and ignoring
-    /// the search, like [`Self::copy_doc`].
     pub(super) fn save_doc(&mut self) {
         let text = self.doc_text();
         if text.is_empty() {
@@ -537,13 +513,8 @@ impl App {
         self.save_text(text, &title, ext, "document");
     }
 
-    /// Write `text` off the UI thread to `sofka-<title>-<ts>.<ext>` in
-    /// `save_dir`, creating the directory first.
     fn save_text(&mut self, text: String, title: &str, ext: &str, what: &'static str) {
         let claim = self.claim_status(format!("saving {what}…"));
-        // Saving is a one-shot file operation, not part of the live log
-        // stream. Leaving Logs bumps `log_gen`, but must not drop this result
-        // and strand its progress flash.
         let genr = self.generation;
         let tx = self.tx.clone();
         let ts = k8s_openapi::jiff::Timestamp::now().as_second();
@@ -583,10 +554,6 @@ impl App {
         self.logs.shown_text(0..=usize::MAX).0
     }
 
-    /// Copy the current single-document view (YAML/describe/diff/events) to
-    /// the clipboard (k9s `c` in those views). Copies the whole document — the
-    /// `/` search highlights in place, it doesn't filter, so there is no
-    /// "matching subset" to copy. An open `V` selection copies only its lines.
     pub(super) fn copy_doc(&mut self) {
         let selected = self
             .detail
@@ -619,7 +586,6 @@ impl App {
             .join("\n")
     }
 
-    /// Copy the selected resource's name to the system clipboard (k9s `c`).
     pub(super) fn copy_name(&mut self) {
         let Some(obj) = self.selected_ref() else {
             return;
@@ -654,7 +620,6 @@ impl App {
         });
     }
 
-    /// Previous-container logs for the selected pod (k9s `p` on a pod row).
     pub(super) fn open_previous_logs(&mut self) {
         if self.kind_plural != "pods" {
             self.flash_warn("previous logs are for pods (use the container picker elsewhere)");
@@ -677,9 +642,6 @@ impl App {
         );
     }
 
-    /// Rollout-restart a workload by stamping the template annotation (k9s `r`).
-    /// Confirmed (y/n) before running, so an accidental keypress can't restart
-    /// a workload — and configurable via `restart` guardrails.
     pub(super) fn request_restart(&mut self) {
         if self.deny_readonly() {
             return;
@@ -710,7 +672,6 @@ impl App {
         );
     }
 
-    /// Apply the restart annotation to each confirmed workload.
     pub(super) fn do_restart(&mut self, kind: Kind, targets: Vec<(String, String)>) {
         let now = k8s_openapi::jiff::Timestamp::now().to_string();
         let label = match targets.as_slice() {
@@ -730,7 +691,6 @@ impl App {
         );
     }
 
-    /// Open the Set-Image picker for the selected workload/pod (k9s `i`).
     pub(super) fn request_set_image(&mut self) {
         if self.deny_readonly() {
             return;
@@ -790,9 +750,9 @@ impl App {
         self.mode = Mode::SetImage;
     }
 
-    /// `i` on a Flux HelmRelease prompts for `spec.chart.spec.version`. A
-    /// release using `spec.chartRef` takes its version from the referenced
-    /// source, so there is nothing to set on the HelmRelease itself.
+    // `i` on a Flux HelmRelease prompts for `spec.chart.spec.version`. A
+    // release using `spec.chartRef` takes its version from the referenced
+    // source, so there is nothing to set on the HelmRelease itself.
     fn request_chart_version(&mut self) {
         let Some(obj) = self.selected_ref() else {
             return;
@@ -907,10 +867,6 @@ impl App {
         );
     }
 
-    /// `e` in a YAML or describe view edits the object the document shows,
-    /// not the table row, which can move while the watch is still filling.
-    /// Reads the live object first to verify it was not replaced under the
-    /// same name and to get its latest `resourceVersion`.
     pub(super) fn request_document_edit(&mut self) {
         if !self.document_editable()
             || self.deny_readonly()
@@ -938,7 +894,6 @@ impl App {
         }));
     }
 
-    /// The identity check for [`Self::request_document_edit`] came back.
     pub(super) fn edit_document_object(&mut self, result: Result<Box<DynamicObject>, String>) {
         if self.mode != Mode::Detail || !self.document_editable() || self.deny_readonly() {
             return;
@@ -986,8 +941,6 @@ impl App {
         if self.deny_readonly() {
             return;
         }
-        // Shell is gated by guardrails (deny / confirm) but has no default
-        // confirmation, so an unguarded shell opens straight away.
         let targets = [(name.clone(), ns.clone())];
         let Some(level) = self.guard("shell", "pods", &targets, ConfirmLevel::None) else {
             return;
@@ -1008,8 +961,6 @@ impl App {
         );
     }
 
-    /// Shell into `pod`, optionally pinned to `container` (k9s-style `-c`).
-    /// Shared by the plain pod-row shell (`s`) and the per-container picker.
     pub(super) fn exec_into(&mut self, ns: String, pod: String, container: Option<String>) {
         if self.deny_readonly() {
             return;
@@ -1037,16 +988,10 @@ impl App {
         self.pending = Some(Suspend::Shell(argv));
     }
 
-    /// `:debug` — attach an ephemeral debug container to the selected pod via
-    /// `kubectl debug`, prompting for the image (prefilled with the configured
-    /// default). `target` pins `--target=<container>` when launched from the
-    /// container picker. Gated by read-only mode and the `debug` guardrail.
     pub(super) fn request_debug(&mut self, target: Option<String>) {
         if self.deny_readonly() {
             return;
         }
-        // On a node, `:debug` launches a privileged node debug pod instead of
-        // an in-pod ephemeral container.
         if self.kind_plural == "nodes" {
             self.request_node_debug();
             return;
@@ -1130,10 +1075,10 @@ impl App {
         );
     }
 
-    /// Launch `kubectl debug` for the ephemeral container: suspends the TUI and
-    /// shells out interactively, exactly like exec/attach. The ephemeral
-    /// container persists on the pod (Kubernetes can't remove it) until the pod
-    /// is recreated — so there's nothing for sofka to clean up afterwards.
+    // Launch `kubectl debug` for the ephemeral container: suspends the TUI and
+    // shells out interactively, exactly like exec/attach. The ephemeral
+    // container persists on the pod (Kubernetes can't remove it) until the pod
+    // is recreated — so there's nothing for sofka to clean up afterwards.
     pub(super) fn do_debug(
         &mut self,
         ns: String,
@@ -1162,8 +1107,6 @@ impl App {
         if let Some(p) = &self.debug.profile {
             argv.push(format!("--profile={p}"));
         }
-        // No configured command = an interactive shell (bash if the image has
-        // it, else sh), mirroring the pod shell; otherwise the configured argv.
         if self.debug.command.is_empty() {
             argv.extend(["--".into(), "sh".into(), "-c".into(), SHELL_FALLBACK.into()]);
         } else {
@@ -1176,10 +1119,10 @@ impl App {
         });
     }
 
-    /// `:debug` on a node — preview and confirm the host access a node debug
-    /// pod grants, then launch it. A node debugger is privileged by design
-    /// (host filesystem at `/host`, host PID/network/IPC), so this always
-    /// confirms, on top of any `node-debug` guardrail.
+    // `:debug` on a node — preview and confirm the host access a node debug
+    // pod grants, then launch it. A node debugger is privileged by design
+    // (host filesystem at `/host`, host PID/network/IPC), so this always
+    // confirms, on top of any `node-debug` guardrail.
     pub(super) fn request_node_debug(&mut self) {
         let Some(obj) = self.selected_ref() else {
             return;
@@ -1213,9 +1156,9 @@ impl App {
         );
     }
 
-    /// Launch `kubectl debug node/<node>` and suspend into it, pinning a unique
-    /// `-c` container name so `:debug-clean` deletes only debugger pods sofka
-    /// itself created (kubectl leaves them running after the session).
+    // Launch `kubectl debug node/<node>` and suspend into it, pinning a unique
+    // `-c` container name so `:debug-clean` deletes only debugger pods sofka
+    // itself created (kubectl leaves them running after the session).
     pub(super) fn do_node_debug(
         &mut self,
         node: String,
@@ -1251,9 +1194,6 @@ impl App {
         self.pending = Some(Suspend::Shell(argv));
     }
 
-    /// `:debug-clean` — delete the node debugger pods sofka launched this
-    /// session, gated by read-only mode and the `delete` guardrail on `pods`.
-    /// No-op with a flash when none were launched.
     pub(super) fn request_debug_cleanup(&mut self) {
         if self.deny_readonly() {
             return;
@@ -1289,9 +1229,6 @@ impl App {
         self.begin_guarded(ConfirmAction::CleanupDebuggers, label, level, hint);
     }
 
-    /// Delete every `node-debugger-*` pod scheduled on a tracked node, in its
-    /// tracked namespace, carrying the unique container name sofka minted for
-    /// it. Keeps failed entries tracked so `:debug-clean` can be retried.
     pub(super) fn do_cleanup_debuggers(&mut self) {
         let targets = self.launched_node_debuggers.clone();
         if targets.is_empty() {
@@ -1450,9 +1387,6 @@ impl App {
         self.mode = Mode::PortForwardPicker;
     }
 
-    /// Start a native background port-forward over `kube-rs` WebSockets (not a
-    /// foreground `Suspend::Shell` — a forward keeps running while you browse).
-    /// `config_name` links the forward back to its `[[forwards]]` entry.
     pub(super) fn start_port_forward_named(
         &mut self,
         ns: String,
@@ -1531,20 +1465,12 @@ impl App {
         self.start_port_forward_named(ns, target, ports, None)
     }
 
-    /// Whether the `[[forwards]]` entry named `name` has a live child.
     pub(super) fn forward_running(&self, name: &str) -> bool {
         self.port_forwards
             .iter()
             .any(|pf| pf.config_name.as_deref() == Some(name))
     }
 
-    /// Whether any live port-forward targets the given `(namespace, name)` on
-    /// the current cluster and resource kind. Used by the table renderer to
-    /// mark forwarded rows. Matched by both context name and cluster URL so
-    /// neither a context name remap nor same-server-different-credentials
-    /// causes a false marker. The `kind_plural` distinguishes `svc/web` from
-    /// `pod/web` so a forward on a service doesn't mark a pod with the same
-    /// name and vice-versa.
     pub fn has_port_forward(&self, ns: &str, name: &str, kind_plural: &str) -> bool {
         let ctx = &self.cluster.context;
         let url = &self.cluster.cluster_url;
@@ -1558,7 +1484,6 @@ impl App {
         })
     }
 
-    /// Start one saved forward by its config index.
     pub(super) fn start_configured_forward(&mut self, idx: usize) {
         let Some(f) = self.forwards_cfg.get(idx).cloned() else {
             return;
@@ -1570,9 +1495,6 @@ impl App {
         self.start_port_forward_named(f.namespace, f.target, f.ports, Some(f.name));
     }
 
-    /// Start every `autostart = true` saved forward that applies to the
-    /// current context and isn't already running. Called on connect and
-    /// after a context switch.
     pub fn start_autostart_forwards(&mut self) {
         if !self.cluster.connected {
             return;
@@ -1590,8 +1512,6 @@ impl App {
         }
     }
 
-    /// Saved forwards with no live child, as `(config index, entry)` — the
-    /// "stopped" tail of the `:pf` list.
     pub fn stopped_configured_forwards(&self) -> Vec<(usize, &crate::config::Forward)> {
         self.forwards_cfg
             .iter()
@@ -1600,9 +1520,6 @@ impl App {
             .collect()
     }
 
-    /// Reconcile live native port-forwards: drop any whose task terminated and
-    /// surface reconnect, recovery, or error state transitions in the status
-    /// bar. Called on every tick and on `Msg::PortForwardUpdate`.
     pub fn reap_port_forwards(&mut self) {
         use crate::k8s::portforward::ForwardState;
 
@@ -1653,8 +1570,6 @@ impl App {
         }
     }
 
-    /// Cleanly stop and drop every active port-forward (used on context switch
-    /// and app exit).
     pub fn stop_all_port_forwards(&mut self) {
         for mut pf in self.port_forwards.drain(..) {
             pf.stop();
@@ -1665,16 +1580,12 @@ impl App {
         }
     }
 
-    /// Cancel active upstream WebSocket streams before job-control suspend
-    /// (`Ctrl-Z`) while keeping local listeners bound.
     pub fn suspend_port_forwards(&mut self) {
         for pf in &self.port_forwards {
             pf.handle.suspend();
         }
     }
 
-    /// Wake all running port-forwards after `fg`, sleep wake, or credential
-    /// renewal so they re-verify and reconnect immediately.
     pub fn resume_port_forwards(&mut self) {
         for pf in &self.port_forwards {
             pf.handle.resume();
@@ -1687,9 +1598,6 @@ impl App {
         self.mode = Mode::PortForwards;
     }
 
-    /// The `:pf` list is the running forwards followed by the saved-but-
-    /// stopped `[[forwards]]` entries; `x`/`s` stops a running one, `⏎`/`s`
-    /// starts a stopped one.
     pub(super) fn key_port_forwards(&mut self, key: KeyInput) {
         let running = self.port_forwards.len();
         let len = running + self.stopped_configured_forwards().len();
@@ -1702,8 +1610,6 @@ impl App {
                     return;
                 };
                 if i < running {
-                    // Enter on a running forward is a no-op, not a stop — a
-                    // reflexive ⏎ shouldn't kill a tunnel.
                     if key.action == Some(Action::Toggle) {
                         self.stop_selected_port_forward();
                     }
@@ -1717,8 +1623,6 @@ impl App {
     }
 
     pub(super) fn open_skins(&mut self) {
-        // An alias such as `latte` names the same built-in palette as its
-        // listed full name, so fall back to comparing the palettes.
         let current = self.active_skin.as_deref().and_then(|active| {
             let palette = crate::theme::builtin(&active.trim().to_ascii_lowercase())?;
             self.skin_list
@@ -1735,7 +1639,6 @@ impl App {
         } else {
             Some(current.unwrap_or(0))
         });
-        // Reopening from the palette mid-preview keeps the original origin.
         if self.skin_preview_origin.is_none() {
             self.skin_preview_origin = Some((self.active_skin.clone(), crate::theme::snapshot()));
         }
@@ -1790,7 +1693,6 @@ impl App {
         }
     }
 
-    /// Reinstall the skin that was active when the picker opened.
     pub(super) fn cancel_skin_preview(&mut self) {
         if let Some((active, palette)) = self.skin_preview_origin.take() {
             crate::theme::set(palette);
@@ -1798,8 +1700,6 @@ impl App {
         }
     }
 
-    /// Install the highlighted skin while the picker is open, without making
-    /// it the session skin; `esc` restores the palette captured on open.
     fn preview_selected_skin(&mut self) {
         let Some(name) = self
             .skin_state
@@ -1829,17 +1729,12 @@ impl App {
         let palette = crate::theme::resolve_skin(Some(name), &self.skin_colors);
         crate::theme::set(palette);
         self.skin_preview_origin = None;
-        // A manual choice becomes the session skin, so it survives context
-        // switches into contexts without a config skin override.
         self.session_skin = Some(name.to_string());
         self.active_skin = Some(name.to_string());
         self.flash = format!("skin: {name}");
         self.flash_err = false;
     }
 
-    /// Re-resolve the skin when the context changes: a skin named by a
-    /// cluster/context override file wins, otherwise the session skin (config
-    /// `skin.name`, the auto-detected default, or the last `:skin` choice).
     pub(super) fn apply_context_skin(&mut self, override_skin: Option<String>) {
         let Some(name) = override_skin.or_else(|| self.session_skin.clone()) else {
             return;
@@ -1848,7 +1743,6 @@ impl App {
             self.flash_warn(&format!("unknown skin '{name}' in config"));
             return;
         }
-        // The context's skin replaces any picker preview outright.
         self.skin_preview_origin = None;
         let palette = crate::theme::resolve_skin(Some(&name), &self.skin_colors);
         crate::theme::set(palette);
@@ -1856,7 +1750,6 @@ impl App {
     }
 }
 
-/// Which lifecycle event is applying a resolved configuration to [`App`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigApplyMode {
     Startup,
@@ -1864,7 +1757,6 @@ pub enum ConfigApplyMode {
     ContextSwitch,
 }
 
-/// Warnings collected while applying a [`crate::config::Resolved`] config.
 #[derive(Debug, Default)]
 pub struct AppliedConfig {
     pub warnings: Vec<String>,
@@ -1872,10 +1764,6 @@ pub struct AppliedConfig {
 }
 
 impl App {
-    /// Apply a resolved configuration to [`App`]. Shared across startup,
-    /// `:reload`, and `:ctx` switches so all three paths stay in sync; `mode`
-    /// gates only intentional lifecycle differences (startup-only session
-    /// toggles and journal setup, skin precedence, and layout pruning).
     pub fn apply_config(
         &mut self,
         resolved: crate::config::Resolved,
@@ -1915,12 +1803,9 @@ impl App {
         let logs_fullscreen = cfg.logs.fullscreen;
         self.apply_logs_config(cfg.logs);
         if matches!(mode, ConfigApplyMode::Startup) {
-            // Seed the session toggle once; later `F` presses (and per-context
-            // config reloads) don't fight the user's in-session choice.
             self.logs.fullscreen = logs_fullscreen;
         }
         self.fleet_cfg = cfg.fleet;
-        // Running forwards keep running; config updates only refresh saved definitions.
         self.forwards_cfg = cfg.forwards;
         self.notify_cfg = cfg.notify;
         self.apply_preview_config(cfg.preview, mode);
@@ -1944,13 +1829,17 @@ impl App {
 
         let (log_provider, provider_warnings) =
             crate::providers::compile(cfg.providers.logs.as_ref());
-        self.log_provider = log_provider;
         warnings.extend(provider_warnings);
 
         let (log_link, link_warnings) = crate::providers::compile_link(cfg.providers.logs.as_ref());
-        self.log_link = log_link;
-        self.log_provider_configured = cfg.providers.logs.is_some();
         warnings.extend(link_warnings);
+
+        self.log_backend = match (cfg.providers.logs.as_ref(), log_provider, log_link) {
+            (_, _, Some(link)) => LogBackendState::Link(link),
+            (_, Some(provider), None) => LogBackendState::Stream(Box::new(provider)),
+            (Some(_), None, None) => LogBackendState::Invalid,
+            (None, None, None) => LogBackendState::Unconfigured,
+        };
 
         let (metrics_provider, metrics_warnings) =
             crate::providers::compile_metrics(cfg.providers.metrics.as_ref());
@@ -1974,10 +1863,6 @@ impl App {
             cfg.skin.cursor.as_deref(),
         ));
         if matches!(mode, ConfigApplyMode::Reload)
-            // The skin named by the base config (if any) becomes the session skin
-            // again — a reload is an explicit "use what the files say now". With
-            // none configured, the current session skin (auto-detected or the last
-            // `:skin` choice) stays put.
             && let Some(name) = self.config.resolve_read_only("", "").config.skin.name
         {
             self.session_skin = Some(name);
@@ -2009,12 +1894,6 @@ impl App {
         }
     }
 
-    /// `:reload` — re-read the configuration from disk and apply it live:
-    /// aliases, plugins, custom views, the log provider, skin (+ per-swatch overrides),
-    /// background fill, and read-only mode. Launch defaults (`default_namespace`/`default_resource`)
-    /// are deliberately not re-applied — a reload must never yank the current
-    /// view. A reload that fails validation keeps the last known-good config
-    /// active and reports the precise error (file, key, what's wrong) instead.
     pub(super) fn reload_config(&mut self) {
         let loader = match self.config.reload() {
             Ok(l) => l,
@@ -2044,9 +1923,6 @@ impl App {
         }
     }
 
-    /// `:config` — a document view of the configuration currently in effect:
-    /// every source path (and whether it loaded), the active skin and mode,
-    /// and any validation errors/warnings from the last (re)load.
     pub(super) fn open_config_info(&mut self) {
         self.set_return_mode();
         let mut lines: Vec<String> = vec!["Sources".into()];
@@ -2132,7 +2008,6 @@ impl App {
         self.mode = Mode::Detail;
     }
 
-    /// Stop (kill) the selected forward. Others keep running.
     pub(super) fn stop_selected_port_forward(&mut self) {
         let Some(i) = self.pf_state.selected() else {
             return;
@@ -2144,8 +2019,6 @@ impl App {
         pf.stop();
         self.flash = format!("stopped port-forward {}", pf.label());
         self.flash_err = false;
-        // A stopped configured forward reappears in the stopped tail, so
-        // clamp against the combined list.
         let len = self.port_forwards.len() + self.stopped_configured_forwards().len();
         self.pf_state
             .select(if len == 0 { None } else { Some(i.min(len - 1)) });
@@ -2183,9 +2056,6 @@ impl App {
         );
     }
 
-    /// `t` on a pod row: open the file-transfer menu for the selected pod,
-    /// pinned to its default container; the container picker's `t` picks
-    /// another one.
     pub(super) fn request_transfer(&mut self) {
         let Some(obj) = self.selected_ref() else {
             return;
@@ -2196,8 +2066,6 @@ impl App {
         self.open_transfer_menu(ns, name, container);
     }
 
-    /// Open the download/upload choice for `pod`. A menu rather than a prompt
-    /// straight away, so the direction is always an explicit, visible choice.
     pub(super) fn open_transfer_menu(
         &mut self,
         ns: String,
@@ -2241,67 +2109,67 @@ impl App {
                     return;
                 };
                 match choice {
-                    Some("Download from pod") => self.prompt_transfer(ns, pod, container, false),
-                    // Upload writes into the container's filesystem — a
-                    // mutation, unlike download.
-                    Some("Upload to pod") if !self.deny_readonly() => {
-                        self.prompt_transfer(ns, pod, container, true);
+                    Some("Download from pod") => {
+                        self.prompt_transfer(ns, pod, container, TransferDirection::Download)
                     }
-                    _ => {} // "Cancel" or nothing selected — do nothing.
+                    Some("Upload to pod") if !self.deny_readonly() => {
+                        self.prompt_transfer(ns, pod, container, TransferDirection::Upload);
+                    }
+                    _ => {}
                 }
             }
             _ => {}
         }
     }
 
-    /// First of the two transfer prompts: the source path (remote for a
-    /// download, local for an upload). `key_prompt` chains into the
-    /// destination prompt with the answer.
     pub(super) fn prompt_transfer(
         &mut self,
         ns: String,
         pod: String,
         container: Option<String>,
-        upload: bool,
+        direction: TransferDirection,
     ) {
         let target = match &container {
             Some(c) => format!("{pod}:{c}"),
             None => pod.clone(),
         };
-        self.prompt_label = if upload {
-            format!("Upload to {target} — local file:")
-        } else {
-            format!("Download from {target} — remote path:")
+        self.prompt_label = match direction {
+            TransferDirection::Upload => format!("Upload to {target} — local file:"),
+            TransferDirection::Download => format!("Download from {target} — remote path:"),
         };
         self.prompt_input.clear();
         self.arm_prompt(PromptKind::Transfer {
             ns,
             pod,
             container,
-            upload,
-            src: None,
+            direction,
+            step: TransferPromptStep::Source,
         });
         self.mode = Mode::Prompt;
     }
 
-    /// Run the fully-specified transfer. Downloads start straight away; an
-    /// upload writes into the pod, so it passes through the `transfer`
-    /// guardrail first (no default confirmation, like shell).
     pub(super) fn do_transfer(
         &mut self,
         ns: String,
         pod: String,
         container: Option<String>,
-        upload: bool,
+        direction: TransferDirection,
         src: String,
         dest: String,
     ) {
-        if let Err(e) = self.cp_argv(&ns, &pod, container.as_deref(), upload, &src, &dest) {
+        if let Err(e) = self.cp_argv(
+            &ns,
+            &pod,
+            container.as_deref(),
+            direction.is_upload(),
+            &src,
+            &dest,
+        ) {
             self.flash_warn(&e);
             return;
         }
-        if !upload {
-            self.start_transfer(ns, pod, container, false, src, dest);
+        if !direction.is_upload() {
+            self.start_transfer(ns, pod, container, TransferDirection::Download, src, dest);
             return;
         }
         let targets = [(pod.clone(), ns.clone())];
@@ -2315,7 +2183,7 @@ impl App {
                 ns,
                 pod,
                 container,
-                upload: true,
+                direction: TransferDirection::Upload,
                 src,
                 dest,
             },
@@ -2325,12 +2193,12 @@ impl App {
         );
     }
 
-    /// `kubectl exec` up to and including `--`, pinned to the active context.
-    /// What a script's argv is appended to.
-    ///
-    /// `stdin` asks for `-i`, which is not a convenience: a script that has to
-    /// notice sofka went away can only do it by reading end-of-input, and
-    /// without a stdin stream it gets that immediately.
+    // `kubectl exec` up to and including `--`, pinned to the active context.
+    // What a script's argv is appended to.
+    //
+    // `stdin` asks for `-i`, which is not a convenience: a script that has to
+    // notice sofka went away can only do it by reading end-of-input, and
+    // without a stdin stream it gets that immediately.
     pub(super) fn exec_prefix(
         &self,
         ns: &str,
@@ -2351,10 +2219,10 @@ impl App {
         argv
     }
 
-    /// Validate paths and build the `kubectl cp` argv for a transfer, pinned
-    /// to the active context. `--` terminates flag parsing before paths, and
-    /// `:` is rejected because `kubectl cp` splits on `:` to separate pod from
-    /// path.
+    // Validate paths and build the `kubectl cp` argv for a transfer, pinned
+    // to the active context. `--` terminates flag parsing before paths, and
+    // `:` is rejected because `kubectl cp` splits on `:` to separate pod from
+    // path.
     pub(super) fn cp_argv(
         &self,
         ns: &str,
@@ -2392,53 +2260,46 @@ impl App {
         Ok(argv)
     }
 
-    /// Run `kubectl cp` off-thread, reporting progress and flashing the
-    /// outcome. Not a foreground `Suspend::Shell` — cp is non-interactive
-    /// (and silent on success), and a large copy would otherwise freeze the
-    /// UI for its whole duration.
-    ///
-    /// Silent for its whole duration is also why it is measured: `cp` reports
-    /// nothing between "started" and "finished", so `super::transfer` samples
-    /// the destination instead and the size column of the row it came from
-    /// fills as the bytes land.
+    // Run `kubectl cp` off-thread, reporting progress and flashing the
+    // outcome. Not a foreground `Suspend::Shell` — cp is non-interactive
+    // (and silent on success), and a large copy would otherwise freeze the
+    // UI for its whole duration.
+    //
+    // Silent for its whole duration is also why it is measured: `cp` reports
+    // nothing between "started" and "finished", so `super::transfer` samples
+    // the destination instead and the size column of the row it came from
+    // fills as the bytes land.
     pub(super) fn start_transfer(
         &mut self,
         ns: String,
         pod: String,
         container: Option<String>,
-        upload: bool,
+        direction: TransferDirection,
         src: String,
         dest: String,
     ) {
-        let job = match self.begin_transfer(ns, pod, container, upload, src, dest) {
+        let job = match self.begin_transfer(ns, pod, container, direction, src, dest) {
             Ok(job) => job,
             Err(e) => {
                 self.flash_warn(&e);
                 return;
             }
         };
-        // Never under test: `kubectl cp` here would reach the developer's own
-        // current context. Everything the tests need is either in the job
-        // (which they build the same way) or in the messages the task would
-        // have sent, which they feed by hand.
         if !cfg!(test) {
             tokio::spawn(super::transfer::run_transfer(job));
         }
     }
 
-    /// Claim the status bar, register the row the bar goes on, and gather
-    /// everything the background copy needs. Separate from the spawn so a
-    /// test can check the wiring — which end is which, which exec asks for
-    /// stdin — without a cluster to run it against.
     pub(super) fn begin_transfer(
         &mut self,
         ns: String,
         pod: String,
         container: Option<String>,
-        upload: bool,
+        direction: TransferDirection,
         src: String,
         dest: String,
     ) -> Result<super::transfer::TransferJob, String> {
+        let upload = direction.is_upload();
         let argv = self.cp_argv(&ns, &pod, container.as_deref(), upload, &src, &dest)?;
         let (from, to) = (&argv[argv.len() - 2], &argv[argv.len() - 1]);
         let label = format!("copying {from} → {to}");
@@ -2451,8 +2312,6 @@ impl App {
         let known = self.register_transfer(claim, label, upload, &src);
         Ok(super::transfer::TransferJob {
             cp: argv,
-            // `-i` for an upload only: its watcher stops when stdin closes,
-            // and a download's one-shot `du` has nothing to wait for.
             exec: self.exec_prefix(&ns, &pod, container.as_deref(), upload),
             upload,
             src,
@@ -2464,11 +2323,6 @@ impl App {
         })
     }
 
-    /// Open the `t` action menu (Flux suspend/resume, CronJob
-    /// trigger/suspend/resume) for the marked rows, or the current selection
-    /// if none are marked. A menu, not a single-key toggle — suspending
-    /// something always takes an explicit, visible choice (`j`/`k` + Enter)
-    /// rather than one accidental keystroke.
     pub(super) fn request_flux_menu(&mut self) {
         if self.deny_readonly() {
             return;
@@ -2581,7 +2435,7 @@ impl App {
                         }
                     }
                     Some("Trigger now") => self.do_trigger_cronjobs(objects),
-                    _ => {} // "Cancel" or nothing selected — do nothing.
+                    _ => {}
                 }
             }
             _ => {}
@@ -2592,10 +2446,6 @@ impl App {
         let Some(kind) = self.kind.clone() else {
             return;
         };
-        // `request_flux_menu` checks this, but the menu stays open across
-        // watch updates: if the selected row is deleted while it's up, Enter
-        // would otherwise flash "suspended 0 …" for a patch loop that ran zero
-        // times.
         if targets.is_empty() {
             return;
         }
@@ -2631,13 +2481,12 @@ impl App {
         );
     }
 
-    /// Request Flux reconciliation. Force also requests a Helm install or upgrade.
     pub(super) fn do_flux_reconcile(&mut self, targets: Vec<(String, String)>, force: bool) {
         let Some(kind) = self.kind.clone() else {
             return;
         };
         if targets.is_empty() {
-            return; // see `do_flux_suspend`
+            return;
         }
         let now = k8s_openapi::jiff::Timestamp::now().to_string();
         let action = if force {
@@ -2659,7 +2508,6 @@ impl App {
         };
         let claim = self.claim_status(progress);
         self.clear_marks();
-        // The controller processes the annotations after the patch succeeds.
         let ok_message = if targets.len() == 1 {
             format!("{action} requested: {}", targets[0].0)
         } else {
@@ -2675,12 +2523,12 @@ impl App {
         );
     }
 
-    /// Suspend/resume an ArgoCD Application or ApplicationSet. Applications
-    /// stash `spec.syncPolicy.automated` into a base64 annotation on suspend
-    /// and restore it on resume — so `prune`, `selfHeal`, and `allowEmpty`
-    /// survive the round-trip. ApplicationSets stash `applicationsSync` and set
-    /// it to `create-only` on suspend (no `none` mode exists). Each target is
-    /// GET-then-patched so the stash is built from the live object.
+    // Suspend/resume an ArgoCD Application or ApplicationSet. Applications
+    // stash `spec.syncPolicy.automated` into a base64 annotation on suspend
+    // and restore it on resume — so `prune`, `selfHeal`, and `allowEmpty`
+    // survive the round-trip. ApplicationSets stash `applicationsSync` and set
+    // it to `create-only` on suspend (no `none` mode exists). Each target is
+    // GET-then-patched so the stash is built from the live object.
     pub(super) fn do_argocd_suspend(
         &mut self,
         kind: Kind,
@@ -2689,7 +2537,7 @@ impl App {
         from_argocd: bool,
     ) {
         if targets.is_empty() {
-            return; // see `do_flux_suspend`
+            return;
         }
         let plural = kind.ar.plural.clone();
         let label = self.action_label(&targets);
@@ -2762,10 +2610,10 @@ impl App {
         });
     }
 
-    /// Ask the ArgoCD controller to re-compare Applications against Git. The
-    /// patch only requests a comparison, so it does not confirm; with
-    /// automated sync enabled, an OutOfSync result then syncs (and prunes, if
-    /// configured) as the next periodic reconcile would.
+    // Ask the ArgoCD controller to re-compare Applications against Git. The
+    // patch only requests a comparison, so it does not confirm; with
+    // automated sync enabled, an OutOfSync result then syncs (and prunes, if
+    // configured) as the next periodic reconcile would.
     pub(super) fn do_argocd_refresh(
         &mut self,
         kind: Kind,
@@ -2774,7 +2622,7 @@ impl App {
         from_argocd: bool,
     ) {
         if targets.is_empty() {
-            return; // see `do_flux_suspend`
+            return;
         }
         let plural = kind.ar.plural.clone();
         let now = k8s_openapi::jiff::Timestamp::now().to_string();
@@ -2812,13 +2660,13 @@ impl App {
         );
     }
 
-    /// Trigger an ArgoCD Application sync by patching the top-level `operation`
-    /// field — the same mechanism the ArgoCD API server's `SyncApplication`
-    /// endpoint uses. Each target is GET-then-patched so `syncOptions` and
-    /// `retry` are copied from the live `spec.syncPolicy` (the controller reads
-    /// them only from `operation`, while filling in the revision from
-    /// `spec.source`). A target whose operation is still pending or running is
-    /// refused, as `SyncApplication` does; the other targets still sync.
+    // Trigger an ArgoCD Application sync by patching the top-level `operation`
+    // field — the same mechanism the ArgoCD API server's `SyncApplication`
+    // endpoint uses. Each target is GET-then-patched so `syncOptions` and
+    // `retry` are copied from the live `spec.syncPolicy` (the controller reads
+    // them only from `operation`, while filling in the revision from
+    // `spec.source`). A target whose operation is still pending or running is
+    // refused, as `SyncApplication` does; the other targets still sync.
     pub(super) fn do_argocd_sync(
         &mut self,
         kind: Kind,
@@ -2828,7 +2676,7 @@ impl App {
         resources: Vec<crate::argocd::ResourceRef>,
     ) {
         if targets.is_empty() {
-            return; // see `do_flux_suspend`
+            return;
         }
         let plural = kind.ar.plural.clone();
         let (verb, suffix) = if prune {
@@ -2913,9 +2761,6 @@ impl App {
         });
     }
 
-    /// Ask before a pruning sync: it deletes every resource the Application
-    /// manages that is no longer in Git (or only the targeted resources in a
-    /// selective sync). Gated by `prune` guardrails.
     pub(super) fn request_argocd_sync_prune(
         &mut self,
         kind: Kind,
@@ -2924,7 +2769,7 @@ impl App {
         resources: Vec<crate::argocd::ResourceRef>,
     ) {
         if targets.is_empty() {
-            return; // see `do_flux_suspend`
+            return;
         }
         let plural = kind.ar.plural.clone();
         let Some(level) = self.guard("prune", &plural, &targets, ConfirmLevel::Plain) else {
@@ -2973,15 +2818,12 @@ impl App {
         );
     }
 
-    /// Run the marked CronJobs (or the current selection) immediately by
-    /// creating a Job from each one's jobTemplate — what `kubectl create job
-    /// --from=cronjob/…` does, manual-instantiate annotation and owner
-    /// reference included. Works on suspended CronJobs too (the suspend flag
-    /// only gates the schedule, not manually created Jobs).
+    // Run the marked CronJobs (or the current selection) immediately by
+    // creating a Job from each one's jobTemplate — what `kubectl create job
+    // --from=cronjob/…` does, manual-instantiate annotation and owner
+    // reference included. Works on suspended CronJobs too (the suspend flag
+    // only gates the schedule, not manually created Jobs).
     pub(super) fn do_trigger_cronjobs(&mut self, objs: Vec<DynamicObject>) {
-        // Seconds-resolution suffix: unique enough for a manual action, and a
-        // repeat trigger of the same CronJob within a second fails loudly
-        // with AlreadyExists rather than silently double-running.
         let suffix = format!("{:x}", k8s_openapi::jiff::Timestamp::now().as_second());
         let jobs: Vec<(String, String, Value)> = objs
             .iter()
@@ -3051,8 +2893,6 @@ impl App {
         });
     }
 
-    /// Force an immediate External Secrets Operator refresh on the marked rows
-    /// (or the current selection), matching the k9s external-secrets plugin.
     pub(super) fn request_refresh_es(&mut self) {
         if self.deny_readonly() {
             return;
@@ -3070,9 +2910,9 @@ impl App {
         self.do_refresh_es(targets);
     }
 
-    /// Stamp the `force-sync` annotation ESO watches to reconcile a secret out
-    /// of band — the same annotation the k9s plugin overwrites. The value only
-    /// has to change to trigger a sync; a unix timestamp mirrors k9s' `date +%s`.
+    // Stamp the `force-sync` annotation ESO watches to reconcile a secret out
+    // of band — the same annotation the k9s plugin overwrites. The value only
+    // has to change to trigger a sync; a unix timestamp mirrors k9s' `date +%s`.
     pub(super) fn do_refresh_es(&mut self, targets: Vec<(String, String)>) {
         let Some(kind) = self.kind.clone() else {
             return;
@@ -3087,8 +2927,6 @@ impl App {
         };
         let claim = self.claim_status(progress);
         self.clear_marks();
-        // Likewise a request: the `force-sync` annotation is picked up by the
-        // operator on its next pass, so the secret isn't refreshed yet.
         let ok_message = if targets.len() == 1 {
             format!("refresh requested: {}", targets[0].0)
         } else {
@@ -3104,8 +2942,6 @@ impl App {
         );
     }
 
-    /// Refuse a mutating action in read-only mode: flashes a warning and
-    /// returns true when the caller must bail out.
     pub(super) fn deny_readonly(&mut self) -> bool {
         if self.readonly {
             self.flash_warn("read-only mode — action disabled");
@@ -3119,12 +2955,6 @@ impl App {
         self.status_claim = None;
     }
 
-    /// Set the status bar to a successful transient message and (re)start its
-    /// expiry timer. Assigning `self.flash` directly still works — the tick
-    /// notices by diffing — but only this path restarts the timer when the new
-    /// text equals the old, so repeating an action inside the window re-shows
-    /// its confirmation for the full [`FLASH_TTL`] instead of inheriting the
-    /// first one's remaining time.
     pub(super) fn set_flash(&mut self, msg: impl Into<String>) {
         self.watch_error_flash = None;
         self.flash = msg.into();
@@ -3135,8 +2965,6 @@ impl App {
         self.flash_since = std::time::Instant::now();
     }
 
-    /// Put an asynchronous operation's progress on the shared status bar and
-    /// return the claim its eventual result must present.
     pub(super) fn claim_status(&mut self, msg: impl Into<String>) -> StatusClaim {
         self.next_status_claim = self.next_status_claim.wrapping_add(1);
         let claim = StatusClaim(self.next_status_claim);
@@ -3156,9 +2984,6 @@ impl App {
             .is_some_and(|owner| owner.claim == claim && self.flash == owner.text)
     }
 
-    /// Replace the status owned by `claim`. A newer operation or any direct
-    /// status assignment makes an old *success* a no-op; a failure always
-    /// lands (see below).
     pub(super) fn set_claimed_status(
         &mut self,
         claim: StatusClaim,
@@ -3168,8 +2993,6 @@ impl App {
         let message = msg.into();
         let owns = self.owns_status(claim);
         if err {
-            // A failure is never silently dropped. Even when the bar has no
-            // room for it, `:debug` can still answer "did anything break?".
             self.last_action_error = Some(message.clone());
         }
         if owns {
@@ -3182,17 +3005,10 @@ impl App {
             });
             return;
         }
-        // A stale success is dropped — the operation the user started later
-        // owns the bar. A stale *failure* may still borrow it while the owner
-        // has nothing to show yet, since an unresolved `…` is not news anyone
-        // misses; it never displaces the owner's finished result. Ownership
-        // does not change hands, so the owner still reports when it lands.
         if err && self.flash.ends_with('…') {
             let owner = self.status_claim.take();
             self.set_flash(message.clone());
             self.flash_err = true;
-            // `set_flash` drops the claim; hand it straight back against the
-            // borrowed text so the owner still reports when it finishes.
             self.status_claim = owner.map(|mut owner| {
                 owner.text = message;
                 owner
@@ -3200,8 +3016,6 @@ impl App {
         }
     }
 
-    /// Report a failed action that started before the view changed.
-    /// Keep the current status claim so its action can still report its result.
     pub(super) fn report_stale_failure(&mut self, message: String) {
         self.last_action_error = Some(message.clone());
         if self.flash.is_empty() || self.flash.ends_with('…') {
@@ -3215,27 +3029,12 @@ impl App {
         }
     }
 
-    /// Refresh a still-running operation's progress without giving up the
-    /// claim its result has to present. Unlike [`Self::set_claimed_status`]
-    /// the claim stays pending, so the operation still reports when it lands.
-    ///
-    /// `shown` is the text this operation last wrote, and it is what makes
-    /// the refresh polite. [`Self::borrow_status`] leaves the claim in place
-    /// while putting its own message on the bar — a watch error, a failed
-    /// state write, a notification — so a caller that refreshed unconditionally
-    /// would wipe that message within a sample or two of its arriving. A
-    /// borrowed *error* is never cleared by [`Self::expire_flash`], so it
-    /// holds the text for the rest of the operation — which is the intended
-    /// order of importance: the bar keeps moving, only its number stops.
-    /// Returns the text now on the bar, for the next refresh to check.
     pub(super) fn set_claimed_progress(
         &mut self,
         claim: StatusClaim,
         shown: &str,
         msg: impl Into<String>,
     ) -> String {
-        // An empty bar is nobody's: a borrowed message that has expired
-        // leaves one behind, and progress is welcome there again.
         if !self.owns_status(claim) || !(self.flash.is_empty() || self.flash == shown) {
             return shown.to_string();
         }
@@ -3249,9 +3048,6 @@ impl App {
         message
     }
 
-    /// Temporarily show a process/watch-level message without stealing an
-    /// asynchronous operation's ownership. Its result can still replace the
-    /// borrowed text when it arrives.
     pub(super) fn borrow_status(&mut self, msg: impl Into<String>, err: bool) {
         let mut owner = self.status_claim.take();
         let message = msg.into();
@@ -3263,9 +3059,6 @@ impl App {
         self.status_claim = owner;
     }
 
-    /// Update a recurring poll's status while retaining its claim for the next
-    /// result. A successful poll clears an earlier warning but leaves an empty,
-    /// pending claim so a later incomplete poll can surface its warning.
     pub(super) fn set_recurring_status(&mut self, claim: StatusClaim, warn: Option<String>) {
         if !self.owns_status(claim) {
             return;
@@ -3283,14 +3076,9 @@ impl App {
         });
     }
 
-    /// Clear a completed operation's progress only while it still owns the
-    /// bar. Its document/result may still be applied after ownership moves.
     pub(super) fn clear_claimed_status(&mut self, claim: StatusClaim) {
         if self.owns_status(claim) {
             self.status_claim = None;
-            // A stale action failure may borrow this operation's progress
-            // flash. Completing a report must relinquish its claim without
-            // erasing that sticky failure from the bar.
             if self.flash_err {
                 return;
             }
@@ -3300,10 +3088,6 @@ impl App {
         }
     }
 
-    /// Take an in-flight progress message off the bar when its generation is
-    /// abandoned. The trailing `…` is the same progress convention
-    /// [`App::expire_flash`] reads. Normal completions use their operation
-    /// token through [`Self::clear_claimed_status`] instead.
     pub(super) fn clear_progress_flash(&mut self) {
         if self.flash.ends_with('…') {
             self.flash.clear();
@@ -3312,18 +3096,6 @@ impl App {
         self.status_claim = None;
     }
 
-    /// Auto-clear a *finished* transient flash [`FLASH_TTL`] after it last
-    /// changed. Called from the main loop's 1s tick; detects a change by
-    /// diffing against `flash_seen` rather than requiring every
-    /// `self.flash = …` call site to also touch a timestamp.
-    ///
-    /// Three kinds of message are exempt. Errors stay until the next action
-    /// replaces them — a failed delete that erases itself while you're away
-    /// from the terminal leaves no trace that anything broke. The welcome hint
-    /// is sticky. And an in-flight progress message must outlive its own
-    /// operation: a drain or a bulk delete easily runs past the window, and
-    /// blanking it mid-flight would read as "nothing is happening". Those all
-    /// end in `…` by convention, which is what marks them here.
     pub fn expire_flash(&mut self) {
         if self.flash != self.flash_seen {
             self.status_claim = None;
@@ -3363,8 +3135,6 @@ impl App {
         }
     }
 
-    /// Base argv for a `kubectl` shell-out, pinned to the active context so it
-    /// can't target a different cluster than the one we're viewing.
     pub(super) fn kubectl_base(&self) -> Vec<String> {
         let mut argv = vec!["kubectl".to_string()];
         if let Some(ctx) = self.cluster.kubectl_context() {
@@ -3374,11 +3144,6 @@ impl App {
         argv
     }
 
-    /// Base argv for a `helm` shell-out, pinned to the active context exactly
-    /// like [`Self::kubectl_base`]. Rollback and uninstall are the only two
-    /// Helm actions sofka can't do natively (see `crate::helm`) — Helm's own
-    /// three-way-merge apply/delete logic is delegated to the real `helm`
-    /// binary rather than reimplemented.
     pub(super) fn helm_base(&self) -> Vec<String> {
         let mut argv = vec!["helm".to_string()];
         if let Some(ctx) = self.cluster.kubectl_context() {
@@ -3388,9 +3153,6 @@ impl App {
         argv
     }
 
-    /// Roll back the selected revision's release to it (k9s: `r` in the
-    /// History view). Only ever acts on the single selected row — rolling
-    /// back is not a bulk action.
     pub(super) fn request_helm_rollback(&mut self) {
         if self.deny_readonly() {
             return;
@@ -3445,8 +3207,6 @@ impl App {
         let runner = self.helm_runner.clone();
         let tx = self.tx.clone();
         let genr = self.generation;
-        // No manual re-watch on success: the live `secrets` watch backing the
-        // helm/helmhistory view picks up the new revision Secret on its own.
         tokio::spawn(async move {
             match runner(argv).await {
                 Ok(_) => {
@@ -3473,8 +3233,6 @@ impl App {
         });
     }
 
-    /// Uninstall the selected (or marked) Helm release(s) (k9s: `ctrl-d` /
-    /// Delete on the release list or its history).
     pub(super) fn request_helm_uninstall(&mut self) {
         if self.deny_readonly() {
             return;
@@ -3554,8 +3312,8 @@ impl App {
     }
 }
 
-/// Mint a unique DNS-1123 container name for a `kubectl debug node/<node>`
-/// session so `:debug-clean` only deletes debugger pods sofka created.
+// Mint a unique DNS-1123 container name for a `kubectl debug node/<node>`
+// session so `:debug-clean` only deletes debugger pods sofka created.
 fn node_debug_container_name() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -3568,9 +3326,6 @@ fn node_debug_container_name() -> String {
     format!("sofka-dbg-{pid:x}-{ts:x}-{n:x}")
 }
 
-/// Build the `kubectl port-forward` target string for a resource kind.
-/// Uses kubectl's documented short-name syntax: `pod/name`, `svc/name`,
-/// `deploy/name`, etc. Saved forwards use the same spelling.
 pub(super) fn forward_target(kind_plural: &str, name: &str) -> String {
     let prefix = match kind_plural {
         "pods" => "pod",
@@ -3586,8 +3341,6 @@ enum LocalPort {
     Unbindable(std::io::Error),
 }
 
-/// Test-bind `port` on both loopback addresses, as `kubectl port-forward`
-/// does: the port is usable when either address binds.
 fn probe_local_port(
     bind: &dyn Fn(std::net::IpAddr, u16) -> std::io::Result<()>,
     port: u16,
@@ -3610,8 +3363,8 @@ fn probe_local_port(
     }
 }
 
-/// Collect declared ports from a Service manifest as `"port:port  (name)"` labels.
-/// Only TCP ports are included — `kubectl port-forward` doesn't support UDP/SCTP.
+// Collect declared ports from a Service manifest as `"port:port  (name)"` labels.
+// Only TCP ports are included — `kubectl port-forward` doesn't support UDP/SCTP.
 fn service_port_labels(data: &Value) -> Vec<String> {
     let Some(ports) = data.pointer("/spec/ports").and_then(Value::as_array) else {
         return Vec::new();
@@ -3627,11 +3380,11 @@ fn service_port_labels(data: &Value) -> Vec<String> {
         .collect()
 }
 
-/// Collect declared container ports from a Pod manifest as
-/// `"port:port  (container/portname)"` labels. Scans regular, init, and
-/// ephemeral containers. Init and ephemeral containers that have already
-/// terminated are skipped — their ports are no longer listening. Only TCP
-/// ports are included — `kubectl port-forward` doesn't support UDP/SCTP.
+// Collect declared container ports from a Pod manifest as
+// `"port:port  (container/portname)"` labels. Scans regular, init, and
+// ephemeral containers. Init and ephemeral containers that have already
+// terminated are skipped — their ports are no longer listening. Only TCP
+// ports are included — `kubectl port-forward` doesn't support UDP/SCTP.
 fn pod_port_labels(data: &Value) -> Vec<String> {
     let mut out = Vec::new();
     for (path, status_path) in [
@@ -3673,8 +3426,8 @@ fn pod_port_labels(data: &Value) -> Vec<String> {
     out
 }
 
-/// Whether a port entry is TCP. Absent protocol defaults to TCP (the API
-/// default), so only explicit non-TCP values are excluded.
+// Whether a port entry is TCP. Absent protocol defaults to TCP (the API
+// default), so only explicit non-TCP values are excluded.
 fn is_tcp(port: &Value, key: &str) -> bool {
     match port.get(key).and_then(Value::as_str) {
         Some(proto) => proto == "TCP",
@@ -3682,7 +3435,6 @@ fn is_tcp(port: &Value, key: &str) -> bool {
     }
 }
 
-/// Whether the named container in `status_path` has a `terminated` state.
 fn container_terminated(data: &Value, status_path: &str, name: &str) -> bool {
     let Some(statuses) = data.pointer(status_path).and_then(Value::as_array) else {
         return false;
@@ -3693,8 +3445,6 @@ fn container_terminated(data: &Value, status_path: &str, name: &str) -> bool {
     })
 }
 
-/// Build a `"port:port"` label, appending `"  (qualifiers)"` joined by `/`
-/// when any qualifier is non-empty.
 fn port_label(port: i64, qualifiers: &[(&str, &str)]) -> String {
     let mut s = format!("{port}:{port}");
     let parts: Vec<&str> = qualifiers
@@ -3708,8 +3458,6 @@ fn port_label(port: i64, qualifiers: &[(&str, &str)]) -> String {
     }
     s
 }
-/// Run a `helm` subprocess to completion, following the same
-/// missing-binary/non-zero-exit handling as `describe()`'s `kubectl` shell-out.
 pub(super) async fn run_helm(argv: Vec<String>) -> std::result::Result<(), String> {
     match tokio::process::Command::new(&argv[0])
         .args(&argv[1..])
@@ -3730,9 +3478,6 @@ pub(super) async fn run_helm(argv: Vec<String>) -> std::result::Result<(), Strin
 
 const MAX_SAVE_TITLE_BYTES: usize = 200;
 
-/// Saves can hold Secret values, so the file is private to this user, and a
-/// name already taken (the same title saved within one second) gets a `-N`
-/// suffix instead of being overwritten.
 pub(super) fn write_saved(
     save_dir: Option<&str>,
     stem: &str,

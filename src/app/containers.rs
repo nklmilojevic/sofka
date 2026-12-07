@@ -189,8 +189,6 @@ impl App {
         self.sync_container_history();
     }
 
-    /// Get the latest metrics for a container in the open popup.
-    /// `None` means that Metrics Server data is not available.
     pub fn selected_pod_container_metrics(&self, container: &str) -> Option<(i64, i64)> {
         let (namespace, pod) = self.container_pod.as_ref()?;
         self.container_metrics

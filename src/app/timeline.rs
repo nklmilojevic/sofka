@@ -1,10 +1,6 @@
 use super::*;
 
 impl App {
-    /// Open the session-local timeline for the selected object: the state
-    /// changes sofka has observed while watching this kind. The history keeps
-    /// accruing underneath (the table watch stays live), so the view updates as
-    /// new changes arrive.
     pub(super) fn open_timeline(&mut self) {
         if self.kind.is_none() {
             self.flash_warn("select a resource first");
@@ -22,7 +18,6 @@ impl App {
             .entries(&plural, &rk)
             .map(|e| e.len())
             .unwrap_or(0);
-        // Land on the newest entry (bottom).
         self.timeline_state.select(n.checked_sub(1));
         self.timeline_target = Some((plural, rk));
         self.mode = Mode::Timeline;

@@ -1,5 +1,3 @@
-//! Built-in actions and their effective keyboard bindings.
-
 use crate::{config::KeysConfig, keys::KeyChord};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::collections::BTreeMap;
@@ -172,8 +170,6 @@ impl Action {
         }
     }
 
-    /// The table kinds a kind-specific action applies to. On any other kind
-    /// its key goes to bookmarks, workspaces, and plugins first.
     pub fn kinds(self) -> Option<&'static [&'static str]> {
         match self {
             Self::Attach | Self::PreviousLogs => Some(&["pods"]),
@@ -220,7 +216,6 @@ impl Action {
         }
     }
 
-    /// Rows or lines a paging action moves for a full page of `page`.
     pub fn page_size(self, page: usize) -> usize {
         match self {
             Self::HalfPageDown | Self::HalfPageUp => (page / 2).max(1),
@@ -259,8 +254,8 @@ impl KeyInput {
     pub fn event(self) -> KeyEvent {
         KeyEvent::new(self.code, self.modifiers)
     }
-    /// Whether a character key is typed text rather than a Ctrl or Alt chord.
-    /// Ctrl+Alt together is AltGr on some terminals and stays text.
+    // Whether a character key is typed text rather than a Ctrl or Alt chord.
+    // Ctrl+Alt together is AltGr on some terminals and stays text.
     pub fn is_text(self) -> bool {
         self.modifiers.contains(KeyModifiers::CONTROL) == self.modifiers.contains(KeyModifiers::ALT)
     }
@@ -794,7 +789,6 @@ impl Default for Keymap {
                 for &scope in TEXT_SCOPES {
                     bindings.entry(scope).or_default();
                 }
-                // Half-page scrolling is available wherever paging is, unbound.
                 for actions in bindings.values_mut() {
                     if actions.contains_key(&Action::PageDown) {
                         actions.insert(Action::HalfPageDown, Vec::new());
@@ -821,8 +815,6 @@ impl Default for Keymap {
                         }
                     }
                 }
-                // Raw navigation matches previously accepted Shift in these modes.
-                // Table Shift+Up/Down select ranges. Other aliases stay unchanged.
                 for (&scope, actions) in &mut bindings {
                     if scope == "command" {
                         continue;
@@ -902,7 +894,6 @@ impl Keymap {
                 overrides.insert((scope.as_str(), name.as_str()), (targets, chords));
             }
         }
-        // Apply groups first, then explicit mode settings, regardless of file order.
         for shared in [true, false] {
             for (&(scope, _), (targets, chords)) in &overrides {
                 if matches!(scope, "global" | "navigation" | "input") != shared {
@@ -919,7 +910,6 @@ impl Keymap {
         let command_settings = settings.get("command").and_then(toml::Value::as_table);
         let scoped =
             |action: Action| command_settings.is_some_and(|c| c.contains_key(action.name()));
-        // Explicit completion keys take priority over text editing and cancellation.
         for &action in COMPLETION_ACTIONS {
             if !scoped(action) {
                 continue;
@@ -937,8 +927,6 @@ impl Keymap {
                     .retain(|c| !chords.iter().any(|other| overlaps(c, other)));
             }
         }
-        // Shared half-page keys never take a key that edits text or that the
-        // mode already uses; a mode setting is used as written.
         for &scope in TEXT_SCOPES {
             let bindings = map.bindings.get_mut(scope).unwrap();
             for action in [Action::HalfPageUp, Action::HalfPageDown] {
@@ -962,7 +950,6 @@ impl Keymap {
                 bindings.insert(action, kept);
             }
         }
-        // Keep existing custom Ctrl+H bindings valid when Backspace is inherited.
         let ctrl_h = KeyChord::parse("ctrl-h").unwrap();
         for &scope in TEXT_SCOPES {
             let explicit_backspace = overrides
@@ -1148,8 +1135,6 @@ pub(crate) fn parse_chords(
     out
 }
 
-/// Warnings for plugin, bookmark, and workspace keys that a built-in table
-/// action takes first.
 pub fn hidden_bindings(
     keymap: &Keymap,
     plugins: &[crate::config::Plugin],

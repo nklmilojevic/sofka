@@ -8,10 +8,12 @@ fn open(app: &mut App, ns: &str) -> crate::store::StatusClaim {
 }
 
 fn objects(n: u64) -> Count {
-    Count::Objects { n, more: false }
+    Count::Objects {
+        n,
+        truncated: false,
+    }
 }
 
-/// Feed one count through the path the count task takes.
 fn counted(app: &mut App, claim: crate::store::StatusClaim, plural: &str, count: Count) {
     let kind = app.cluster.resolve(plural).unwrap();
     counted_kind(app, claim, &kind, count);
@@ -150,7 +152,6 @@ async fn enter_opens_the_kind_in_the_namespace_and_esc_returns() {
     app.handle_key(press(KeyCode::Esc)).unwrap();
     assert!(app.ns_resources_active());
     assert_eq!(app.namespace, "prod");
-    // The last counts stay on screen while the view counts again.
     assert!(!app.store.synced);
     assert_eq!(counts(&app), pairs(&[("deployments.apps", "4")]));
 }
@@ -232,7 +233,6 @@ async fn refresh_counts_again_and_swaps_in_the_new_snapshot() {
     assert!(!app.store.synced);
     let claim = current_claim(&app);
 
-    // A count from the superseded run is dropped.
     app.handle_msg(Msg::NsResources {
         generation,
         claim,

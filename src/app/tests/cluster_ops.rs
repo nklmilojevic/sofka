@@ -106,10 +106,6 @@ async fn drain_until_msg(
     .expect("timed out waiting for app state");
 }
 
-// ---------------------------------------------------------------------------
-// 1. Context rename updates cli_context for kubectl / helm shell-outs
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn context_rename_updates_cli_context_for_kubectl_and_helm() {
     let (mut app, _rx) = test_app();
@@ -129,7 +125,6 @@ async fn context_rename_updates_cli_context_for_kubectl_and_helm() {
     assert_eq!(app.kubectl_base(), ["kubectl", "--context", "prod-eu"]);
     assert_eq!(app.helm_base(), ["helm", "--kube-context", "prod-eu"]);
 
-    // Renaming a non-active context leaves the active cli_context intact.
     let claim = app.claim_status("renaming…");
     app.handle_msg(Msg::ContextRenamed {
         generation: app.generation,
@@ -140,10 +135,6 @@ async fn context_rename_updates_cli_context_for_kubectl_and_helm() {
     });
     assert_eq!(app.cluster.kubectl_context(), Some("prod-eu"));
 }
-
-// ---------------------------------------------------------------------------
-// 2. Container picker `d` targets captured container_pod, not live selection
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn container_picker_debug_targets_captured_pod_after_selection_moves() {
@@ -169,7 +160,6 @@ async fn container_picker_debug_targets_captured_pod_after_selection_moves() {
     );
     app.table_state.select(Some(0));
 
-    // Open container picker on pod-a.
     app.handle_key(press(KeyCode::Enter)).unwrap();
     assert_eq!(app.mode, Mode::Containers);
     assert_eq!(
@@ -177,14 +167,12 @@ async fn container_picker_debug_targets_captured_pod_after_selection_moves() {
         Some(("default".to_string(), "pod-a".to_string()))
     );
 
-    // Move underlying table cursor to pod-b while picker is open.
     app.table_state.select(Some(1));
     assert_eq!(
         app.selected_ref().and_then(|o| o.metadata.name.as_deref()),
         Some("pod-b")
     );
 
-    // Pick `sidecar` and press `d` (Action::Debug).
     app.handle_key(press(KeyCode::Char('j'))).unwrap();
     app.handle_key(press(KeyCode::Char('d'))).unwrap();
     assert_eq!(app.mode, Mode::Prompt);
@@ -201,10 +189,6 @@ async fn container_picker_debug_targets_captured_pod_after_selection_moves() {
         "expected debug prompt targeting pod-a/sidecar"
     );
 }
-
-// ---------------------------------------------------------------------------
-// 3. :dir manifest browser & kubectl runner
-// ---------------------------------------------------------------------------
 
 #[cfg(unix)]
 #[tokio::test]
@@ -258,7 +242,6 @@ async fn dir_active_namespace_comma_path_and_file_size_guardrails() {
     std::fs::create_dir_all(dir.join("k,1")).unwrap();
     std::fs::write(dir.join("k,1/kustomization.yaml"), "resources: []\n").unwrap();
 
-    // Comma check refuses -f manifests/dirs, allows -k kustomizations.
     assert!(path_has_comma_for_f(
         &dir.join("a,b.yaml"),
         DirEntryKind::Manifest
@@ -268,7 +251,6 @@ async fn dir_active_namespace_comma_path_and_file_size_guardrails() {
         DirEntryKind::Kustomization
     ));
 
-    // Active namespace pinning and pattern rejection.
     let (mut app, _rx) = test_app();
     app.namespace = "staging".into();
     assert_eq!(
@@ -291,7 +273,6 @@ async fn dir_active_namespace_comma_path_and_file_size_guardrails() {
         ]
     );
 
-    // Open :dir via handle_key and verify comma path is rejected on `a` and `d`.
     app.namespace = "staging".into();
     run_palette(&mut app, &format!("dir {}", dir.display()));
     assert_eq!(app.mode, Mode::Dir);
@@ -306,7 +287,6 @@ async fn dir_active_namespace_comma_path_and_file_size_guardrails() {
     assert!(app.flash.contains(','), "{}", app.flash);
     assert!(app.flash_err);
 
-    // Namespace pattern rejected cleanly via handle_key on a valid manifest.
     app.namespace = "prod-*".into();
     let ok_idx = app
         .dir
@@ -319,7 +299,6 @@ async fn dir_active_namespace_comma_path_and_file_size_guardrails() {
     assert!(app.flash.contains("select one namespace"), "{}", app.flash);
     assert!(app.flash_err);
 
-    // File size cap rejects oversized files; small files succeed.
     let big = dir.join("big.yaml");
     std::fs::write(&big, "a".repeat(256)).unwrap();
     let err = read_manifest_file(&big, 128).unwrap_err();
@@ -331,7 +310,6 @@ async fn dir_active_namespace_comma_path_and_file_size_guardrails() {
         1
     );
 
-    // Moving cursor while async DirFile is in flight drops the stale response.
     app.namespace = "staging".into();
     let req_before = app.dir.request;
     app.handle_key(press(KeyCode::Enter)).unwrap();
@@ -360,15 +338,8 @@ fn dir_read_manifest_file_rejects_fifo_without_blocking() {
     assert!(err.contains("not a regular file"), "{err}");
 }
 
-// ---------------------------------------------------------------------------
-// 4. PVC Explorer & file transfer
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn pvc_helper_applies_access_modes_and_node_affinity_outside_recovery() {
-    // Case A: ReadOnlyMany claim gets readOnly: true even outside recovery mode.
-    // Case B: ReadWriteOnce claim with consumer on node-7 gets nodeAffinity.
-    // Case C: ReadWriteOncePod claim with consumer refuses helper creation.
     for (mode, consumer_node, expect_ro, expect_node, expect_err) in [
         ("ReadOnlyMany", None, true, None, false),
         (
@@ -438,7 +409,6 @@ async fn pvc_helper_applies_access_modes_and_node_affinity_outside_recovery() {
         });
 
         app.handle_key(press(KeyCode::Char('x'))).unwrap();
-        // Resolve finds no running pod -> prompts to create helper (non-recovery).
         resolve_pvc(&mut app, Ok(None));
         assert_eq!(app.mode, Mode::Confirm);
         app.handle_key(press(KeyCode::Enter)).unwrap();
@@ -541,11 +511,9 @@ async fn pvc_helper_startup_retries_transient_get_and_deletes_in_originating_clu
     resolve_pvc(&mut app, Ok(None));
     app.handle_key(press(KeyCode::Enter)).unwrap();
 
-    // First GET returns 503; retry succeeds on second GET -> opens PvcExplore.
     drain_until_msg(&mut app, &mut rx, |app| app.mode == Mode::PvcExplore).await;
     assert!(gets.load(Ordering::SeqCst) >= 2);
 
-    // Switch cluster client/context before shutting down -> must delete on cluster A!
     app.cluster.context = "cluster-b".into();
     app.cluster.client = client_b;
     app.shutdown_pvc_helper().await;
@@ -559,7 +527,6 @@ async fn pvc_helper_startup_retries_transient_get_and_deletes_in_originating_clu
         "helper pod must never be deleted against the new cluster"
     );
 
-    // A late stale Msg::PvcTarget for the already-deleted helper must not flash a false warning.
     app.flash.clear();
     app.flash_err = false;
     app.discard_pvc_target(
@@ -569,7 +536,7 @@ async fn pvc_helper_startup_retries_transient_get_and_deletes_in_originating_clu
             pod: "sofka-pvc-origin".into(),
             container: "explore".into(),
             path: "/pvc".into(),
-            sub_path: Some(String::new()),
+            sub_path: crate::pvcexplore::SubPath::WholeVolume,
             read_only: false,
             helper: true,
         })),
@@ -600,7 +567,7 @@ async fn pvc_helper_refcount_defers_deletion_until_active_transfer_finishes() {
             pod: "sofka-pvc-busy".into(),
             container: "explore".into(),
             path: "/pvc".into(),
-            sub_path: Some(String::new()),
+            sub_path: crate::pvcexplore::SubPath::WholeVolume,
             read_only: false,
             helper: true,
         })),
@@ -615,11 +582,9 @@ async fn pvc_helper_refcount_defers_deletion_until_active_transfer_finishes() {
         std::process::id()
     ));
 
-    // Start download via `c` while helper pod is mounted.
     app.handle_key(press(KeyCode::Char('c'))).unwrap();
     let claim = current_claim(&app);
 
-    // Close PVC explore via Esc while the transfer is still running.
     app.handle_key(press(KeyCode::Esc)).unwrap();
     assert_eq!(app.mode, Mode::Table);
     tokio::task::yield_now().await;
@@ -628,7 +593,6 @@ async fn pvc_helper_refcount_defers_deletion_until_active_transfer_finishes() {
         "helper pod must not be deleted while transfer is still in flight"
     );
 
-    // Once the transfer completes, the deferred delete fires.
     app.handle_msg(Msg::TransferDone {
         generation: app.generation,
         claim,
@@ -646,8 +610,6 @@ async fn pvc_helper_refcount_defers_deletion_until_active_transfer_finishes() {
         ["/api/v1/namespaces/default/pods/sofka-pvc-busy"]
     );
 
-    // A late same-context stale target for the already-deleted helper must not
-    // send a duplicate DELETE or append a duplicate journal entry.
     let journal_before = app.journal.len();
     app.discard_pvc_target(
         "default".into(),
@@ -656,7 +618,7 @@ async fn pvc_helper_refcount_defers_deletion_until_active_transfer_finishes() {
             pod: "sofka-pvc-busy".into(),
             container: "explore".into(),
             path: "/pvc".into(),
-            sub_path: Some(String::new()),
+            sub_path: crate::pvcexplore::SubPath::WholeVolume,
             read_only: false,
             helper: true,
         })),
@@ -683,13 +645,11 @@ async fn pvc_explorer_refuses_remote_symlinks_and_confirms_remote_overwrite() {
         ],
     );
 
-    // Remote pane: attempting to download symlink is refused.
     app.pvc.remote_state.select(Some(1));
     app.handle_key(press(KeyCode::Char('c'))).unwrap();
     assert!(app.flash.contains("symlink"), "{}", app.flash);
     assert!(app.transfers.is_empty());
 
-    // Switch to Local pane and seed local entries directly.
     app.handle_key(press(KeyCode::Tab)).unwrap();
     app.pvc.local = vec![
         pvc_entry("config.yaml", EntryKind::File, 7),
@@ -697,14 +657,12 @@ async fn pvc_explorer_refuses_remote_symlinks_and_confirms_remote_overwrite() {
         pvc_entry("link", EntryKind::File, 8),
     ];
 
-    // Local `link` uploading over remote symlink `link` is refused.
     let link_idx = app.pvc.local.iter().position(|e| e.name == "link").unwrap();
     app.pvc.local_state.select(Some(link_idx));
     app.handle_key(press(KeyCode::Char('c'))).unwrap();
     assert!(app.flash.contains("remote symlink"), "{}", app.flash);
     assert_eq!(app.mode, Mode::PvcExplore);
 
-    // Local `config.yaml` uploading over existing remote regular file prompts overwrite confirm.
     let cfg_idx = app
         .pvc
         .local
@@ -723,7 +681,6 @@ async fn pvc_explorer_refuses_remote_symlinks_and_confirms_remote_overwrite() {
     assert_eq!(app.mode, Mode::PvcExplore);
     assert!(app.transfers.is_empty());
 
-    // Local `fresh.yaml` has no remote collision and starts transfer directly.
     let fresh_idx = app
         .pvc
         .local
@@ -765,7 +722,6 @@ async fn transfer_cp_argv_inserts_double_dash_rejects_colons_and_matches_root_an
         );
     }
 
-    // Drive `t` (transfer menu -> Download -> prompt) through handle_key with a colon path -> flashes error.
     app.handle_key(press(KeyCode::Char('t'))).unwrap();
     assert_eq!(app.mode, Mode::TransferMenu);
     app.handle_key(press(KeyCode::Enter)).unwrap();
@@ -778,7 +734,6 @@ async fn transfer_cp_argv_inserts_double_dash_rejects_colons_and_matches_root_an
     assert!(app.flash_err);
     assert!(app.flash.contains(':'), "{}", app.flash);
 
-    // Local root `/` progress bar anchor stays `"/"` rather than trimming to `""`.
     let (mut pvc_app, _rx) = app_with_pvc("Bound");
     pvc_app.handle_key(press(KeyCode::Char('x'))).unwrap();
     resolve_pvc(&mut pvc_app, Ok(Some(pvc_mount())));
@@ -788,7 +743,7 @@ async fn transfer_cp_argv_inserts_double_dash_rejects_colons_and_matches_root_an
             "default".into(),
             "api-0".into(),
             Some("app".into()),
-            true,
+            TransferDirection::Upload,
             "/etc-file.conf".into(),
             "/srv/etc-file.conf".into(),
         )
@@ -805,15 +760,10 @@ async fn transfer_cp_argv_inserts_double_dash_rejects_colons_and_matches_root_an
     );
 }
 
-// ---------------------------------------------------------------------------
-// 5. Argo CD actions & destination matching
-// ---------------------------------------------------------------------------
-
 #[test]
 fn argocd_appset_double_suspend_preserves_stash_and_automated_null_is_ignored() {
     use base64::Engine;
 
-    // ApplicationSet double suspend must not clobber the original stashed policy.
     let mut appset = obj(json!({
         "apiVersion": "argoproj.io/v1alpha1",
         "kind": "ApplicationSet",
@@ -831,7 +781,6 @@ fn argocd_appset_double_suspend_preserves_stash_and_automated_null_is_ignored() 
         .unwrap()
         .to_string();
 
-    // Apply first suspend and suspend again.
     appset
         .metadata
         .annotations
@@ -851,7 +800,6 @@ fn argocd_appset_double_suspend_preserves_stash_and_automated_null_is_ignored() 
         json!("create-update")
     );
 
-    // Application with `automated: null` must not stash `null`, and must pin resourceVersion.
     let mut app_obj = obj(json!({
         "apiVersion": "argoproj.io/v1alpha1",
         "kind": "Application",
@@ -869,7 +817,6 @@ fn argocd_appset_double_suspend_preserves_stash_and_automated_null_is_ignored() 
         "automated: null must not be stashed: {patch}"
     );
 
-    // Even if a legacy null stash exists, resume falls back to `{}` rather than `null`.
     app_obj.metadata.annotations = Some(
         [(
             "sofka.io/argocd-automated".to_string(),
@@ -881,7 +828,6 @@ fn argocd_appset_double_suspend_preserves_stash_and_automated_null_is_ignored() 
     let resume = argocd_suspend_patch(&app_obj, false);
     assert_eq!(resume["spec"]["syncPolicy"]["automated"], json!({}));
 
-    // Active-operation sync refusal & initiatedBy.username = "sofka" remain intact (PR #1127).
     let idle = obj(json!({
         "apiVersion": "argoproj.io/v1alpha1",
         "kind": "Application",
@@ -949,7 +895,6 @@ async fn argocd_suspend_retries_409_and_aggregates_multi_target_errors() {
         panic!("unexpected argocd suspend request: {method} {path}");
     });
 
-    // Mark all 3 applications, open `t` menu, pick Suspend auto-sync.
     app.table_state.select(Some(0));
     app.handle_key(press(KeyCode::Char(' '))).unwrap();
     app.handle_key(press(KeyCode::Down)).unwrap();
@@ -979,7 +924,6 @@ async fn argocd_managed_row_ordinal_guards_bounds_and_destination_normalizes_url
     assert_eq!(app.managed_row_ordinal(0), None);
     assert_eq!(app.managed_row_ordinal(999), None);
 
-    // FQDN in-cluster URL with or without :443 resolves to Destination::Current.
     for server in [
         "https://kubernetes.default.svc",
         "https://kubernetes.default.svc:443",
@@ -997,7 +941,6 @@ async fn argocd_managed_row_ordinal_guards_bounds_and_destination_normalizes_url
         assert_eq!(dest, Destination::Current, "server={server}");
     }
 
-    // Default :443 stripped when matching current or remote cluster URLs.
     let same = super::argocd::classify_destination(
         "https://prod.example.com:443",
         "",
@@ -1021,10 +964,6 @@ async fn argocd_managed_row_ordinal_guards_bounds_and_destination_normalizes_url
     );
     assert_eq!(remote, Destination::Context("staging".into()));
 }
-
-// ---------------------------------------------------------------------------
-// 6. :workloads source kind retention & prefixed store lookups
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn workloads_argocd_and_gitops_refresh_preserve_underlying_source_kind() {
@@ -1076,14 +1015,12 @@ async fn workloads_argocd_and_gitops_refresh_preserve_underlying_source_kind() {
     });
     app.table_state.select(Some(0));
 
-    // Open :argocd from :workloads, then press `r` after restore_workloads_identity.
     run_palette(&mut app, "argocd");
     assert_eq!(app.mode, Mode::Argocd);
     assert_eq!(
         app.argocd_source_kind.as_ref().map(|k| k.ar.kind.as_str()),
         Some("Deployment")
     );
-    // `app.kind` was restored to synthetic `Workload` after handle_key.
     assert_eq!(app.kind_plural, "workloads");
     drain_until_msg(&mut app, &mut rx, |app| !app.argocd_items.is_empty()).await;
     assert_eq!(seen_deploy_gets.load(Ordering::SeqCst), 1);
@@ -1095,7 +1032,6 @@ async fn workloads_argocd_and_gitops_refresh_preserve_underlying_source_kind() {
         app.argocd_items.iter().map(|f| &f.text).collect::<Vec<_>>()
     );
 
-    // Refresh via `r` keeps using Deployment, never synthetic Workload.
     app.argocd_items.clear();
     app.handle_key(press(KeyCode::Char('r'))).unwrap();
     drain_until_msg(&mut app, &mut rx, |app| !app.argocd_items.is_empty()).await;
@@ -1111,7 +1047,6 @@ async fn workloads_argocd_and_gitops_refresh_preserve_underlying_source_kind() {
         app.argocd_items.iter().map(|f| &f.text).collect::<Vec<_>>()
     );
 
-    // Same for :gitops opened from :workloads.
     app.handle_key(press(KeyCode::Esc)).unwrap();
     run_palette(&mut app, "gitops");
     assert_eq!(app.mode, Mode::Gitops);
@@ -1163,7 +1098,6 @@ async fn workloads_pod_shell_and_container_picker_resolve_prefixed_store_key() {
     });
     app.table_state.select(Some(0));
 
-    // `s` opens shell using default-container `app2` resolved via `"pods/default/solo"`.
     app.handle_key(press(KeyCode::Char('s'))).unwrap();
     assert!(
         matches!(
@@ -1174,8 +1108,6 @@ async fn workloads_pod_shell_and_container_picker_resolve_prefixed_store_key() {
     );
     app.pending = None;
 
-    // `Enter` opens container picker (default-container `app2` first), and a
-    // NamespaceWatch update refreshes containers live.
     app.handle_key(press(KeyCode::Enter)).unwrap();
     assert_eq!(app.mode, Mode::Containers);
     assert_eq!(app.container_list, ["app2", "app1"]);
@@ -1202,10 +1134,6 @@ async fn workloads_pod_shell_and_container_picker_resolve_prefixed_store_key() {
     });
     assert_eq!(app.container_list, ["app2", "app1", "sidecar"]);
 }
-
-// ---------------------------------------------------------------------------
-// 7. Node drain retries, (group, kind) matching, DaemonSet unification, Esc
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn drain_retries_transient_list_validate_and_409_and_matches_controller_by_group_kind() {
@@ -1242,7 +1170,6 @@ async fn drain_retries_transient_list_validate_and_409_and_matches_controller_by
                 let items = if evicted_c.load(Ordering::SeqCst) {
                     vec![]
                 } else {
-                    // Owner apiVersion `apps/v1beta1` differs in version from discovered `apps/v1`!
                     vec![json!({
                         "apiVersion": "v1",
                         "kind": "Pod",
@@ -1353,7 +1280,6 @@ async fn drain_esc_on_plain_and_typed_confirmation_preserves_drain_mode_and_opti
     app.handle_key(press(KeyCode::Char('D'))).unwrap();
     assert_eq!(app.mode, Mode::Drain);
 
-    // Toggle force (field 1) and delete_emptydir (field 2).
     app.handle_key(press(KeyCode::Down)).unwrap();
     app.handle_key(press(KeyCode::Char(' '))).unwrap();
     app.handle_key(press(KeyCode::Down)).unwrap();
@@ -1361,7 +1287,6 @@ async fn drain_esc_on_plain_and_typed_confirmation_preserves_drain_mode_and_opti
     assert!(app.drain.options.force);
     assert!(app.drain.options.delete_emptydir);
 
-    // Plain confirmation -> Esc returns to Mode::Drain with options preserved.
     app.handle_key(press(KeyCode::Enter)).unwrap();
     assert_eq!(app.mode, Mode::Confirm);
     app.handle_key(press(KeyCode::Esc)).unwrap();
@@ -1369,7 +1294,6 @@ async fn drain_esc_on_plain_and_typed_confirmation_preserves_drain_mode_and_opti
     assert!(app.drain.options.force);
     assert!(app.drain.options.delete_emptydir);
 
-    // Typed guardrail confirmation -> Esc also returns to Mode::Drain with options preserved.
     app.guardrails = vec![crate::config::Guardrail {
         actions: vec!["drain".into()],
         confirmation: Some("type-resource-name".into()),
@@ -1382,10 +1306,6 @@ async fn drain_esc_on_plain_and_typed_confirmation_preserves_drain_mode_and_opti
     assert!(app.drain.options.force);
     assert!(app.drain.options.delete_emptydir);
 }
-
-// ---------------------------------------------------------------------------
-// 8. :can-i subresource splitting, -n flag parsing, bad flag rejection
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn can_i_splits_subresource_parses_namespace_flag_and_rejects_bad_flags() {
@@ -1422,7 +1342,6 @@ async fn can_i_splits_subresource_parses_namespace_flag_and_rejects_bad_flags() 
         assert_eq!(attrs["namespace"], json!("kube-system"));
     }
 
-    // `-A` checks cluster-wide (namespace omitted).
     app.flash.clear();
     run_palette(&mut app, "can-i get pods -A");
     drain_until_msg(&mut app, &mut rx, |app| app.flash.contains("yes")).await;
@@ -1436,7 +1355,6 @@ async fn can_i_splits_subresource_parses_namespace_flag_and_rejects_bad_flags() 
         );
     }
 
-    // Malformed flags warn cleanly and send zero requests.
     for bad in [
         "can-i get pods -n",
         "can-i get pods --unknown",
@@ -1448,11 +1366,6 @@ async fn can_i_splits_subresource_parses_namespace_flag_and_rejects_bad_flags() 
     assert_eq!(seen.lock().unwrap().len(), 2);
 }
 
-// ---------------------------------------------------------------------------
-// 10. :debug-clean ownership/guardrails/journal/retry, bulk error aggregation,
-//     navigation API group guards, NamespaceWatch selection, notify bounds
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn debug_clean_targets_only_sofka_pods_obeys_guardrails_journals_and_retains_failures() {
     let fail_delete = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -1461,7 +1374,6 @@ async fn debug_clean_targets_only_sofka_pods_obeys_guardrails_journals_and_retai
     let deleted_log = Arc::clone(&deleted);
 
     let (mut app, mut rx) = app_with_node();
-    // Trigger node debug through `handle_key` (`:debug` -> Confirm -> Enter).
     run_palette(&mut app, "debug");
     assert_eq!(app.mode, Mode::Confirm);
     app.handle_key(press(KeyCode::Enter)).unwrap();
@@ -1475,7 +1387,6 @@ async fn debug_clean_targets_only_sofka_pods_obeys_guardrails_journals_and_retai
     assert_eq!(app.launched_node_debuggers.len(), 1);
     assert_eq!(app.launched_node_debuggers[0].container, own_container);
 
-    // Guardrail `delete` on `pods` blocks :debug-clean when denied.
     app.guardrails = vec![crate::config::Guardrail {
         actions: vec!["delete".into()],
         resources: vec!["pods".into()],
@@ -1486,7 +1397,6 @@ async fn debug_clean_targets_only_sofka_pods_obeys_guardrails_journals_and_retai
     assert!(app.flash.contains("blocked by guardrail"), "{}", app.flash);
     assert_eq!(app.mode, Mode::Table);
 
-    // Typed confirmation guardrail applies to :debug-clean.
     app.guardrails[0].deny = false;
     app.guardrails[0].confirmation = Some("type-resource-name".into());
     run_palette(&mut app, "debug-clean");
@@ -1494,7 +1404,6 @@ async fn debug_clean_targets_only_sofka_pods_obeys_guardrails_journals_and_retai
     app.handle_key(press(KeyCode::Esc)).unwrap();
     app.guardrails.clear();
 
-    // API returns BOTH sofka's debugger pod and another operator's debugger pod on the same node.
     let own_c = own_container.clone();
     app.cluster.client = recording_client(move |method, path, _query, _body| {
         match (method.as_str(), path.as_str()) {
@@ -1535,7 +1444,6 @@ async fn debug_clean_targets_only_sofka_pods_obeys_guardrails_journals_and_retai
         }
     });
 
-    // Attempt 1: DELETE fails -> launched_node_debuggers is retained for retry!
     run_palette(&mut app, "debug-clean");
     assert_eq!(app.mode, Mode::Confirm);
     app.handle_key(press(KeyCode::Enter)).unwrap();
@@ -1546,7 +1454,6 @@ async fn debug_clean_targets_only_sofka_pods_obeys_guardrails_journals_and_retai
         "failed cleanup must retain debugger entry for retry"
     );
 
-    // Attempt 2: DELETE succeeds -> only sofka's pod deleted, journaled, entry cleared.
     fail_delete.store(false, Ordering::SeqCst);
     run_palette(&mut app, "debug-clean");
     app.handle_key(press(KeyCode::Enter)).unwrap();
@@ -1567,8 +1474,6 @@ async fn debug_clean_targets_only_sofka_pods_obeys_guardrails_journals_and_retai
         app.journal.lines()
     );
 
-    // A stale-generation Msg::DebuggersCleaned still prunes cleaned entries
-    // without overwriting the current view's flash.
     let stale_entry = LaunchedNodeDebugger {
         namespace: "default".into(),
         node: "node-2".into(),
@@ -1591,7 +1496,6 @@ async fn debug_clean_targets_only_sofka_pods_obeys_guardrails_journals_and_retai
 
 #[tokio::test]
 async fn bulk_mutations_aggregate_all_errors_into_one_flash() {
-    // 1. Bulk delete
     let (mut app, mut rx) = app_with_two_marked_pods();
     app.cluster.client = recording_client(|method, path, _query, _body| {
         assert_eq!(method, "DELETE");
@@ -1608,7 +1512,6 @@ async fn bulk_mutations_aggregate_all_errors_into_one_flash() {
     assert!(app.flash.contains("delete a failed"), "{}", app.flash);
     assert!(app.flash.contains("delete b failed"), "{}", app.flash);
 
-    // 2. Bulk CronJob trigger
     let (mut app, mut rx) = test_app();
     app.switch_kind("cronjobs");
     for name in ["nightly", "hourly"] {
@@ -1646,7 +1549,6 @@ async fn bulk_mutations_aggregate_all_errors_into_one_flash() {
     assert!(app.flash.contains("hourly"), "{}", app.flash);
     assert!(app.flash.contains("nightly"), "{}", app.flash);
 
-    // 3. Bulk Helm uninstall
     let (mut app, mut rx) = test_app();
     app.helm_runner = Arc::new(|argv| {
         Box::pin(async move { Err(format!("boom {}", argv.get(4).cloned().unwrap_or_default())) })
@@ -1703,7 +1605,6 @@ async fn navigation_builtin_drills_require_matching_api_group() {
 async fn namespace_watch_preserves_selection_across_faults_filter_updates() {
     let (mut app, _rx) = test_app();
     app.switch_kind("pods");
-    // Enable faults filter (`Ctrl+Z`).
     app.handle_key(ctrl(KeyCode::Char('z'))).unwrap();
     assert!(app.faults_filter_active());
 
@@ -1726,14 +1627,12 @@ async fn namespace_watch_preserves_selection_across_faults_filter_updates() {
             }),
         });
     }
-    // Select pod-c (row 1).
     app.table_state.select(Some(1));
     assert_eq!(
         app.selected_ref().and_then(|o| o.metadata.name.as_deref()),
         Some("pod-c")
     );
 
-    // Insert pod-a (sorts before pod-b and pod-c) via NamespaceWatch.
     app.handle_msg(Msg::NamespaceWatch {
         generation: app.generation,
         namespace: "default".into(),
@@ -1757,7 +1656,6 @@ async fn notify_drops_stale_messages_after_toggle_off_and_bounds_concurrency() {
     assert_eq!(app.notify_tasks.len(), 1);
     let id = app.notify_tasks.keys().next().unwrap().clone();
 
-    // Toggle off -> late Msg::Notify with same epoch is ignored.
     run_palette(&mut app, "notify");
     assert!(app.notify_tasks.is_empty());
     app.flash.clear();
@@ -1770,21 +1668,18 @@ async fn notify_drops_stale_messages_after_toggle_off_and_bounds_concurrency() {
     assert!(app.flash.is_empty(), "stale notify leaked: {}", app.flash);
     assert!(app.pending_notify.is_empty());
 
-    // Saturate notify_permits: run_notify_command drops excess spawns instead of failing/unbounded spawning.
     app.notify_cfg.command = vec!["nonexistent-sofka-notify-bin-xyz".into(), "$MESSAGE".into()];
     let permits: Vec<_> = (0..super::notify::NOTIFY_MAX_CONCURRENT)
         .map(|_| app.notify_permits.clone().try_acquire_owned().unwrap())
         .collect();
     app.flash.clear();
     app.run_notify_command("burst");
-    // Because all permits are held, spawn was skipped cleanly (no spawn-failure flash).
     assert!(
         app.flash.is_empty(),
         "expected spawn to be throttled while permits saturated: {}",
         app.flash
     );
     drop(permits);
-    // Once permits are released, a command runs (and flashes because binary doesn't exist).
     app.run_notify_command("after-release");
     assert!(app.flash.contains("notify command"), "{}", app.flash);
 }

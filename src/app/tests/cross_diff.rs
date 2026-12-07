@@ -138,7 +138,6 @@ async fn two_marked_rows_diff_directly_as_static_diff() {
     apply(&mut app, deployment("web", "default", "20", 5));
     app.table_state.select(Some(0));
 
-    // Mark both rows with Space.
     app.handle_key(press(KeyCode::Char(' '))).unwrap();
     app.handle_key(press(KeyCode::Down)).unwrap();
     app.handle_key(press(KeyCode::Char(' '))).unwrap();
@@ -182,12 +181,10 @@ async fn two_marked_rows_diff_directly_as_static_diff() {
         app.detail.lines
     );
 
-    // Auto-refresh is unavailable for static two-object diffs.
     app.handle_key(press(KeyCode::Char('r'))).unwrap();
     assert!(app.flash_err);
     assert!(app.flash.contains("unavailable"), "{}", app.flash);
 
-    // Esc returns cleanly to the table.
     app.handle_key(press(KeyCode::Esc)).unwrap();
     assert_eq!(app.mode, Mode::Table);
 }
@@ -227,7 +224,6 @@ async fn filtered_marks_only_count_visible_rows_for_two_object_diff() {
         app.handle_key(press(KeyCode::Down)).unwrap();
     }
 
-    // Filter down to only the two `api-` rows.
     app.filter = "api-".into();
     app.invalidate_rows();
 
@@ -293,7 +289,6 @@ async fn helm_history_two_marked_revisions_diff_decoded_values_and_manifests() {
         ),
     );
 
-    // Mark revision 3 first, then revision 1; diff should still order v1 -> v3.
     let idx_v3 = app
         .rows()
         .iter()
@@ -394,12 +389,10 @@ async fn diff_at_context_completes_and_cycles_like_resource_at_context() {
             assert_eq!(app.cluster.context, "test");
         }
 
-        // Adding a namespace clears context suggestions cleanly.
         type_in_palette(&mut app, " canary");
         assert!(app.cmd_suggestions.is_empty());
         assert_eq!(app.command, "diff @gke-west canary");
 
-        // Esc cancels without mutating context.
         app.handle_key(press(KeyCode::Esc)).unwrap();
         assert_eq!(app.mode, Mode::Table);
         assert_eq!(app.cluster.context, "test");
@@ -414,7 +407,6 @@ async fn diff_at_context_validates_unknown_and_malformed_inputs_before_spawning(
     app.table_state.select(Some(0));
     app.all_contexts = vec!["prod".into(), "staging".into()];
 
-    // Bare `@` without navigating rejects as usage.
     run_palette(&mut app, "diff @");
     assert_eq!(app.mode, Mode::Table);
     assert!(app.flash_err);
@@ -424,21 +416,18 @@ async fn diff_at_context_validates_unknown_and_malformed_inputs_before_spawning(
         app.flash
     );
 
-    // Unknown context is rejected before spawning.
     run_palette(&mut app, "diff @does-not-exist");
     assert_eq!(app.mode, Mode::Table);
     assert!(app.flash_err);
     assert_eq!(app.flash, "unknown context 'does-not-exist'");
     assert!(app.cross_diff_task.is_none());
 
-    // Same context and same namespace warns instead of diffing against self.
     run_palette(&mut app, "diff @test");
     assert_eq!(app.mode, Mode::Table);
     assert!(app.flash_err);
     assert!(app.flash.contains("already viewing"), "{}", app.flash);
     assert!(app.cross_diff_task.is_none());
 
-    // Cluster-scoped resource rejects an explicit namespace argument.
     app.switch_kind("nodes");
     apply(
         &mut app,
@@ -475,7 +464,6 @@ async fn cross_context_diff_fetches_counterpart_and_renders_unified_diff() {
 
     run_palette(&mut app, "diff @staging canary");
 
-    // Loading state opens immediately without changing active context.
     assert_eq!(app.mode, Mode::Diff);
     assert_eq!(app.cluster.context, "test");
     assert!(!app.resource_refresh_available());
@@ -542,7 +530,6 @@ async fn cross_context_diff_fetches_counterpart_and_renders_unified_diff() {
 
 #[tokio::test]
 async fn cross_context_diff_reports_identical_objects_and_errors() {
-    // 1. Identical objects across contexts.
     let (mut app, mut rx) = test_app();
     app.switch_kind("deployments");
     apply(&mut app, deployment("web", "default", "1", 3));
@@ -573,7 +560,6 @@ async fn cross_context_diff_reports_identical_objects_and_errors() {
         "no diff: test/default/web matches staging/default/web"
     );
 
-    // 2. Remote 404 not found.
     app.handle_key(press(KeyCode::Esc)).unwrap();
     let not_found = json!({
         "kind": "Status",
@@ -611,7 +597,6 @@ async fn cross_context_diff_reports_identical_objects_and_errors() {
         app.detail.lines
     );
 
-    // 3. Remote connection error redacts embedded credentials.
     app.handle_key(press(KeyCode::Esc)).unwrap();
     app.cross_diff_connector = Some(Arc::new(|_| {
         Box::pin(async {
@@ -646,7 +631,6 @@ async fn cross_context_diff_rejects_stale_context_epoch_and_cancelled_responses(
     app.table_state.select(Some(0));
     app.all_contexts = vec!["staging".into()];
 
-    // Keep the connector pending so we can switch contexts while in flight.
     app.cross_diff_connector = Some(Arc::new(|_| Box::pin(std::future::pending())));
     run_palette(&mut app, "diff @staging");
     assert_eq!(app.mode, Mode::Diff);
@@ -655,7 +639,6 @@ async fn cross_context_diff_rejects_stale_context_epoch_and_cancelled_responses(
     let stale_request = app.cross_diff_request;
     let stale_claim = app.cross_diff_claim.unwrap();
 
-    // Context switch advances context_epoch and cancels pending cross-diff.
     app.apply_context_switch(
         "other".into(),
         Box::new(Cluster::fake_with_context("other")),
@@ -663,8 +646,6 @@ async fn cross_context_diff_rejects_stale_context_epoch_and_cancelled_responses(
     assert_eq!(app.context_epoch, stale_epoch + 1);
     assert!(app.cross_diff_task.is_none());
 
-    // Delivering the stale Msg::CrossDiff must not touch the UI, even if
-    // the new context also has Mode::Diff open.
     app.detail = Scrollable::doc("current-diff".into(), vec![" current".into()]);
     app.mode = Mode::Diff;
     app.handle_msg(Msg::CrossDiff {
@@ -688,8 +669,6 @@ async fn cross_context_diff_rejects_stale_context_epoch_and_cancelled_responses(
         Some(" current")
     );
 
-    // Same epoch + generation, but user left Diff with Esc while loading:
-    // late response is also dropped.
     app.switch_kind("deployments");
     apply(&mut app, deployment("web", "default", "1", 2));
     app.table_state.select(Some(0));
@@ -724,6 +703,11 @@ async fn cross_context_diff_rejects_stale_context_epoch_and_cancelled_responses(
 
 #[tokio::test]
 async fn cross_context_diff_keeps_secret_data_base64_encoded() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+
+    let old_encoded = STANDARD.encode("old-secret");
+    let new_encoded = STANDARD.encode("new-secret");
     let (mut app, mut rx) = test_app();
     app.switch_kind("secrets");
     let secret = |rv: &str, encoded: &str| {
@@ -735,13 +719,12 @@ async fn cross_context_diff_keeps_secret_data_base64_encoded() {
             "data": {"password": encoded},
         })
     };
-    // "old-secret" -> b2xkLXNlY3JldA==, "new-secret" -> bmV3LXNlY3JldA==
-    apply(&mut app, secret("1", "b2xkLXNlY3JldA=="));
+    apply(&mut app, secret("1", &old_encoded));
     app.table_state.select(Some(0));
     app.all_contexts = vec!["prod".into()];
 
     let (remote_cluster, _requests) =
-        mock_cluster_with_response("prod", 200, secret("2", "bmV3LXNlY3JldA=="));
+        mock_cluster_with_response("prod", 200, secret("2", &new_encoded));
     let remote = Arc::new(std::sync::Mutex::new(Some(remote_cluster)));
     app.cross_diff_connector = Some(Arc::new(move |_| {
         let cluster = remote.lock().unwrap().take().unwrap();
@@ -762,7 +745,7 @@ async fn cross_context_diff_keeps_secret_data_base64_encoded() {
         app.detail
             .lines
             .iter()
-            .any(|l| l.starts_with('-') && l.contains("b2xkLXNlY3JldA==")),
+            .any(|l| l.starts_with('-') && l.contains(old_encoded.as_str())),
         "{:?}",
         app.detail.lines
     );
@@ -770,7 +753,7 @@ async fn cross_context_diff_keeps_secret_data_base64_encoded() {
         app.detail
             .lines
             .iter()
-            .any(|l| l.starts_with('+') && l.contains("bmV3LXNlY3JldA==")),
+            .any(|l| l.starts_with('+') && l.contains(new_encoded.as_str())),
         "{:?}",
         app.detail.lines
     );
@@ -852,7 +835,6 @@ async fn cross_context_diff_reports_missing_kind_on_target_context() {
     app.table_state.select(Some(0));
     app.all_contexts = vec!["staging".into()];
 
-    // Target cluster does not have the `widgets` CRD installed.
     let remote = Arc::new(std::sync::Mutex::new(Some(Cluster::fake_with_context(
         "staging",
     ))));

@@ -1,8 +1,3 @@
-//! Adjacency: the objects directly connected to one object — what owns it,
-//! what it owns, what its spec names, and what names it. Pure: the rule
-//! tables, the pointer walking, and the gather plan live here, unit-tested;
-//! `app/adjacent.rs` runs the plan against the cluster and drives the view.
-
 use std::collections::{HashMap, HashSet};
 
 use kube::core::DynamicObject;
@@ -12,16 +7,11 @@ use serde_json::Value;
 use crate::store::AdjacentItem;
 use crate::views::{View, key_namespace, key_plural, lookup_keys};
 
-/// Which way a connection runs, as the row shows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Direction {
-    /// The selection's owner (`↑ owned by`).
     Owner,
-    /// An object the selection owns (`↓ owns`).
     Child,
-    /// An object the selection's spec names (`→ mounts`).
     Names,
-    /// An object whose spec names the selection (`← mounts`).
     NamedBy,
 }
 
@@ -36,17 +26,11 @@ impl Direction {
     }
 }
 
-/// How the reverse direction of a [`RefRule`] is listed: which objects of the
-/// rule's source kind name the selected object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Reverse {
-    /// List the source kind in the selected row's namespace — the namespace
-    /// the table is showing, for a cluster-scoped row.
     #[default]
     Namespace,
-    /// List the source kind across the cluster.
     Cluster,
-    /// Don't look for usages through this rule.
     None,
 }
 
@@ -61,30 +45,16 @@ impl Reverse {
     }
 }
 
-/// One reference from objects of a kind to objects of another kind: "a Pod's
-/// `spec.nodeName` names a Node".
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RefRule {
-    /// The source kind, keyed like `[views."…"]`: `apiVersion/plural`,
-    /// `group/plural`, or a bare plural.
     pub from: String,
-    /// JSON Pointer into the source object; a `*` segment fans out over every
-    /// element of an array.
     pub path: String,
-    /// Where the target's namespace lives when it isn't the source's own — a
-    /// PersistentVolume's `claimRef.namespace`. Its `*` segments take the
-    /// same array elements `path` did, so each name pairs with its own
-    /// namespace.
     pub namespace_path: Option<String>,
-    /// Target kind (alias, plural, or kind), resolved against the cluster.
     pub kind: String,
     pub kind_path: Option<String>,
     pub kinds: Vec<String>,
-    /// Where the element's API group lives, beside its kind: `""` names the
-    /// core group, and a missing group takes `group`, else any group.
     pub group_path: Option<String>,
     pub group: Option<String>,
-    /// Relation label shown on the row: "mounts", "runs on".
     pub relation: String,
     pub reverse: Reverse,
 }
@@ -152,9 +122,6 @@ const fn r(
     }
 }
 
-/// References between the kinds common enough to ship. Data, not control
-/// flow: `[[views."…".refs]]` adds rows for anything else, and the reverse
-/// direction of every row is what finds usages ("pods mounting this PVC").
 const BUILTIN_REFS: &[BuiltinRef] = &[
     r(
         "v1/pods",
@@ -328,8 +295,6 @@ const BUILTIN_REFS: &[BuiltinRef] = &[
         "became",
         Reverse::Cluster,
     ),
-    // The NodeClass is the cloud provider's: the claim names its kind and
-    // group beside the name, so each provider's class resolves to its own.
     BuiltinRef {
         from: "karpenter.sh/nodeclaims",
         path: "/spec/nodeClassRef/name",
@@ -346,8 +311,6 @@ const BUILTIN_REFS: &[BuiltinRef] = &[
     },
 ];
 
-/// Kinds owned through `ownerReferences` by objects of a kind — where a
-/// row's children are looked for. `[views."…"].children` adds to it.
 const BUILTIN_CHILDREN: &[(&str, &[&str])] = &[
     ("apps/deployments", &["replicasets"]),
     ("apps/replicasets", &["pods"]),
@@ -360,10 +323,6 @@ const BUILTIN_CHILDREN: &[(&str, &[&str])] = &[
     ("karpenter.sh/nodeclaims", &["nodes"]),
 ];
 
-/// Every reference whose source is `ar` in `namespace`: built-in rows keyed
-/// like the view keys, then the `refs` of every configured view for the kind,
-/// `@namespace`-qualified views included. Additive across keys — a specific
-/// view's rows don't hide a broader key's.
 pub fn rules_for(
     views: &HashMap<String, View>,
     ar: &ApiResource,
@@ -383,8 +342,6 @@ pub fn rules_for(
     rules
 }
 
-/// The plurals to scan for a row's children, built-in and configured, each
-/// once.
 pub fn children_for(
     views: &HashMap<String, View>,
     ar: &ApiResource,
@@ -406,8 +363,6 @@ pub fn children_for(
         .collect()
 }
 
-/// Every reference known, built-in and configured. The reverse lookup scans
-/// these for rules whose target is the selected kind.
 pub fn all_rules(views: &HashMap<String, View>) -> Vec<RefRule> {
     let mut rules: Vec<RefRule> = BUILTIN_REFS.iter().map(BuiltinRef::rule).collect();
     for view in views.values() {
@@ -415,8 +370,6 @@ pub fn all_rules(views: &HashMap<String, View>) -> Vec<RefRule> {
     }
     rules
 }
-
-// ----- pointers ---------------------------------------------------------
 
 fn segments(path: &str) -> Option<Vec<String>> {
     let rest = path.strip_prefix('/')?;
@@ -427,8 +380,6 @@ fn segments(path: &str) -> Option<Vec<String>> {
     )
 }
 
-/// Walk `segments` from `node`, fanning out at `*`, and record every
-/// non-empty string reached together with the array indices the `*`s took.
 fn expand(
     node: &Value,
     segments: &[String],
@@ -465,9 +416,6 @@ fn expand(
     }
 }
 
-/// The strings at `path` in `obj`. A `*` segment fans out over every element
-/// of an array, so one pointer can name every claim a pod mounts. Empty
-/// strings and non-strings are dropped; order follows the document.
 pub fn pointer_values(obj: &Value, path: &str) -> Vec<String> {
     pointer_pairs(obj, path, None)
         .into_iter()
@@ -475,10 +423,6 @@ pub fn pointer_values(obj: &Value, path: &str) -> Vec<String> {
         .collect()
 }
 
-/// [`pointer_values`], each paired with the string at `namespace_path` for
-/// the same array elements — the `*`s there take the indices `path` took, so
-/// an element without a namespace yields `None` rather than shifting the
-/// namespaces of the elements after it.
 pub fn pointer_pairs(
     obj: &Value,
     path: &str,
@@ -541,7 +485,6 @@ fn rule_hits(obj: &Value, rule: &RefRule) -> Vec<Hit> {
     )
 }
 
-/// The string at a pointer whose `*`s are filled from `indices`, in order.
 fn value_at(obj: &Value, segs: &[String], indices: &[usize]) -> Option<String> {
     match node_at(obj, segs, indices)? {
         Value::String(s) if !s.is_empty() => Some(s.clone()),
@@ -549,7 +492,6 @@ fn value_at(obj: &Value, segs: &[String], indices: &[usize]) -> Option<String> {
     }
 }
 
-/// The value at a pointer whose `*`s are filled from `indices`, in order.
 fn node_at<'a>(obj: &'a Value, segs: &[String], indices: &[usize]) -> Option<&'a Value> {
     let mut node = obj;
     let mut idx = indices.iter();
@@ -564,9 +506,6 @@ fn node_at<'a>(obj: &'a Value, segs: &[String], indices: &[usize]) -> Option<&'a
     Some(node)
 }
 
-// ----- the gather plan --------------------------------------------------
-
-/// A kind resolved against the cluster, as the gather needs it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KindRef {
     pub ar: ApiResource,
@@ -574,18 +513,11 @@ pub struct KindRef {
     pub plural: String,
 }
 
-/// How a plan looks kinds up. The app answers from the cluster's registry;
-/// tests answer from a table.
 pub trait Kinds {
-    /// By alias, plural, or kind — what `:` accepts.
     fn by_name(&self, name: &str) -> Option<KindRef>;
-    /// By kind within an API group, as an `ownerReference` names it — so a
-    /// kind shared between groups (`Cluster`) resolves to the right one.
     fn by_kind_in_group(&self, kind: &str, group: &str) -> Option<KindRef>;
 }
 
-/// Resolve a `[views."…"]`-style key (`v1/pods`, `apps/deployments`, `pods`)
-/// to a kind, holding it to the group or apiVersion the key names.
 pub fn resolve_view_key(kinds: &impl Kinds, key: &str) -> Option<KindRef> {
     let plural = key_plural(key);
     let Some((prefix, _)) = key.rsplit_once('/') else {
@@ -604,8 +536,6 @@ pub fn resolve_view_key(kinds: &impl Kinds, key: &str) -> Option<KindRef> {
         .then_some(resolved)
 }
 
-/// A rule read forwards from the selection: the objects it names, as
-/// (name, namespace) pairs to read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Forward {
     pub rule: RefRule,
@@ -613,34 +543,23 @@ pub struct Forward {
     pub refs: Vec<(String, String)>,
 }
 
-/// A rule read backwards: list `from` in `scope` ("" = all namespaces) and
-/// keep the objects that name the selection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Backward {
     pub rule: RefRule,
     pub from: KindRef,
-    pub scope: String,
+    pub scope: Option<String>,
     pub default: Option<KindRef>,
 }
 
-/// Everything the gather will read for one selection, decided up front on
-/// the UI thread where the kind registry lives.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Plan {
-    /// Owners to GET, from `ownerReferences`.
     pub owners: Vec<(KindRef, String)>,
-    /// Kinds to LIST and match by owner UID.
     pub children: Vec<KindRef>,
     pub forward: Vec<Forward>,
     pub backward: Vec<Backward>,
-    /// References the plan couldn't follow — an owner kind that isn't served,
-    /// a rule with nowhere to read. Each is a line the view shows.
     pub warns: Vec<String>,
 }
 
-/// Build the plan for `obj`, an object of `source`. `table_ns` is the
-/// namespace the table shows, used as the usage scope for a cluster-scoped
-/// row that has none of its own.
 pub fn plan(
     views: &HashMap<String, View>,
     kinds: &impl Kinds,
@@ -671,8 +590,6 @@ pub fn plan(
         .collect();
 
     let value = serde_json::to_value(obj).unwrap_or(Value::Null);
-    // A rule whose target kind isn't served here — a class from a CSI driver
-    // that isn't installed — simply contributes nothing.
     for rule in rules_for(views, &source.ar, row_ns) {
         let targets = Targets::resolve(kinds, &rule);
         if let Some(why) = &targets.stray_default {
@@ -704,9 +621,6 @@ pub fn plan(
             }
             let target_ns = match hit.namespace {
                 Some(target_ns) => target_ns,
-                // The row's own namespace covers a missing one — unless the
-                // row has none: then there is nowhere to read, and a GET in
-                // no namespace would quietly find nothing.
                 None if !target.namespaced || !ns.is_empty() => ns.clone(),
                 None => {
                     plan.warns.push(format!(
@@ -745,12 +659,12 @@ pub fn plan(
             plan.warns.push(why);
             continue;
         }
-        // A rule declared under `kind@namespace` describes that namespace's
-        // objects only, so that's where its usages are looked for.
         let scope = match (key_namespace(&rule.from), rule.reverse) {
-            (Some(pinned), _) if from.namespaced => pinned.to_string(),
-            (None, Reverse::Namespace) if from.namespaced => scope_ns.to_string(),
-            _ => String::new(),
+            (Some(pinned), _) if from.namespaced && !pinned.is_empty() => Some(pinned.to_string()),
+            (None, Reverse::Namespace) if from.namespaced && !scope_ns.is_empty() => {
+                Some(scope_ns.to_string())
+            }
+            _ => None,
         };
         plan.backward.push(Backward {
             rule,
@@ -831,9 +745,6 @@ fn kind_is_named(kind: &KindRef, name: &str) -> bool {
             && format!("{}.{}", kind.plural, kind.ar.group).eq_ignore_ascii_case(name))
 }
 
-/// Whether an element without a kind names `kind` through the rule's
-/// `default`: the default's kind, in the group the element gives or the
-/// rule's default group, else the default itself.
 fn default_names(rule: &RefRule, hit: &Hit, default: &KindRef, kind: &KindRef) -> bool {
     match hit.group.as_deref().or(rule.group.as_deref()) {
         Some(group) => {
@@ -844,8 +755,6 @@ fn default_names(rule: &RefRule, hit: &Hit, default: &KindRef, kind: &KindRef) -
     }
 }
 
-/// Whether an element naming kind `named` names `kind`: the group it gives,
-/// or the rule's default, must be `kind`'s too.
 fn element_names(rule: &RefRule, hit: &Hit, kind: &KindRef, named: &str) -> bool {
     kind_is_named(kind, named)
         && hit
@@ -855,9 +764,6 @@ fn element_names(rule: &RefRule, hit: &Hit, kind: &KindRef, named: &str) -> bool
             .is_none_or(|group| kind.ar.group.eq_ignore_ascii_case(group))
 }
 
-/// Why a rule can't be followed: a cluster-scoped object naming a namespaced
-/// one says nothing about which namespace, unless `namespace_path` does.
-/// Better one warning than a GET in no namespace that quietly finds nothing.
 fn unreachable_namespace(
     rule: &RefRule,
     from_namespaced: bool,
@@ -872,9 +778,6 @@ fn unreachable_namespace(
     })
 }
 
-// ----- matching the gathered objects ------------------------------------
-
-/// Whether `o` lists `uid` among its owners.
 pub fn owned_by(o: &DynamicObject, uid: Option<&str>) -> bool {
     let Some(uid) = uid else {
         return false;
@@ -886,9 +789,6 @@ pub fn owned_by(o: &DynamicObject, uid: Option<&str>) -> bool {
         .any(|own| own.uid == uid)
 }
 
-/// Whether `o`, an object of `rule`'s source kind, names the selection. A
-/// namespaced selection is named within a namespace: the one the rule's
-/// `namespace_path` gives for that element, else `o`'s own.
 pub fn names_source(
     o: &DynamicObject,
     rule: &RefRule,
@@ -923,8 +823,6 @@ fn hit_names_kind(rule: &RefRule, hit: &Hit, default: Option<&KindRef>, source: 
     }
 }
 
-/// Drop repeats — the same object reached the same way twice, as a ConfigMap
-/// mounted as a volume and again through a projected one — keeping the first.
 pub fn dedup(items: &mut Vec<AdjacentItem>) {
     let mut seen = HashSet::new();
     items.retain(|it| {
@@ -965,7 +863,6 @@ mod tests {
         }
     }
 
-    /// A registry answering from a table, the way `Cluster::fake` would.
     struct Table(Vec<KindRef>);
 
     impl Kinds for Table {
@@ -1051,12 +948,10 @@ mod tests {
             pointer_values(&pod, "/spec/volumes/1/configMap/name"),
             ["db-config"]
         );
-        // Missing, non-string, and empty values contribute nothing.
         assert!(pointer_values(&pod, "/spec/serviceAccountName").is_empty());
         assert!(pointer_values(&pod, "/spec/volumes").is_empty());
         assert!(pointer_values(&json!({"a": ""}), "/a").is_empty());
         assert!(pointer_values(&pod, "spec/nodeName").is_empty());
-        // Escaped keys, as in `path` for columns.
         let labelled = json!({"metadata": {"labels": {"karpenter.sh/nodepool": "default"}}});
         assert_eq!(
             pointer_values(&labelled, "/metadata/labels/karpenter.sh~1nodepool"),
@@ -1071,8 +966,6 @@ mod tests {
             pointer_pairs(&pv, "/spec/claimRef/name", Some("/spec/claimRef/namespace")),
             [("data".to_string(), Some("db".to_string()))]
         );
-        // The second element has no namespace: it gets None, and the third
-        // keeps its own — nothing shifts.
         let multi = json!({"spec": {"refs": [
             {"name": "a", "namespace": "one"},
             {"name": "b"},
@@ -1086,8 +979,6 @@ mod tests {
                 ("c".to_string(), Some("three".to_string())),
             ]
         );
-        // A namespace path with fewer `*`s than the name path reads a fixed
-        // field; with more, it can't be paired and yields None.
         assert_eq!(
             pointer_pairs(&multi, "/spec/refs/*/name", Some("/spec/refs/0/namespace")),
             [
@@ -1111,8 +1002,6 @@ mod tests {
                 .any(|r| r.kind == "nodes" && r.relation == "runs on")
         );
         assert!(pods.iter().any(|r| r.kind == "persistentvolumeclaims"));
-        // A same-named plural in another group gets nothing: PodMetrics
-        // shares `pods` but has no spec to point into.
         assert!(rules_for(&views, &ar("metrics.k8s.io", "PodMetrics", "pods"), None).is_empty());
         let pv = rules_for(
             &views,
@@ -1159,14 +1048,12 @@ mod tests {
         assert!(warnings.is_empty(), "{warnings:?}");
         let claims = ar("karpenter.sh", "NodeClaim", "nodeclaims");
         let rules = rules_for(&views, &claims, None);
-        // The built-in node row and the configured class row both apply.
         assert!(rules.iter().any(|r| r.kind == "nodes"));
         let class = rules.iter().find(|r| r.kind == "ec2nodeclasses").unwrap();
         assert_eq!(
             (class.relation.as_str(), class.reverse),
             ("shaped by", Reverse::Cluster)
         );
-        // Built-in `nodes` and the configured copy of it collapse to one.
         assert_eq!(
             children_for(&views, &claims, None),
             ["nodes", "ec2nodeclasses"]
@@ -1213,8 +1100,6 @@ mod tests {
                 .all(|r| r.kind != "teams")
         );
 
-        // Read backwards from a team, the rule's pods are listed in prod
-        // whatever `reverse` says: that's the only namespace it describes.
         let mut kinds = cluster();
         kinds.0.push(kind("example.com", "Team", "teams", false));
         let team = obj(
@@ -1232,7 +1117,7 @@ mod tests {
             .iter()
             .find(|b| b.from.plural == "pods")
             .unwrap();
-        assert_eq!(pods_rule.scope, "prod");
+        assert_eq!(pods_rule.scope.as_deref(), Some("prod"));
     }
 
     #[test]
@@ -1264,15 +1149,12 @@ mod tests {
             "metadata": {"name": "n1", "annotations": {
                 "example.com/config": "tuning", "example.com/secret": "tls", "example.com/secret-namespace": "edge"}}}));
         let plan = self::plan(&views, &kinds, &kind("", "Node", "nodes", false), &node, "");
-        // The rule with a namespace path is followed into that namespace…
         let secret = plan
             .forward
             .iter()
             .find(|f| f.target.plural == "secrets")
             .unwrap();
         assert_eq!(secret.refs, [("tls".to_string(), "edge".to_string())]);
-        // A row whose namespace annotation is missing can't be followed
-        // either: the ref is dropped and named in the warning.
         let bare = obj(json!({"apiVersion": "v1", "kind": "Node",
             "metadata": {"name": "n2", "annotations": {"example.com/secret": "tls"}}}));
         let plan_bare = self::plan(&views, &kinds, &kind("", "Node", "nodes", false), &bare, "");
@@ -1289,8 +1171,6 @@ mod tests {
             "{:?}",
             plan_bare.warns
         );
-        // …the one without is skipped, and the view says why instead of
-        // quietly reading in no namespace and finding nothing.
         assert!(plan.forward.iter().all(|f| f.target.plural != "configmaps"));
         assert!(
             plan.warns.join("; ").contains("nodes → configmaps")
@@ -1298,8 +1178,6 @@ mod tests {
             "{:?}",
             plan.warns
         );
-        // Read backwards from a ConfigMap, the same rule is skipped for the
-        // same reason; the pods-mount-configmaps rule still runs.
         let cm = obj(
             json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "tuning", "namespace": "kube-system"}}),
         );
@@ -1322,10 +1200,8 @@ mod tests {
         assert!(resolve_view_key(&kinds, "v1/pods").is_some());
         assert!(resolve_view_key(&kinds, "apps/replicasets").is_some());
         assert!(resolve_view_key(&kinds, "apps/v1/replicasets").is_some());
-        // A key naming another group must not resolve to the core kind.
         assert!(resolve_view_key(&kinds, "metrics.k8s.io/pods").is_none());
         assert!(resolve_view_key(&kinds, "nope").is_none());
-        // A namespace suffix is not part of the plural.
         assert!(resolve_view_key(&kinds, "v1/pods@prod").is_some());
         for key in [
             "cluster.x-k8s.io/clusters",
@@ -1348,7 +1224,6 @@ mod tests {
             "apiVersion": "v1", "kind": "Pod",
             "metadata": {"name": "db-0", "namespace": "db", "uid": "p-1",
                          "ownerReferences": [
-                             // The owner's group picks the right `Cluster` of two.
                              {"apiVersion": "postgresql.cnpg.io/v1", "kind": "Cluster", "name": "db", "uid": "c-1"},
                              {"apiVersion": "unknown.io/v1", "kind": "Widget", "name": "w", "uid": "w-1"}]},
             "spec": {"nodeName": "ip-10-0-1-2",
@@ -1366,7 +1241,6 @@ mod tests {
             "{:?}",
             plan.warns
         );
-        // Pods own nothing.
         assert!(plan.children.is_empty());
 
         let named: Vec<(&str, &str, &str)> = plan
@@ -1380,16 +1254,12 @@ mod tests {
             .collect();
         assert!(named.contains(&("runs on", "ip-10-0-1-2", "db")));
         assert!(named.contains(&("mounts", "data-db-0", "db")));
-        // The volume and the projected volume are two rules naming the same
-        // ConfigMap; the gather dedups the rows they produce.
         assert_eq!(
             named.iter().filter(|(_, n, _)| *n == "db-config").count(),
             2
         );
-        // Kinds not served (serviceaccounts) and empty pointers add nothing.
         assert!(named.iter().all(|(rel, _, _)| *rel != "runs as"));
 
-        // Backwards: nothing built in names a pod.
         assert!(plan.backward.is_empty());
     }
 
@@ -1404,23 +1274,20 @@ mod tests {
         }));
         let source = kind("", "PersistentVolumeClaim", "persistentvolumeclaims", true);
         let plan = self::plan(&views, &kinds, &source, &pvc, "db");
-        // Pods mount claims: listed in the claim's namespace.
         let pods = plan
             .backward
             .iter()
             .find(|b| b.from.plural == "pods")
             .unwrap();
         assert_eq!(
-            (pods.rule.relation.as_str(), pods.scope.as_str()),
-            ("mounts", "db")
+            (pods.rule.relation.as_str(), pods.scope.as_deref()),
+            ("mounts", Some("db"))
         );
-        // PV → PVC is `reverse = none`: not scanned.
         assert!(
             plan.backward
                 .iter()
                 .all(|b| b.from.plural != "persistentvolumes")
         );
-        // The class is cluster-scoped: no namespace on the GET.
         let vac = plan
             .forward
             .iter()
@@ -1428,7 +1295,6 @@ mod tests {
             .unwrap();
         assert!(!vac.target.namespaced);
 
-        // A cluster-scoped row takes the table's namespace for usages.
         let vac_obj = obj(
             json!({"apiVersion": "storage.k8s.io/v1", "kind": "VolumeAttributesClass",
                                  "metadata": {"name": "gold"}}),
@@ -1445,7 +1311,7 @@ mod tests {
             .iter()
             .find(|b| b.from.plural == "persistentvolumeclaims")
             .unwrap();
-        assert_eq!(claims.scope, "shop");
+        assert_eq!(claims.scope.as_deref(), Some("shop"));
     }
 
     #[test]
@@ -1463,7 +1329,6 @@ mod tests {
             .find(|r| r.path.contains("persistentVolumeClaim"))
             .unwrap();
         let pvc = kind("", "PersistentVolumeClaim", "persistentvolumeclaims", true);
-        // Same name in the same namespace: a match; same name elsewhere: not.
         assert!(names_source(
             &pod,
             &mounts,
@@ -1488,11 +1353,8 @@ mod tests {
             "wal-db-0",
             Some("db")
         ));
-        // A cluster-scoped selection has no namespace to match.
         assert!(names_source(&pod, &mounts, None, &pvc, "data-db-0", None));
 
-        // With a namespace path, the pointed-at namespace decides, not the
-        // referencing object's own.
         let pv = obj(json!({"apiVersion": "v1", "kind": "PersistentVolume",
             "metadata": {"name": "pvc-1"},
             "spec": {"claimRef": {"name": "data-db-0", "namespace": "db"}}}));
@@ -1659,7 +1521,7 @@ mod tests {
             .iter()
             .find(|b| b.from.plural == "externalsecrets")
             .expect("externalsecrets are listed for a store");
-        assert_eq!(back.scope, "shop");
+        assert_eq!(back.scope.as_deref(), Some("shop"));
         let rule = &back.rule;
         let names_local = obj(es_obj(json!({"name": "local", "kind": "SecretStore"})));
         let names_default = obj(es_obj(json!({"name": "local"})));

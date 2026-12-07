@@ -1,63 +1,15 @@
-//! Structured row-filter grammar.
-//!
-//! Plain text with no structured markers is split on whitespace, and every
-//! word must occur, case-insensitively, in "namespace name" or in one rendered
-//! column cell (so `/10.96` finds a Service by its CLUSTER-IP). Once any
-//! structured marker appears, the input is tokenized and every term must match
-//! (terms are AND-ed, optionally with `&&`; `||` and parentheses combine groups):
-//!
-//! - `text`                   contiguous, case-insensitive text match
-//! - `a|b`                    either text (`istiod|istio-cni-node`)
-//! - `"text"`                 the same text match, spaces allowed
-//! - `~text`                  fuzzy subsequence match
-//! - `/re/`                   regular expression (case-insensitive)
-//! - `!text`                  inverse match (`!"text"` and `!/re/` too)
-//! - `label:text`             local text match against label keys and values
-//! - `-l app=api,env=prod`    Kubernetes label selector (sent server-side)
-//! - `-f spec.nodeName=n1`    Kubernetes field selector (sent server-side)
-//! - `status=CrashLoopBackOff` column equality (case-insensitive)
-//! - `cpu>500m` `memory>1Gi` `restarts>=5` `age<2h` typed comparisons
-//!
-//! Fuzzy is opt-in because it is deliberately loose — `khc` finds
-//! `kube-httpcache-0` — which in a namespace with hundreds of pods makes a
-//! short needle like `auth` match every name with a scattered `a`…`u`…`t`…`h`
-//! in it. Kubernetes names and label values cannot contain `|`, so a bare `|`
-//! inside a word is free to mean "or".
-//!
-//! Comparison operators: `=` (or `==`), `!=`, `>`, `>=`, `<`, `<=`. The
-//! value's type follows the key: `cpu` parses CPU quantities (millicores),
-//! `mem`/`memory` memory quantities (bytes), `age` durations (`90s`, `2h`,
-//! `1d2h`); any other key compares numerically when the value is a number
-//! and as case-insensitive text otherwise. Parsing never fails hard — a
-//! broken term is skipped and reported via [`Structured::error`] so the
-//! table doesn't blank out mid-keystroke. Enter keeps malformed input open.
-//! Quotes preserve spaces in values; parentheses preserve label-selector sets.
-
-/// The parsed form of the filter input.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Structured {
-    /// Locally-evaluated terms, AND-ed together.
     pub terms: Vec<Term>,
-    /// Combined `-l` selectors, ready for the Kubernetes API.
     pub labels: Option<String>,
-    /// Combined `-f` selectors, ready for the Kubernetes API.
     pub fields: Option<String>,
-    /// First malformed term, for surfacing in the UI.
     pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Term {
-    /// One text pattern, inverted when the term was written `!pat`.
-    Text {
-        negate: bool,
-        pat: Pattern,
-    },
-    /// Match each label key and value separately with the selected pattern.
-    Label {
-        negate: bool,
-        pat: Pattern,
-    },
+    Text { negate: bool, pat: Pattern },
+    Label { negate: bool, pat: Pattern },
     Cmp(Cmp),
     All(Vec<Term>),
     Any(Vec<Term>),
@@ -101,23 +53,14 @@ impl Term {
     }
 }
 
-/// How a text term matches a row.
 #[derive(Clone)]
 pub enum Pattern {
-    /// `~text`: a fuzzy subsequence match, gaps allowed (`khc` finds
-    /// `kube-httpcache-0`).
     Fuzzy(String),
-    /// Plain or `"quoted"` text: a contiguous case-insensitive substring —
-    /// what `grep -i` would find.
     Literal(Literal),
-    /// `/re/`: a case-insensitive regular expression. `a|b` compiles to one
-    /// too, from the escaped alternatives.
     Regex(Box<regex::Regex>),
 }
 
 impl Pattern {
-    /// The text the user typed inside the markers — the fuzzy needle, the
-    /// quoted text, or the regex source.
     pub fn text(&self) -> &str {
         match self {
             Pattern::Fuzzy(pat) => pat,
@@ -127,8 +70,6 @@ impl Pattern {
     }
 }
 
-/// Compared by source text: two patterns built from the same term are equal,
-/// and a compiled automaton has no meaningful equality of its own.
 impl PartialEq for Pattern {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
@@ -140,8 +81,6 @@ impl PartialEq for Pattern {
     }
 }
 
-/// The text, not the automaton behind it — a `{:?}` of a filter should read
-/// like the filter.
 impl std::fmt::Debug for Pattern {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -152,9 +91,6 @@ impl std::fmt::Debug for Pattern {
     }
 }
 
-/// A compiled `"text"` term: the text as typed, for highlighting, alongside
-/// the case-insensitive substring automaton that tests it. Built once per
-/// filter change — a filter pass runs it against every row in the store.
 #[derive(Clone)]
 pub struct Literal {
     text: String,
@@ -162,7 +98,6 @@ pub struct Literal {
 }
 
 impl Literal {
-    /// `text` must not be empty; the parser rejects `""` before this.
     fn new(text: &str) -> Self {
         Literal {
             text: text.to_string(),
@@ -170,7 +105,6 @@ impl Literal {
         }
     }
 
-    /// The text as typed, without the quotes.
     pub fn text(&self) -> &str {
         &self.text
     }
@@ -183,16 +117,11 @@ impl Literal {
         }
     }
 
-    /// Char positions of the first occurrence in `haystack`, for highlighting
-    /// it in the NAME cell. `None` when the text does not occur there — a row
-    /// can match on a column cell instead, and then its name highlights
-    /// nothing.
-    ///
-    /// Folds one character at a time rather than through `str::to_lowercase`:
-    /// the mappings that change length (`İ` → `i̇`) are exactly the ones that
-    /// would put the reported position on the wrong character. This is a
-    /// highlight, not the match decision — [`matches`](Self::matches) already
-    /// made that with full folding.
+    // Folds one character at a time rather than through `str::to_lowercase`:
+    // the mappings that change length (`İ` → `i̇`) are exactly the ones that
+    // would put the reported position on the wrong character. This is a
+    // highlight, not the match decision — [`matches`](Self::matches) already
+    // made that with full folding.
     pub fn match_span(&self, haystack: &str) -> Option<std::ops::Range<usize>> {
         let fold = |c: char| c.to_lowercase().next().unwrap_or(c);
         let hay: Vec<char> = haystack.chars().map(fold).collect();
@@ -206,10 +135,8 @@ impl Literal {
     }
 }
 
-/// One `key<op>value` column comparison.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Cmp {
-    /// Lowercased column key (`status`, `cpu`, `restarts`, …).
     pub key: String,
     pub op: Op,
     pub value: CmpValue,
@@ -226,7 +153,6 @@ pub enum Op {
 }
 
 impl Op {
-    /// Apply the operator to an already-computed `actual.cmp(&wanted)`.
     pub fn eval(self, ord: std::cmp::Ordering) -> bool {
         use std::cmp::Ordering::*;
         match self {
@@ -240,22 +166,13 @@ impl Op {
     }
 }
 
-/// A comparison value, typed at parse time from the key it belongs to.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CmpValue {
-    /// Plain number (`restarts>=5`).
     Num(f64),
-    /// A quantity for metric columns, with text retained for other columns.
     Quantity { value: f64, text: String },
-    /// CPU quantity in cores, with rounded millicores for metric comparisons.
     Cpu { quantity: f64, milli: i64 },
-    /// Memory quantity in bytes, with rounded bytes for metric comparisons.
     Mem { quantity: f64, bytes: i64 },
-    /// Duration in seconds (`age<2h`).
     Duration(i64),
-    /// Anything else: case-insensitive text comparison. Stored pre-folded to
-    /// lowercase — the comparison runs per object per rebuild, so folding the
-    /// needle once at parse time keeps it out of that loop.
     Str(String),
 }
 
@@ -276,8 +193,6 @@ impl Structured {
         self.error.as_deref()
     }
 
-    /// The pattern NAME-cell highlighting should mark: the first positive
-    /// text term.
     pub fn highlight_pattern(&self) -> Option<&Pattern> {
         self.terms.iter().find_map(Term::highlight_pattern)
     }
@@ -298,9 +213,6 @@ pub fn parse(input: &str) -> Structured {
     }
 }
 
-/// Input with no structured markers: every whitespace-separated word is a
-/// text term. Kept apart from the tokenizer so apostrophes and parentheses in
-/// plain text stay literal characters instead of unclosed quotes and groups.
 fn plain(input: &str) -> Structured {
     let mut s = Structured::default();
     for word in input.split_whitespace() {
@@ -391,7 +303,6 @@ fn parse_tokens(tokens: &[String], depth: usize) -> Structured {
             }
             continue;
         }
-        // `-l <sel>` / `-f <sel>`, or attached (`-lapp=api`).
         if tok == "-l" || tok == "-f" {
             match tokens.get(i) {
                 Some(sel) if !sel.starts_with('-') && sel != "&&" => {
@@ -454,7 +365,6 @@ fn parse_tokens(tokens: &[String], depth: usize) -> Structured {
             }
             continue;
         }
-        // Text: `!` inverts, then the term's own markers pick the matcher.
         let (negate, rest) = match tok.strip_prefix('!') {
             Some(rest) => (true, rest),
             None => (false, tok),
@@ -474,8 +384,6 @@ fn parse_tokens(tokens: &[String], depth: usize) -> Structured {
             continue;
         }
         match pattern(rest) {
-            // Fuzzy is too loose across the dozens of labels a node carries:
-            // a short needle finds its letters somewhere on nearly every object.
             Ok(Pattern::Fuzzy(_)) if label.is_some() => fail(
                 &mut error,
                 "label patterns cannot be fuzzy; drop the '~'".into(),
@@ -494,8 +402,6 @@ fn parse_tokens(tokens: &[String], depth: usize) -> Structured {
     }
 }
 
-/// Whether any token flips the input from plain words into the structured
-/// grammar. Mirrors the markers `parse` acts on.
 fn is_structured(input: &str) -> bool {
     let structured = |tok: &str| {
         let text = tok.strip_prefix('!').unwrap_or(tok);
@@ -606,14 +512,11 @@ pub struct ResourceQuery {
     pub resource: String,
     pub namespace: Option<String>,
     pub context: Option<String>,
-    /// Named layout from `-o` or a `resource:layout` head.
     pub layout: Option<String>,
     pub filter: String,
 }
 
 impl ResourceQuery {
-    /// Scope options precede `/filter`; everything after the slash belongs to
-    /// the row grammar, including whitespace and selector flags.
     pub fn parse(input: &str) -> Result<Self, String> {
         let (scope, filter) = input.split_once(" /").unwrap_or((input, ""));
         let mut words = scope.split_whitespace();
@@ -664,8 +567,6 @@ impl ResourceQuery {
     }
 }
 
-// Find a closing slash at a term boundary. Keep escapes and character classes
-// inside the regex. Keep an invalid class available for the compiler to report.
 fn regex_end(input: &str, start: usize) -> Option<usize> {
     let mut escaped = false;
     let mut classes = 0usize;
@@ -698,11 +599,8 @@ fn regex_end(input: &str, start: usize) -> Option<usize> {
     fallback
 }
 
-/// Classify one text term: `/re/` is a regex, `~text` fuzzy, `a|b` either
-/// text, and plain or `"quoted"` text a literal.
 fn pattern(tok: &str) -> Result<Pattern, String> {
     if let Some(rest) = tok.strip_prefix('"') {
-        // The closing quote is optional — the term may still be being typed.
         let text = rest.strip_suffix('"').unwrap_or(rest);
         if text.is_empty() {
             return Err("expected text between the quotes".into());
@@ -727,8 +625,6 @@ fn pattern(tok: &str) -> Result<Pattern, String> {
         return Ok(Pattern::Fuzzy(rest.to_string()));
     }
     if tok.contains('|') {
-        // Empty alternatives are skipped so `istiod|` keeps narrowing while
-        // the next name is typed.
         let alternatives: Vec<&str> = tok.split('|').filter(|s| !s.is_empty()).collect();
         return match alternatives[..] {
             [] => Err("expected text around '|'".into()),
@@ -750,16 +646,10 @@ fn pattern(tok: &str) -> Result<Pattern, String> {
     Ok(Pattern::Literal(Literal::new(tok)))
 }
 
-/// A `/re/` term. Both slashes are required, so a lone `/` and text like
-/// `/healthz` stay plain text — the same rule the log filter uses.
 fn is_regex(tok: &str) -> bool {
     tok.len() >= 2 && tok.starts_with('/') && tok.ends_with('/')
 }
 
-/// The selector of an attached `-l`/`-f` form (`-lapp=api`, `-l"app=api"`).
-/// Unquoted forms require an `=` so ordinary text starting with those letters
-/// isn't swallowed. Quoted forms are unquoted and validated with the same rules
-/// as `-l <sel>` / `-f <sel>`.
 fn attached_selector<'a>(tok: &'a str, flag: &str) -> Option<Result<&'a str, String>> {
     let rest = tok.strip_prefix(flag)?;
     if rest.is_empty() {
@@ -776,8 +666,6 @@ fn attached_selector<'a>(tok: &'a str, flag: &str) -> Option<Result<&'a str, Str
     Some(Ok(unquoted))
 }
 
-/// Split `key<op>value` at the operator following a valid key. `None` when
-/// the token has no operator or no leading key — i.e. plain text.
 fn split_cmp(tok: &str) -> Option<(&str, Op, &str)> {
     if !tok
         .chars()
@@ -807,11 +695,6 @@ fn split_cmp(tok: &str) -> Option<(&str, Op, &str)> {
     Some((key, op, value))
 }
 
-/// Fold a comparison needle once at parse time.
-///
-/// Whole-string lowercasing is required for non-ASCII text because it applies
-/// context-sensitive mappings such as Greek final sigma. ASCII uses its
-/// cheaper equivalent; the resulting `String` is retained in `CmpValue`.
 fn fold_lower(s: &str) -> String {
     if s.is_ascii() {
         s.to_ascii_lowercase()
@@ -820,11 +703,6 @@ fn fold_lower(s: &str) -> String {
     }
 }
 
-/// Compare a cell with a needle already returned by [`fold_lower`].
-///
-/// The common ASCII path performs no per-cell allocation. If either operand is
-/// non-ASCII, use whole-string lowercasing to preserve the case-insensitive
-/// behavior that structured filters had before the ASCII optimization.
 pub fn cmp_folded_lower(cell: &str, want: &str) -> std::cmp::Ordering {
     if cell.is_ascii() && want.is_ascii() {
         cell.bytes()
@@ -835,8 +713,6 @@ pub fn cmp_folded_lower(cell: &str, want: &str) -> std::cmp::Ordering {
     }
 }
 
-/// Type a comparison value from its key: quantities for `cpu`/`mem`/`memory`,
-/// durations for `age`, and number-or-text for everything else.
 fn typed_value(key: &str, raw: &str) -> Result<CmpValue, String> {
     match key.to_ascii_lowercase().as_str() {
         "cpu" => parse_cpu(raw)
@@ -866,7 +742,6 @@ fn typed_value(key: &str, raw: &str) -> Result<CmpValue, String> {
     }
 }
 
-/// Numeric columns may append annotations, but missing cells are not zero.
 pub fn cell_number(cell: &str) -> Option<f64> {
     let number = cell
         .trim()
@@ -877,21 +752,14 @@ pub fn cell_number(cell: &str) -> Option<f64> {
     number.is_finite().then_some(number)
 }
 
-/// CPU quantity → millicores: `250m` → 250, `1` → 1000, `500000000n` → 500.
-/// Unlike [`crate::columns::parse_cpu_milli`] this rejects garbage instead of
-/// defaulting to 0, so a typo can be reported.
 fn parse_cpu(s: &str) -> Option<i64> {
     crate::columns::parse_cpu_quantity(s)
 }
 
-/// Memory quantity → bytes: `1Gi`, `512Mi`, `2000000`. Validating twin of
-/// [`crate::columns::parse_mem_bytes`].
 fn parse_mem(s: &str) -> Option<i64> {
     crate::columns::parse_memory_quantity(s)
 }
 
-/// Duration → seconds: `90s`, `2h`, `1d2h`, `1h30m`, bare `300` (seconds).
-/// Units: s, m, h, d, w.
 fn parse_duration(s: &str) -> Option<i64> {
     let s = s.trim();
     if s.is_empty() {
@@ -921,7 +789,6 @@ fn parse_duration(s: &str) -> Option<i64> {
         total = total.checked_add(num.parse::<i64>().ok()?.checked_mul(unit)?)?;
         num.clear();
     }
-    // Trailing digits without a unit (`2h30`) are malformed.
     num.is_empty().then_some(total)
 }
 
@@ -1183,7 +1050,6 @@ mod tests {
         }
     }
 
-    /// The single text pattern of a one-term filter.
     fn only_pattern(input: &str) -> Pattern {
         let s = parse(input);
         assert_eq!(s.terms.len(), 1, "expected one term in '{input}'");
@@ -1197,22 +1063,17 @@ mod tests {
     fn plain_words_are_contiguous_text_terms() {
         assert_eq!(parse(""), Structured::default());
         assert_eq!(parse("api").terms, [literal("api")]);
-        // Each word is its own term, and all of them must match.
         assert_eq!(
             parse("kube system dns").terms,
             [literal("kube"), literal("system"), literal("dns")]
         );
         assert_eq!(parse("  api ").terms, [literal("api")]);
-        // A lone dash or dashed name is still text, not a flag.
         assert_eq!(parse("-longname").terms, [literal("-longname")]);
-        // Quote and group characters are literal in plain text.
         assert_eq!(parse("it's").terms, [literal("it's")]);
         assert_eq!(parse("foo)").terms, [literal("foo)")]);
         assert_eq!(parse("it's").error, None);
     }
 
-    /// The report behind the default: `istiod` must not match
-    /// `istio-cni-node`, which only contains its letters in order.
     #[test]
     fn plain_text_matches_contiguously() {
         let Pattern::Literal(lit) = only_pattern("istiod") else {
@@ -1257,14 +1118,12 @@ mod tests {
             assert!(re.is_match("ISTIO-CNI-NODE-x2d"));
             assert!(!re.is_match("istio-ingressgateway"));
         }
-        // The alternatives are text, not regex syntax.
         let Pattern::Regex(re) = only_pattern("a.b|c+") else {
             panic!("expected an alternation");
         };
         assert!(re.is_match("a.b"));
         assert!(!re.is_match("axb"));
         assert!(!re.is_match("cc"));
-        // A trailing pipe while the next name is typed still narrows.
         assert_eq!(
             only_pattern("istiod|"),
             Pattern::Literal(Literal::new("istiod"))
@@ -1287,9 +1146,6 @@ mod tests {
         assert_eq!(s.error, None);
     }
 
-    /// The fix for noisy fuzzy hits: a quoted term matches a contiguous run,
-    /// so it no longer drags in every name with the characters scattered
-    /// through it.
     #[test]
     fn quoted_terms_match_contiguously() {
         let Pattern::Literal(lit) = only_pattern("\"auth\"") else {
@@ -1297,25 +1153,19 @@ mod tests {
         };
         assert!(lit.matches("default auth-api-0"));
         assert!(lit.matches("AUTH-API"), "literals fold case");
-        // Fuzzy's subsequence match, which is what the quotes rule out.
         assert!(!lit.matches("api-gateway-runtime-hash"));
     }
 
-    /// A quoted term keeps its spaces: the tokenizer splits terms on
-    /// whitespace, but not inside quotes.
     #[test]
     fn quoted_terms_keep_their_spaces() {
         let Pattern::Literal(lit) = only_pattern("\"kube system\"") else {
             panic!("expected a literal term");
         };
         assert_eq!(lit.text(), "kube system");
-        // Still one term when other terms surround it.
         let s = parse("\"kube system\" status=Running");
         assert_eq!(s.terms.len(), 2);
     }
 
-    /// The filter is reparsed on every keystroke, so a term that is still
-    /// being typed has to keep working before its closing quote arrives.
     #[test]
     fn an_unterminated_quote_still_narrows() {
         let Pattern::Literal(lit) = only_pattern("\"auth") else {
@@ -1334,8 +1184,6 @@ mod tests {
         assert!(!re.is_match("auth-api"));
     }
 
-    /// Both slashes are required, so the paths and image tags people filter
-    /// on are still plain text.
     #[test]
     fn a_single_slash_is_not_a_regex() {
         for input in ["/healthz", "/", "nginx/nginx:1.2"] {
@@ -1363,8 +1211,6 @@ mod tests {
         assert!(matches!(pat, Pattern::Regex(_)));
     }
 
-    /// Same contract as the rest of the grammar: a term that cannot be built
-    /// is skipped and reported, never a blank table.
     #[test]
     fn malformed_quoted_and_regex_terms_report_without_blanking() {
         let s = parse("\"\" api");
@@ -1429,15 +1275,12 @@ mod tests {
         assert!(Literal::new("KUBE").matches("\u{212a}ube-httpcache-0"));
     }
 
-    /// Highlight positions are char indices into the name, so a multibyte
-    /// name marks the characters the user sees.
     #[test]
     fn literal_match_spans_are_char_indices() {
         let lit = Literal::new("world");
         assert_eq!(lit.match_span("héllo-world"), Some(6..11));
         let chars: Vec<char> = "héllo-world".chars().collect();
         assert_eq!(chars[6], 'w');
-        // Case-insensitive, and absent text has no span to highlight.
         assert_eq!(Literal::new("AUTH").match_span("auth-api"), Some(0..4));
         assert_eq!(lit.match_span("héllo"), None);
     }
@@ -1449,11 +1292,9 @@ mod tests {
         assert!(s.terms.is_empty());
         assert_eq!(s.error, None);
 
-        // Attached form and repeated flags joining with a comma.
         let s = parse("-lapp=api -l env=prod");
         assert_eq!(s.labels.as_deref(), Some("app=api,env=prod"));
 
-        // Bare-key (existence) selectors work in the spaced form.
         let s = parse("-l app");
         assert_eq!(s.labels.as_deref(), Some("app"));
     }
@@ -1466,9 +1307,6 @@ mod tests {
         assert!(s.terms.is_empty());
     }
 
-    /// `CmpValue::Str` is stored pre-folded: the comparison is
-    /// case-insensitive, so the needle is lowercased once here rather than
-    /// once per object per rebuild.
     #[test]
     fn status_equality_and_inequality() {
         let s = parse("status=CrashLoopBackOff");
@@ -1587,7 +1425,7 @@ mod tests {
         assert_eq!(parse_duration("1h30m"), Some(5_400));
         assert_eq!(parse_duration("1w"), Some(604_800));
         assert_eq!(parse_duration("300"), Some(300));
-        assert_eq!(parse_duration("2h30"), None); // trailing digits, no unit
+        assert_eq!(parse_duration("2h30"), None);
         assert_eq!(parse_duration("xyz"), None);
         assert_eq!(parse_duration(""), None);
     }
@@ -1626,8 +1464,6 @@ mod tests {
 
     #[test]
     fn malformed_terms_report_without_blanking() {
-        // Mid-typing states must degrade to "term skipped + error", never a
-        // hard failure.
         let s = parse("-l");
         assert_eq!(s.labels, None);
         assert!(s.error.as_deref().is_some_and(|e| e.contains("-l")));
@@ -1659,10 +1495,8 @@ mod tests {
         assert_eq!(needle(""), None);
         assert_eq!(needle("!x khc status=Running").as_deref(), Some("khc"));
         assert_eq!(needle("-l app=api"), None);
-        // A quoted or regex term highlights too — it is a positive text term.
         assert_eq!(needle("\"auth\"").as_deref(), Some("auth"));
         assert_eq!(needle("/auth-\\d/").as_deref(), Some("auth-\\d"));
-        // Negated terms are not what the row matched on, so they never mark it.
         assert_eq!(needle("!\"canary\""), None);
     }
 

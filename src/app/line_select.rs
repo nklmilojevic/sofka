@@ -1,12 +1,12 @@
-//! `V` line selection in the logs and document views: a cursor that extends a
-//! range of whole lines, copied with the same text `c` copies.
-
 use super::*;
 use std::ops::RangeInclusive;
 
-/// The line a selection started on and the line its cursor is on. Document
-/// views store source line indices; logs store stable buffer positions, so
-/// new lines and trimming do not shift the selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineMark {
+    Cursor,
+    Selected,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LineSelection {
     pub anchor: usize,
@@ -55,21 +55,24 @@ fn step_for(action: Action, page: usize) -> Option<Step> {
     })
 }
 
-/// Where a step lands among `count` selectable lines. `rank` counts the
-/// selectable lines before the cursor, and `on` says whether the cursor is on
-/// one: a filter can hide it, and then a step down lands on the next shown line.
-fn target(rank: usize, on: bool, count: usize, step: Step) -> usize {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CursorPosition {
+    OnRow,
+    BetweenRows,
+}
+
+fn target(rank: usize, position: CursorPosition, count: usize, step: Step) -> usize {
     let last = count.saturating_sub(1);
+    let between_adjust = usize::from(position == CursorPosition::BetweenRows);
     match step {
         Step::First => 0,
         Step::Last => last,
-        Step::By(n) if n >= 0 => (rank + n.unsigned_abs()).saturating_sub(usize::from(!on)),
+        Step::By(n) if n >= 0 => (rank + n.unsigned_abs()).saturating_sub(between_adjust),
         Step::By(n) => rank.saturating_sub(n.unsigned_abs()),
     }
     .min(last)
 }
 
-/// Bring the cursor's rows `start..end` into a viewport of `height` rows.
 fn reveal(scroll: &mut usize, start: usize, end: usize, height: usize) {
     if start < *scroll {
         *scroll = start;
@@ -100,7 +103,7 @@ impl Scrollable {
     fn move_selection(&mut self, step: Step) {
         let count = self.lines.len();
         if let Some(selection) = &mut self.selection {
-            selection.cursor = target(selection.cursor, true, count, step);
+            selection.cursor = target(selection.cursor, CursorPosition::OnRow, count, step);
             self.reveal_cursor = true;
         }
     }
@@ -123,8 +126,6 @@ impl Scrollable {
         }
     }
 
-    /// Keep the selection on lines that still exist after the document was
-    /// replaced in place.
     pub(super) fn clamp_selection(&mut self) {
         match self.lines.len().checked_sub(1) {
             Some(last) => {
@@ -136,8 +137,6 @@ impl Scrollable {
         }
     }
 
-    /// Scroll a moved cursor into view. Runs at draw time, after the layout
-    /// for the current width is known.
     pub(crate) fn reveal_selection(&mut self) {
         if !std::mem::take(&mut self.reveal_cursor) {
             return;
@@ -176,18 +175,19 @@ impl LogsView {
         self.selection.is_some()
     }
 
-    /// Whether buffer line `i` is selected, and if so whether the cursor is on
-    /// it.
-    pub fn line_selected(&self, i: usize) -> Option<bool> {
+    pub fn line_selected(&self, i: usize) -> Option<LineMark> {
         let selection = self.selection?;
         let position = self.line_offset + i;
         selection
             .range()
             .contains(&position)
-            .then_some(position == selection.cursor)
+            .then_some(if position == selection.cursor {
+                LineMark::Cursor
+            } else {
+                LineMark::Selected
+            })
     }
 
-    /// Selected lines the filter shows, counted on the index as it stands.
     pub fn selected_lines(&self) -> usize {
         let Some(selection) = self.selection else {
             return 0;
@@ -200,7 +200,6 @@ impl LogsView {
         self.index.rank(end + 1) - self.index.rank(start)
     }
 
-    /// Start on the first visible line and pause autoscroll.
     fn start_selection(&mut self) -> bool {
         let (follow, height, scroll) = (self.follow, self.viewport_h, self.view.scroll);
         let index = self.refresh_index(self.last_wrap_width);
@@ -233,8 +232,12 @@ impl LogsView {
         let index = self.refresh_index(self.last_wrap_width);
         let cursor = selection.cursor.saturating_sub(offset);
         let rank = index.rank(cursor);
-        let on = index.line(rank) == Some(cursor);
-        let Some(line) = index.line(target(rank, on, index.lines.len(), step)) else {
+        let position = if index.line(rank) == Some(cursor) {
+            CursorPosition::OnRow
+        } else {
+            CursorPosition::BetweenRows
+        };
+        let Some(line) = index.line(target(rank, position, index.lines.len(), step)) else {
             return;
         };
         selection.cursor = offset + line;
@@ -249,7 +252,6 @@ impl LogsView {
         }
     }
 
-    /// A line was inserted at buffer index `index`, before newer lines.
     pub(super) fn shift_selection(&mut self, index: usize) {
         let at = self.line_offset + index;
         if let Some(selection) = &mut self.selection {
@@ -257,7 +259,6 @@ impl LogsView {
         }
     }
 
-    /// Trimming moved the oldest kept line to [`Self::line_offset`].
     pub(super) fn clamp_selection(&mut self) {
         let first = self.line_offset;
         if let Some(selection) = &mut self.selection {
@@ -265,15 +266,12 @@ impl LogsView {
         }
     }
 
-    /// Drop the selection and restore the autoscroll it paused.
     pub(super) fn end_selection(&mut self) {
         if self.selection.take().is_some() {
             self.follow = self.selection_follow;
         }
     }
 
-    /// Scroll a moved cursor into view. Runs at draw time with the index
-    /// refreshed for the current wrap width.
     pub(crate) fn reveal_selection(&mut self) {
         if !std::mem::take(&mut self.reveal_cursor) {
             return;
@@ -293,8 +291,6 @@ impl LogsView {
         reveal(&mut self.view.scroll, start, end, self.viewport_h);
     }
 
-    /// Raw lines the filter shows within buffer indices `lines`, as `c`
-    /// copies them, and how many there are.
     pub(super) fn shown_text(&self, lines: RangeInclusive<usize>) -> (String, usize) {
         let shown: Vec<_> = self
             .view
@@ -323,13 +319,11 @@ impl LogsView {
 }
 
 impl LogIndex {
-    /// Log lines before buffer index `line`.
     fn rank(&self, line: usize) -> usize {
         self.lines
             .partition_point(|&slot| self.shown[slot as usize].is_some_and(|i| (i as usize) < line))
     }
 
-    /// Buffer index of the log line at `rank`.
     fn line(&self, rank: usize) -> Option<usize> {
         self.lines
             .get(rank)
@@ -338,8 +332,6 @@ impl LogIndex {
 }
 
 impl App {
-    /// `V` and the keys of an open selection in the logs view. Returns whether
-    /// the key was used.
     pub(super) fn key_log_selection(&mut self, key: KeyInput) -> bool {
         let Some(action) = key.action else {
             return false;
@@ -357,8 +349,6 @@ impl App {
             Action::SelectLines | Action::Back => self.end_log_selection(),
             Action::Copy | Action::CopyLines => self.copy_logs(),
             Action::SelectionOtherEnd => self.logs.swap_selection(),
-            // Autoscroll was paused for the selection; the follow key turns it
-            // back on, so the selection ends without restoring it first.
             Action::Follow => {
                 self.logs.selection = None;
                 return false;
@@ -382,8 +372,6 @@ impl App {
         }
     }
 
-    /// `V` and the keys of an open selection in a document view. Returns
-    /// whether the key was used.
     pub(super) fn key_doc_selection(&mut self, key: KeyInput) -> bool {
         let Some(action) = key.action else {
             return false;
@@ -422,13 +410,13 @@ mod tests {
 
     #[test]
     fn steps_clamp_and_skip_to_the_next_shown_line() {
-        assert_eq!(target(3, true, 10, Step::By(1)), 4);
-        assert_eq!(target(3, true, 10, Step::By(-5)), 0);
-        assert_eq!(target(3, true, 10, Step::By(20)), 9);
-        assert_eq!(target(3, false, 10, Step::By(1)), 3);
-        assert_eq!(target(3, false, 10, Step::By(-1)), 2);
-        assert_eq!(target(10, false, 10, Step::By(1)), 9);
-        assert_eq!(target(3, true, 10, Step::First), 0);
-        assert_eq!(target(3, true, 10, Step::Last), 9);
+        assert_eq!(target(3, CursorPosition::OnRow, 10, Step::By(1)), 4);
+        assert_eq!(target(3, CursorPosition::OnRow, 10, Step::By(-5)), 0);
+        assert_eq!(target(3, CursorPosition::OnRow, 10, Step::By(20)), 9);
+        assert_eq!(target(3, CursorPosition::BetweenRows, 10, Step::By(1)), 3);
+        assert_eq!(target(3, CursorPosition::BetweenRows, 10, Step::By(-1)), 2);
+        assert_eq!(target(10, CursorPosition::BetweenRows, 10, Step::By(1)), 9);
+        assert_eq!(target(3, CursorPosition::OnRow, 10, Step::First), 0);
+        assert_eq!(target(3, CursorPosition::OnRow, 10, Step::Last), 9);
     }
 }

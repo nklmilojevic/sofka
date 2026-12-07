@@ -1,11 +1,3 @@
-//! Keep followed kubelet log streams alive.
-//!
-//! The API server ends a follow stream when the container exits, when the
-//! connection drops, or when the kubelet gives up on it. Each stream resumes
-//! from the last line it delivered until its pod is gone or finished.
-//! Workload and service logs watch their selector, so pods that a rollout
-//! creates join the view and the pods it deletes leave it.
-
 use super::*;
 use futures_util::AsyncBufReadExt;
 use k8s_openapi::api::core::v1::ContainerStatus;
@@ -16,18 +8,15 @@ use tokio::time::MissedTickBehavior;
 
 const RECONNECT_MIN: Duration = Duration::from_secs(1);
 const RECONNECT_MAX: Duration = Duration::from_secs(15);
-/// Longest wait between checks on a container that has not started.
 const WAITING_MAX: Duration = Duration::from_secs(5);
-/// A stream that stayed open this long was healthy, whatever ended it.
 const HEALTHY_STREAM: Duration = Duration::from_secs(10);
-/// A connection that slept with the laptop can block forever without these.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
 const SELECTOR_BACKOFF_CEILING: Duration = Duration::from_secs(30);
 
-/// Where a stream got to, so a reconnect continues without repeating lines.
-/// `sinceTime` has one-second resolution, so the replay starts up to a second
-/// early and drops the lines that were already delivered.
+// Where a stream got to, so a reconnect continues without repeating lines.
+// `sinceTime` has one-second resolution, so the replay starts up to a second
+// early and drops the lines that were already delivered.
 #[derive(Default)]
 pub(super) struct LogResume {
     last: Option<Timestamp>,
@@ -78,18 +67,13 @@ impl LogResume {
 #[derive(Debug, PartialEq)]
 pub(super) enum StreamEnd {
     Gone,
-    /// A new pod took the name of a stream that reads only the old one.
     Replaced,
     Finished(String),
     Restarted(i32),
-    /// A new pod took the name.
     Recreated,
     Resume,
 }
 
-/// What the pod says about a stream that just ended. `known_uid` and
-/// `known_restarts` carry what earlier checks saw; `pinned` streams belong to
-/// one pod instance and end when a pod of the same name replaces it.
 pub(super) fn stream_end(
     pod: Option<&Pod>,
     container: Option<&str>,
@@ -131,7 +115,6 @@ pub(super) fn stream_end(
         return StreamEnd::Restarted(status.restart_count);
     }
 
-    // A container that exited for good while the rest of the pod runs on.
     let policy = pod
         .spec
         .as_ref()
@@ -145,8 +128,6 @@ pub(super) fn stream_end(
     StreamEnd::Resume
 }
 
-/// Whether `pod` is still the instance the stream reads. Learns the UID the
-/// first time it sees one.
 pub(super) fn identity(
     pod: Option<&Pod>,
     pinned: bool,
@@ -171,7 +152,6 @@ pub(super) fn identity(
     None
 }
 
-/// A restart since the last count seen. Records the current count.
 pub(super) fn restarted(
     pod: Option<&Pod>,
     container: Option<&str>,
@@ -207,13 +187,10 @@ fn container_status<'a>(pod: &'a Pod, container: Option<&str>) -> Option<&'a Con
         .find(|s| s.name == name)
 }
 
-/// A refusal that retrying will not change, such as a missing container or
-/// RBAC that does not allow reading logs.
 fn refused(error: &kube::Error) -> bool {
     matches!(error, kube::Error::Api(e) if (400..500).contains(&e.code) && e.code != 429)
 }
 
-/// The container has not started yet, so the stream has nothing to give.
 fn not_started(error: &kube::Error) -> bool {
     matches!(error, kube::Error::Api(e) if e.code == 400
         && (e.message.contains("is waiting to start")
@@ -222,7 +199,6 @@ fn not_started(error: &kube::Error) -> bool {
 
 enum PodRead {
     Found(Option<Box<Pod>>),
-    /// The API refuses the read, so the pod can never be checked.
     Refused,
     Unknown,
     Woke,
@@ -235,16 +211,11 @@ enum Pumped {
     Stale,
 }
 
-/// Which pod a stream reads. Log requests go by name, so a replacement pod
-/// with the same name answers them too.
 pub(super) enum Instance {
-    /// Whichever pod has the name, starting with this UID when known.
     Named(Option<String>),
-    /// Only this pod. The stream ends when a replacement takes the name.
     Only(String),
 }
 
-/// One container's log stream.
 pub(super) struct LogStream {
     pub(super) api: Api<Pod>,
     pub(super) pod: String,
@@ -267,8 +238,6 @@ impl LogStream {
         send_log_batch(&self.tx, self.generation, &mut lines).await
     }
 
-    /// Report what the pod check found and prepare the next request. False
-    /// when the stream ends.
     async fn settle(
         &mut self,
         end: StreamEnd,
@@ -290,8 +259,6 @@ impl LogStream {
         }
         match end {
             StreamEnd::Restarted(_) => *delay = RECONNECT_MIN,
-            // Every request is preceded by an identity check, so nothing from
-            // the new pod has been shown. Read it from its start.
             StreamEnd::Recreated => {
                 *resume = LogResume::default();
                 self.params.tail_lines = None;
@@ -304,8 +271,6 @@ impl LogStream {
         true
     }
 
-    /// The pod as the API sees it now. A wake abandons the request: one sent
-    /// before the machine slept may never answer.
     async fn read_pod(&mut self) -> PodRead {
         tokio::select! {
             read = tokio::time::timeout(STATUS_TIMEOUT, Self::fetch_pod(&self.api, &self.pod)) => {
@@ -316,8 +281,6 @@ impl LogStream {
         }
     }
 
-    /// Get the pod, or list it by name where RBAC grants `list` but not
-    /// `get`: the table and the selector watch only need `list`.
     async fn fetch_pod(api: &Api<Pod>, name: &str) -> PodRead {
         match api.get_opt(name).await {
             Ok(pod) => return PodRead::Found(pod.map(Box::new)),
@@ -332,7 +295,6 @@ impl LogStream {
         }
     }
 
-    /// Wait out `delay`, or less if the machine wakes. False once stale.
     async fn pause(&mut self, delay: Duration) -> bool {
         tokio::select! {
             _ = tokio::time::sleep(delay) => {}
@@ -359,11 +321,6 @@ impl LogStream {
                 return;
             }
             let container = self.params.container.clone();
-            // Log requests go by name. Confirm the name still belongs to the
-            // known pod first, so a replacement is never streamed as if it
-            // were that pod.
-            // Taken before the check, so a restart during it still counts as
-            // one during this stream.
             let connected_at = Timestamp::now();
             if follow && known_uid.is_some() {
                 match self.read_pod().await {
@@ -377,17 +334,12 @@ impl LogStream {
                             return;
                         }
                     }
-                    // Without permission to read pods the check can never
-                    // pass. A stream tied to one pod cannot tell it from a
-                    // replacement, so it stops; any other goes ahead.
                     PodRead::Refused if pinned => {
                         self.send("[sofka] cannot read the pod to confirm it; stream ended".into())
                             .await;
                         return;
                     }
                     PodRead::Refused => {}
-                    // A stream tied to one pod must not open on a name that
-                    // may now belong to its replacement.
                     PodRead::Unknown if pinned => {
                         if !self.pause(delay).await {
                             return;
@@ -406,7 +358,6 @@ impl LogStream {
                     OPEN_TIMEOUT,
                     self.api.log_stream(&self.pod, &self.params),
                 ) => opening,
-                // A request sent before the machine slept may never answer.
                 Ok(()) = self.wake.changed() => continue,
                 _ = self.tx.closed() => return,
             };
@@ -416,10 +367,8 @@ impl LogStream {
                     waiting = RECONNECT_MIN;
                     self.pump(stream, &mut resume).await
                 }
-                // The pod went away between streams; the pod check says how.
                 Ok(Err(kube::Error::Api(e))) if follow && e.code == 404 => (Pumped::Ended, 0),
                 Ok(Err(error)) if follow && not_started(&error) => {
-                    // The pod can fail or go away while a container waits.
                     match self.read_pod().await {
                         PodRead::Found(pod) => {
                             let end = stream_end(
@@ -467,8 +416,6 @@ impl LogStream {
                 return;
             }
 
-            // A wake abandons the read but not the check: a restart that
-            // ended the stream would otherwise go unreported.
             let mut woke = woke;
             let read = loop {
                 match self.read_pod().await {
@@ -514,8 +461,6 @@ impl LogStream {
         }
     }
 
-    /// Forward lines until the stream ends. Returns how it ended and how many
-    /// new lines it delivered.
     async fn pump(
         &mut self,
         mut stream: impl futures_util::AsyncBufRead + Unpin,
@@ -549,8 +494,6 @@ impl LogStream {
                             batch_bytes = 0;
                         }
                     }
-                    // Errors mid-stream resume like a clean end. Any gap is
-                    // replayed from the last delivered line.
                     Ok(None) | Err(_) => break Pumped::Ended,
                 },
                 _ = flush.tick(), if !batch.is_empty() => {
@@ -572,9 +515,9 @@ impl LogStream {
     }
 }
 
-/// Cancel-safe bounded line reader: holds in-progress line bytes outside
-/// `tokio::select!` so timer flushes never drop a partially-read line, while
-/// capping allocation per line at `max_bytes`.
+// Cancel-safe bounded line reader: holds in-progress line bytes outside
+// `tokio::select!` so timer flushes never drop a partially-read line, while
+// capping allocation per line at `max_bytes`.
 #[derive(Default)]
 pub(super) struct BoundedLineReader {
     buf: Vec<u8>,
@@ -588,8 +531,6 @@ impl BoundedLineReader {
         stream: &mut (impl futures_util::AsyncBufRead + Unpin),
         max_bytes: usize,
     ) -> std::io::Result<Option<String>> {
-        // Allow one extra byte while reading so a CRLF line whose content is
-        // exactly `max_bytes` does not get falsely truncated by its trailing `\r`.
         let cap = max_bytes.saturating_add(1);
         loop {
             let chunk = stream.fill_buf().await?;
@@ -669,8 +610,6 @@ fn trim_incomplete_utf8_tail(buf: &mut Vec<u8>) {
     }
 }
 
-/// Containers to stream for a pod in selector logs: application containers
-/// plus Kubernetes native sidecar `initContainers` (`restartPolicy: Always`).
 pub(super) fn selector_container_names(pod: &Pod) -> Vec<String> {
     pod.spec
         .as_ref()
@@ -690,7 +629,6 @@ pub(super) fn selector_container_names(pod: &Pod) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// A pod instance: its UID, or its name where the API left the UID out.
 fn pod_key(pod: &Pod) -> String {
     pod.metadata.uid.clone().unwrap_or_else(|| {
         format!(
@@ -706,8 +644,6 @@ struct Followed {
     handles: Vec<tokio::task::AbortHandle>,
 }
 
-/// A watch refusal that retrying will not change. 410 is not one: the
-/// watcher answers it by listing again.
 fn watch_refused(error: &watcher::Error) -> bool {
     let code = match error {
         watcher::Error::InitialListFailed(kube::Error::Api(status))
@@ -719,13 +655,10 @@ fn watch_refused(error: &watcher::Error) -> bool {
     (400..500).contains(&code) && !matches!(code, 410 | 429)
 }
 
-/// Logs for every pod a label selector matches, now and later.
 pub(super) struct SelectorLogs {
     pub(super) client: Client,
     pub(super) ns: String,
     pub(super) labels: String,
-    /// Lines per container for the pods that already exist. Pods that start
-    /// later are shown from their first line.
     pub(super) tail: i64,
     pub(super) since: Option<i64>,
     pub(super) tx: Sender<Msg>,
@@ -752,8 +685,6 @@ impl SelectorLogs {
         let config = watcher::Config::default().labels(&self.labels);
         let mut events = watcher(api.clone(), config.clone()).boxed();
         let mut backoff = watcher::DefaultBackoff::default();
-        // The streams of each followed pod, so a pod that leaves the
-        // selector stops adding lines.
         let mut followed: HashMap<String, Followed> = HashMap::new();
         let mut listed: HashSet<String> = HashSet::new();
         let mut synced = false;
@@ -837,8 +768,6 @@ impl SelectorLogs {
                                 self.send(format!("[error] {error}")).await;
                                 return;
                             }
-                            // Keep the pods already followed, but stop asking
-                            // for a watch RBAC will not allow.
                             if watch_refused(&error) {
                                 refused = true;
                                 events = futures_util::stream::pending().boxed();
@@ -848,6 +777,10 @@ impl SelectorLogs {
                                 if !self.send(line).await {
                                     return;
                                 }
+                                continue;
+                            }
+                            if crate::k8s::needs_watch_reset(&error) {
+                                events = watcher(api.clone(), config.clone()).boxed();
                                 continue;
                             }
                             if !reported && synced {
@@ -875,7 +808,6 @@ impl SelectorLogs {
         }
     }
 
-    /// Stop a pod's streams that are still running. False once stale.
     async fn unfollow(&self, gone: Followed) -> bool {
         let running = gone.handles.iter().any(|h| !h.is_finished());
         for handle in &gone.handles {

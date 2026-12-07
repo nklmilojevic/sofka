@@ -196,7 +196,6 @@ impl Search {
                 break;
             }
         }
-        // Dropping page futures cancels all outstanding HTTP requests.
         drop(pending);
         let status = if failures > 0 || limited {
             format!(

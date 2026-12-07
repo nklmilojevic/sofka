@@ -1,16 +1,8 @@
-//! API discovery on a `:` lookup miss. Discovery otherwise runs only on
-//! connect, so a CRD installed while sofka runs would stay unknown until a
-//! restart or a context switch.
-
 use super::*;
 
-/// Wait at least this long between miss-triggered discovery runs.
 pub(super) const REDISCOVERY_THROTTLE: Duration = Duration::from_secs(5);
-/// Bound each miss-triggered API discovery run so a stalled endpoint surfaces
-/// an error instead of hanging the lookup indefinitely.
 const REDISCOVERY_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The lookup to run again once discovery finishes.
 pub(super) enum Retry {
     Kind { input: String, ns: Option<String> },
     Query(crate::filter::ResourceQuery),
@@ -26,9 +18,6 @@ impl Retry {
 }
 
 impl App {
-    /// Start API discovery for a lookup that matched no known kind. Returns
-    /// `false` when throttled, or while a context switch is replacing the
-    /// cluster, so the caller reports the miss at once.
     pub(super) fn rediscover_on_miss(&mut self, retry: Retry) -> bool {
         if !self.cluster.connected
             || self.context_switch_target.is_some()
@@ -75,8 +64,6 @@ impl App {
         true
     }
 
-    /// Install the kinds a miss-triggered discovery found, then run the
-    /// waiting lookup again if the user is still where they made it.
     pub(super) fn apply_rediscovery(&mut self, result: Result<Box<crate::k8s::Discovery>, String>) {
         let pending = self.pending_rediscovery.take();
         let mut rediscovery_err = None;
@@ -89,8 +76,6 @@ impl App {
                     context = self.cluster.context,
                     kinds = self.cluster.catalog.len()
                 );
-                // A review that fails or comes back incomplete sends nothing,
-                // so drop the old allow-list rather than let it hide new kinds.
                 self.rbac_allowed = None;
                 self.refresh_rbac();
                 if self.mode == Mode::Command {
@@ -106,8 +91,6 @@ impl App {
                 rediscovery_err = Some(e);
             }
         }
-        // Restart the throttle so a retry that still misses reports the miss
-        // instead of starting another discovery.
         self.last_rediscovery = Some(std::time::Instant::now());
         let Some((generation, retry)) = pending else {
             return;

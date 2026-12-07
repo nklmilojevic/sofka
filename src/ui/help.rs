@@ -1,5 +1,3 @@
-//! Help content builder, help cache, and help overlay rendering.
-
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
@@ -58,9 +56,6 @@ pub(crate) fn build_help(app: &App, width: usize) -> (Vec<Line<'static>>, String
             Span::styled(d.to_string(), theme::dim()),
         ])
     };
-    // Config-defined plugins, with their (possibly modified) key chords,
-    // follow the table keys they run from. From a table, the plugins for the
-    // current kind come first.
     let mut plugin_lines = Vec::new();
     if !app.plugins.is_empty() {
         plugin_lines.push(Line::from(""));
@@ -412,7 +407,6 @@ pub(crate) fn build_help(app: &App, width: usize) -> (Vec<Line<'static>>, String
         "scroll options, confirmation, or progress",
     ));
     lines.push(bind("PgUp/PgDn (confirm/input)", "scroll popup text"));
-    // Saved bookmarks: their chord (if any) and where they jump.
     if !app.bookmarks.is_empty() {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled("  Bookmarks", theme::title())));
@@ -429,7 +423,6 @@ pub(crate) fn build_help(app: &App, width: usize) -> (Vec<Line<'static>>, String
             lines.push(bind(&key, &format!("★ {}", b.name)));
         }
     }
-    // Saved workspaces: their chord (if any), view count, and Tab hint.
     if !app.workspaces.is_empty() {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled("  Workspaces", theme::title())));
@@ -478,8 +471,6 @@ pub(crate) fn build_help(app: &App, width: usize) -> (Vec<Line<'static>>, String
         .min(width.saturating_sub(4) / 2)
         .max(1);
     let is_section = |line: &Line| line.spans.len() == 1 && line.spans[0].style == theme::title();
-    // Keep section headings with matching entries so each binding has context,
-    // and a whole section when its heading matches.
     let needle = app.help_filter.to_lowercase();
     let (lines, title) = if needle.is_empty() {
         (lines, " Help ".to_string())
@@ -574,7 +565,6 @@ pub(crate) struct HelpCache {
 }
 
 impl HelpCache {
-    /// Section headings and the rendered row each one starts on.
     pub(crate) fn sections(&self) -> &[(String, u16)] {
         &self.sections
     }
@@ -625,8 +615,6 @@ fn update_help_cache(app: &mut App, width: usize) {
     }
 }
 
-/// Rebuild help at the last drawn width when its content changed since that
-/// frame. Keys queued behind a filter change are handled before the redraw.
 pub(crate) fn refresh_help(app: &mut App) {
     let Some(width) = app.help_cache.as_ref().map(|cache| cache.width) else {
         return;
@@ -642,7 +630,6 @@ pub(super) fn draw_help(frame: &mut Frame, app: &mut App, area: Rect) {
     let width = usize::from(area.width.saturating_sub(2)).max(1);
     update_help_cache(app, width);
     let cache = app.help_cache.as_ref().expect("help content is ready");
-    // Record the content height for paging and clamp the offset after layout changes.
     let inner_h = area.height.saturating_sub(2);
     app.help_viewport_h = inner_h;
     let max_scroll = (cache.lines.len().min(usize::from(u16::MAX)) as u16).saturating_sub(inner_h);

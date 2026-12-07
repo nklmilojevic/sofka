@@ -1,5 +1,3 @@
-//! Main resource table rendering, scrolling viewport, column sizing, and cell styling.
-
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -45,9 +43,6 @@ impl RenderCell<'_> {
         self.render_slice(usize::from(area.width), 0, area, buf, row, selected);
     }
 
-    /// Render the visible slice `[source_start .. source_start + dst.width]`
-    /// of a `col_width`-wide cell directly into `dst` without allocating a
-    /// full-column scratch buffer.
     pub(super) fn render_slice(
         &self,
         col_width: usize,
@@ -140,7 +135,6 @@ impl<'a> TableCellText<'a> {
         }
     }
 
-    /// Like [`Self::into_cell`], honoring a custom column's alignment.
     fn into_cell_aligned(self, align: Option<Alignment>) -> RenderCell<'a> {
         let Some(align) = align else {
             return self.into_cell();
@@ -152,7 +146,6 @@ impl<'a> TableCellText<'a> {
     }
 }
 
-/// Map a view column's configured alignment onto ratatui's.
 fn cell_alignment(align: crate::views::Align) -> Alignment {
     match align {
         crate::views::Align::Left => Alignment::Left,
@@ -167,7 +160,6 @@ pub(super) fn draw_table(frame: &mut Frame, app: &mut App, area: Rect) {
     let headers = app.display_headers();
     let sort_col = app.sort_column;
     let sort_arrow = if app.sort_desc { " ↓" } else { " ↑" };
-    // The namespace column is added before the view columns.
     let ns_off = usize::from(show_ns);
     let name_col = (0..headers.len())
         .find(|i| {
@@ -176,7 +168,6 @@ pub(super) fn draw_table(frame: &mut Frame, app: &mut App, area: Rect) {
                 == Some("NAME")
         })
         .unwrap_or(ns_off);
-    // Per-column custom alignment, precomputed so cells don't re-borrow app.
     let aligns: Vec<Option<Alignment>> = (0..headers.len())
         .map(|i| {
             i.checked_sub(ns_off)
@@ -190,8 +181,6 @@ pub(super) fn draw_table(frame: &mut Frame, app: &mut App, area: Rect) {
         .iter()
         .enumerate()
         .map(|(i, h)| {
-            // Active sort column gets a direction arrow in the sorter color
-            // (sky, bold), matching k9s; the label inherits the header color.
             if Some(i) == sort_col {
                 let mut line = Line::from(vec![
                     Span::raw(h.clone()),
@@ -215,9 +204,6 @@ pub(super) fn draw_table(frame: &mut Frame, app: &mut App, area: Rect) {
         })
         .collect::<Vec<_>>();
 
-    // Column indices (fixed for the whole table) for the columns that get
-    // their own visibility treatment below, computed once rather than
-    // string-compared per cell.
     let age_idx = (0..headers.len()).find(|i| {
         i.checked_sub(ns_off)
             .and_then(|si| app.view_spec().canonical_header(si))
@@ -279,19 +265,15 @@ pub(super) fn draw_table(frame: &mut Frame, app: &mut App, area: Rect) {
         *width = (*width).max(cell_width(header).saturating_add(2));
     }
     let status_width = if app.kind_plural == "nodes" { 27 } else { 26 };
-    // Reserve space for the "● " port-forward marker on the NAME column when
-    // any live forward matches the current context+cluster.
     if !app.port_forwards.is_empty()
         && let Some(n) = needed.get_mut(name_col)
     {
         *n = n.saturating_add(2);
     }
-    // Compute widths from all columns before applying the viewport offset.
     let col_rules: Vec<(ColWidth, u16)> = headers
         .iter()
         .enumerate()
         .map(|(i, h)| {
-            // A custom column's configured width wins over the curated rules.
             let rule = if let Some(w) = i
                 .checked_sub(ns_off)
                 .and_then(|si| app.view_spec().width_at(si))
@@ -308,31 +290,18 @@ pub(super) fn draw_table(frame: &mut Frame, app: &mut App, area: Rect) {
                 })
             } else {
                 match h.as_str() {
-                    // NAME is the column you actually read — its weight takes
-                    // most of a wide window's surplus, and most of the shared
-                    // space when the window can't fit everything.
                     "NAME" => ColWidth::Flex(6),
                     "NAMESPACE" => ColWidth::Flex(2),
                     "NODE" | "CLAIM" | "VOLUME" | "HOSTS" => ColWidth::Flex(1),
                     "AGE" => ColWidth::Cap(7),
-                    // Volatile numerics keep a fixed width so a metrics tick
-                    // never reflows the whole table.
                     "CPU" | "MEM" => ColWidth::Exact(8),
                     "%CPU" | "%MEM" => ColWidth::Exact(5),
                     "PODS" => ColWidth::Exact(5),
-                    // Keep status changes from moving the other columns. Nodes
-                    // need one extra cell for NotReady,SchedulingDisabled.
                     "STATUS" => ColWidth::Exact(status_width),
                     "READY" | "RESTARTS" => ColWidth::Cap(10),
-                    // CRD view: group domains run long (e.g.
-                    // "kustomize.toolkit.fluxcd.io"), so GROUP/KIND/VERSIONS
-                    // get generous ceilings NAME's weight can't crush.
                     "GROUP" => ColWidth::Cap(30),
                     "KIND" | "VERSIONS" => ColWidth::Cap(20),
                     "SCOPE" => ColWidth::Cap(12),
-                    // Flux views: the Ready condition message and git/chart
-                    // revision are the columns you read — they split the
-                    // leftover space with NAME.
                     "MESSAGE" => ColWidth::Flex(4),
                     "REVISION" => ColWidth::Flex(2),
                     "SUSPENDED" => ColWidth::Cap(9),
@@ -342,8 +311,6 @@ pub(super) fn draw_table(frame: &mut Frame, app: &mut App, area: Rect) {
             (rule, needed[i])
         })
         .collect();
-    // Mirror the Table widget's fixed overhead: borders, the always-reserved
-    // 2-cell highlight symbol, and the 2-cell spacing between columns.
     let ncols = col_rules.len() as u16;
     let content_budget = area
         .width
@@ -373,13 +340,9 @@ pub(super) fn draw_table(frame: &mut Frame, app: &mut App, area: Rect) {
     let visible_objects = app.rows_window(offset, visible_rows);
     let spec = app.view_spec();
     let thresholds = app.resolved_thresholds();
-    // One clock reading for the whole frame. Every visible AGE/DURATION cell
-    // used to call `Timestamp::now()` for itself, so a full table took one
-    // reading per volatile cell and could show two rows a second apart.
     let now = crate::columns::now_secs();
     app.ensure_table_cell_cache_at(&visible_objects, now);
     let cell_cache = app.table_cell_cache();
-    // Decided once per frame so an unfiltered table never asks per cell.
     let highlight = app.filter_highlights();
 
     let rows: Vec<Vec<RenderCell>> = visible_objects
@@ -412,32 +375,26 @@ pub(super) fn draw_table(frame: &mut Frame, app: &mut App, area: Rect) {
                     cells.push(TableCellText::Borrowed(cell.as_str()));
                 }
             }
-            // Combined colorer: the whole row takes a k9s-style status tint
-            // (errors red, pending peach, completed/terminating dimmed, healthy
-            // blue), but a handful of columns keep their own visibility
-            // treatment on top: STATUS gets a semantic badge, RESTARTS/CPU/MEM
-            // flag outliers, AGE is dimmed (rarely the interesting signal),
-            // and every text cell highlights the active text filter's matched
-            // chars on top of its own style.
             let status_val = style_idx
                 .and_then(|i| cells.get(i))
                 .map(TableCellText::as_str)
                 .unwrap_or("");
-            // A pod is phase=Running the moment its sandbox starts, long before
-            // every container passes its readiness probe — until READY is n/n,
-            // paint it as transitional, not healthy.
             let running_not_ready = status_val == "Running"
                 && (ready_idx
                     .and_then(|i| cells.get(i))
                     .is_some_and(|r| !all_ready(r.as_str()))
                     || (app.kind_plural == "pods" && pod_readiness_blocked(obj)));
-            let status_key = if running_not_ready {
-                "PodInitializing"
+            let (row_color, status_badge) = if running_not_ready {
+                (
+                    theme::transitional_row_color(),
+                    theme::transitional_status_color(),
+                )
             } else {
-                status_val
+                (
+                    theme::row_color(status_val),
+                    theme::status_color(status_val),
+                )
             };
-            let row_color = theme::row_color(status_key);
-            let status_badge = theme::status_color(status_key);
             let render_cells: Vec<RenderCell> = cells
                 .into_iter()
                 .enumerate()
@@ -473,8 +430,6 @@ pub(super) fn draw_table(frame: &mut Frame, app: &mut App, area: Rect) {
                             .unwrap_or(row_color);
                         Style::default().fg(color)
                     } else if usage_columns[i] {
-                        // The cell spells the percentage out, so the tint
-                        // only repeats what the text already says.
                         let color = columns::usage_percent(c.as_str())
                             .and_then(|p| thresholds.utilization.severity(p))
                             .map(theme::severity_fg)
@@ -517,7 +472,6 @@ pub(super) fn draw_table(frame: &mut Frame, app: &mut App, area: Rect) {
         .collect();
 
     let kind_label = app.list_title();
-    // k9s title: resource name (teal, bold) then a yellow [count].
     let mut title = vec![
         Span::styled(format!(" {kind_label} "), theme::title()),
         Span::styled(format!("[{count}]"), Style::default().fg(theme::counter())),
@@ -537,9 +491,6 @@ pub(super) fn draw_table(frame: &mut Frame, app: &mut App, area: Rect) {
             Style::default().fg(theme::mark()),
         ));
     }
-    // Keep the active filter visible after leaving the `/` prompt (esc
-    // clears it, `/` re-opens it for editing), and say whether the API or
-    // this process is doing the filtering. Malformed input turns red.
     if !app.filter.is_empty() {
         let style = if app.filter_error().is_some() {
             Style::default().fg(theme::red())
@@ -566,7 +517,11 @@ pub(super) fn draw_table(frame: &mut Frame, app: &mut App, area: Rect) {
         viewport
             .ranges(col_offset)
             .iter()
-            .map(|&(start, end, i, _)| (inner.x + start, inner.x + end, order[i]))
+            .map(|&(start, end, i, _)| crate::app::ColumnHit {
+                start_x: inner.x + start,
+                end_x: inner.x + end,
+                header_idx: order[i],
+            })
             .collect(),
     );
     frame.render_widget(
@@ -614,7 +569,6 @@ pub(super) fn draw_table(frame: &mut Frame, app: &mut App, area: Rect) {
     );
 }
 
-/// Positions in the full table, measured from the selection marker.
 pub(super) struct TableViewport {
     columns: Vec<(usize, usize)>,
     anchored: usize,
@@ -652,7 +606,6 @@ impl TableViewport {
         }
     }
 
-    /// Visible ranges plus the source offset within each cell.
     fn ranges(&self, offset: usize) -> Vec<(u16, u16, usize, u16)> {
         self.columns
             .iter()
@@ -676,10 +629,6 @@ impl TableViewport {
     }
 }
 
-/// The order columns are drawn in, as `display_headers()` indices, and how
-/// many of them, from the left, stay fixed during horizontal scrolling.
-/// Without `pin`, columns keep their order and every column up to NAME is
-/// fixed. With it, the pinned headers come first, in list order.
 pub(super) fn column_order(
     headers: &[String],
     pin: Option<&[String]>,
@@ -711,9 +660,7 @@ pub(super) fn column_order(
 pub(super) struct ScrollingTable<'a> {
     header: Vec<RenderCell<'a>>,
     rows: Vec<Vec<RenderCell<'a>>>,
-    /// Indexed like `header` and each row.
     widths: Vec<u16>,
-    /// Display position to cell index; the viewport works in display order.
     order: Vec<usize>,
     viewport: TableViewport,
     offset: usize,
@@ -764,32 +711,18 @@ impl ratatui::widgets::Widget for ScrollingTable<'_> {
     }
 }
 
-/// Ceiling for non-pinned `Flex` column expansion during horizontal scrolling,
-/// so one huge cell (e.g. a Service with thousands of ports) cannot push
-/// trailing columns like `AGE` tens of thousands of cells off-screen.
 const MAX_FLEX_SCROLL_WIDTH: u16 = 256;
 
-/// How a table column's width is decided when splitting the frame (#166).
 pub(super) enum ColWidth {
-    /// User-configured width, honored exactly.
     Exact(u16),
-    /// Sized to the widest visible value, never above the cap.
     Cap(u16),
-    /// Sized to the widest visible value when it fits; surplus and deficit
-    /// are shared between Flex columns proportionally to the weight.
     Flex(u16),
 }
 
-/// Display width of a table cell in terminal columns.
 pub(super) fn cell_width(s: &str) -> u16 {
     u16::try_from(s.width()).unwrap_or(u16::MAX)
 }
 
-/// Split `budget` cells across columns. Exact/Cap columns take their width
-/// first; each Flex column then gets its full content width whenever its
-/// weight-share covers it (a waterfall, so a short NAME frees space for a
-/// long EXTERNAL-IP), and the final surplus or deficit is shared by weight.
-/// Padding is always trimmed before data.
 pub(super) fn distribute_column_widths(budget: u16, cols: &[(ColWidth, u16)]) -> Vec<u16> {
     let mut widths: Vec<u16> = cols
         .iter()
@@ -811,8 +744,6 @@ pub(super) fn distribute_column_widths(budget: u16, cols: &[(ColWidth, u16)]) ->
         })
         .collect();
 
-    // Waterfall: grant the full content width to any column whose weight-share
-    // covers it, then let the freed remainder raise the others' shares.
     let mut unsat = flex.clone();
     loop {
         let total: u32 = unsat.iter().map(|&(_, w, _)| w).sum();
@@ -831,20 +762,13 @@ pub(super) fn distribute_column_widths(budget: u16, cols: &[(ColWidth, u16)]) ->
     }
 
     if unsat.is_empty() {
-        // Everyone fits: spread the surplus by weight so NAME still takes the
-        // lion's share of a wide window.
         share_by_weight(left, &flex, &mut widths);
     } else {
-        // Deficit: the columns that can't be satisfied split what's left by
-        // weight — exactly the old Fill behavior, but only once padding is
-        // already gone.
         share_by_weight(left, &unsat, &mut widths);
     }
     widths
 }
 
-/// Add `left` extra cells to `widths` proportionally to each column's weight,
-/// handing out the integer-division remainder one cell at a time.
 fn share_by_weight(mut left: u32, cols: &[(usize, u32, u32)], widths: &mut [u16]) {
     let total: u32 = cols.iter().map(|&(_, w, _)| w).sum();
     if total == 0 {
@@ -856,7 +780,6 @@ fn share_by_weight(mut left: u32, cols: &[(usize, u32, u32)], widths: &mut [u16]
         widths[i] = widths[i].saturating_add(share as u16);
         left -= share;
     }
-    // remainder < cols.len(), so a single pass hands it all out.
     for &(i, _, _) in cols {
         if left == 0 {
             break;
@@ -866,9 +789,6 @@ fn share_by_weight(mut left: u32, cols: &[(usize, u32, u32)], widths: &mut [u16]
     }
 }
 
-/// `true` when a `n/m` READY cell has every container ready. Cells that
-/// aren't in that shape (statuses without a ready fraction) count as ready so
-/// they never trigger the not-ready tint.
 pub(super) fn all_ready(ready: &str) -> bool {
     match ready.split_once('/') {
         Some((r, t)) => r == t,
@@ -900,17 +820,12 @@ pub(super) fn pod_readiness_blocked(obj: &kube::core::DynamicObject) -> bool {
             })
 }
 
-/// Render the NAME cell, highlighting characters that matched the active
-/// row filter (bold yellow) so a scan across many filtered results is
-/// faster — every visible row already matched, this just shows *where*.
-/// Falls back to a flat `base`-colored cell when there's no active filter.
 pub(super) fn render_name_cell(
     app: &App,
     name: &str,
     base: Color,
     forwarded: bool,
 ) -> RenderCell<'static> {
-    // A teal ● prepended when a port-forward is active for this row.
     let marker = if forwarded {
         vec![Span::styled("● ", Style::default().fg(theme::teal()))]
     } else {
@@ -926,10 +841,6 @@ pub(super) fn render_name_cell(
     RenderCell::from(Line::from(spans))
 }
 
-/// A non-NAME table cell with the active row filter's matched characters
-/// highlighted. Unmatched characters carry no style of their own, so the
-/// column's style set on the cell (STATUS badge, outlier colors, dimmed AGE,
-/// row tint) still shows through, and the highlight is layered on top.
 pub(super) fn highlighted_cell(
     text: &str,
     matched: &[usize],
@@ -944,8 +855,6 @@ pub(super) fn highlighted_cell(
     }
 }
 
-/// Append `text` to `spans` in runs, styling the chars at `matched` (ascending
-/// char positions) bold yellow and the rest `plain`.
 pub(super) fn push_match_spans(
     spans: &mut Vec<Span<'static>>,
     text: &str,

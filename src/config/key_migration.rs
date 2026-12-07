@@ -10,7 +10,6 @@ pub(super) struct Migration {
     updated: String,
 }
 
-/// Convert each source before merging so context bindings retain precedence.
 pub(super) fn prepare(
     value: &mut toml::Value,
     path: &Path,
@@ -63,7 +62,6 @@ pub(super) fn prepare(
             super::document::select(dir)?;
         }
         let original = fs::read_to_string(path).map_err(|e| e.to_string())?;
-        // A prior resolve may already have updated this cached base source.
         let current = super::document::parse(path, &original)?;
         if current == *value {
             return Ok(Migration {

@@ -1,13 +1,3 @@
-//! Redacted incident-bundle assembly for `:bundle`.
-//!
-//! A diagnostic bundle gathers everything sofka knows about one object — its
-//! (redacted) YAML, its owner, conditions, recent events, the incident
-//! explanation, the session timeline, bounded logs, and a metrics snapshot —
-//! into one Markdown document for handoff between application and platform
-//! teams. The redaction here is the safety-critical part: Secret data and
-//! credential-looking annotations never reach the file, and the manifest spells
-//! out exactly what was included and what was withheld.
-
 use std::borrow::Cow;
 
 use kube::core::DynamicObject;
@@ -15,14 +5,10 @@ use serde_json::Value;
 
 pub use crate::redact::REDACTED;
 
-/// Mask credentials in one pod log line. Replace control characters other
-/// than tabs with spaces. The flag is true if credentials were masked.
 pub fn clean_log_line(line: &str) -> (String, bool) {
     clean_log_line_with(line, false)
 }
 
-/// Mask credentials (and literal IP addresses when `anonymize` is true) in one
-/// pod log line. Replaces control characters other than tabs with spaces.
 pub fn clean_log_line_with(line: &str, anonymize: bool) -> (String, bool) {
     let redacted = if anonymize {
         crate::redact::text(line)
@@ -37,16 +23,6 @@ pub fn clean_log_line_with(line: &str, anonymize: bool) -> (String, bool) {
     (clean, masked)
 }
 
-/// Redact one object's JSON in place, returning human-readable notes of what
-/// was removed (for the bundle manifest). Deterministic and side-effect free.
-///
-/// Redacts: `managedFields` (noise), the `last-applied-configuration`
-/// annotation (can embed a whole Secret), any annotation whose key looks like a
-/// credential (plus credential-like text inside other annotation values),
-/// literal env values with credential names or credential-like text, container
-/// `command`/`args` carrying credentials, and every `data`/`stringData` value
-/// in Secrets. Env vars sourced from Secrets are counted and flagged (their
-/// values are references, not literals, so nothing to strip).
 pub fn redact_object(kind: &str, v: &mut Value) -> Vec<String> {
     let mut notes = Vec::new();
 
@@ -264,8 +240,6 @@ fn redact_status_messages(v: &mut Value) -> usize {
     }
 }
 
-/// Count `env[*].valueFrom.secretKeyRef` across every container list in a pod
-/// (or pod-template) spec, at any nesting depth.
 fn count_secret_env(v: &Value) -> usize {
     let mut n = 0;
     walk(v, &mut n);
@@ -295,8 +269,6 @@ fn count_secret_env(v: &Value) -> usize {
     }
 }
 
-/// Redact an object and render it as YAML lines, plus the redaction notes.
-/// `kind` seeds Secret detection when the object carries no `kind` of its own.
 pub fn redact_to_yaml(obj: &DynamicObject, kind: &str) -> (Vec<String>, Vec<String>) {
     let mut v = serde_json::to_value(obj).unwrap_or(Value::Null);
     let effective_kind = if kind.is_empty() {
@@ -312,8 +284,6 @@ pub fn redact_to_yaml(obj: &DynamicObject, kind: &str) -> (Vec<String>, Vec<Stri
     (yaml.lines().map(String::from).collect(), notes)
 }
 
-/// A Markdown document builder for the bundle. Sections are appended in order;
-/// [`Self::finish`] returns the full text.
 #[derive(Default)]
 pub struct Doc {
     out: String,
@@ -326,17 +296,14 @@ impl Doc {
         d
     }
 
-    /// A `key: value` metadata line (used for the header block).
     pub fn field(&mut self, key: &str, value: &str) {
         self.out.push_str(&format!("- **{key}:** {value}\n"));
     }
 
-    /// A `## heading`.
     pub fn heading(&mut self, h: &str) {
         self.out.push_str(&format!("\n## {h}\n\n"));
     }
 
-    /// A bullet list; renders a `_none_` placeholder when empty.
     pub fn bullets(&mut self, items: &[String]) {
         if items.is_empty() {
             self.out.push_str("_none_\n");
@@ -347,7 +314,6 @@ impl Doc {
         }
     }
 
-    /// A fenced code block; renders a `_none_` placeholder when empty.
     pub fn code(&mut self, lang: &str, lines: &[String]) {
         if lines.is_empty() {
             self.out.push_str("_none_\n");
@@ -533,7 +499,6 @@ mod tests {
         assert_eq!(v["data"]["password"], REDACTED);
         assert_eq!(v["data"]["user"], REDACTED);
         assert_eq!(v["stringData"]["token"], REDACTED);
-        // The literal secret values must be gone from the serialized form.
         let dumped = v.to_string();
         assert!(!dumped.contains("aHVudGVyMg=="), "{dumped}");
         assert!(!dumped.contains("plain-text-token"), "{dumped}");

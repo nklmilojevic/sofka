@@ -1,5 +1,3 @@
-//! Subjects and rule sources from explicit RBAC bindings.
-
 use std::collections::BTreeMap;
 
 use k8s_openapi::api::rbac::v1::{ClusterRoleBinding, PolicyRule, RoleBinding};
@@ -227,15 +225,6 @@ enum Target {
     Url(String),
 }
 
-/// Rules as one row per resource and verb columns. Rows with the same
-/// resource and resource names merge their verbs across rules.
-///
-/// `scopes` maps discovered `(group, plural)` pairs to whether they are
-/// namespaced. Under a namespaced scope, cluster-scoped resources and
-/// non-resource URLs are not granted. A `*` group is checked against every
-/// discovered group with that plural; when `discovery_complete` is false, a
-/// skipped group may still be namespaced, so such a row is never declared
-/// ungranted. Wildcard and undiscovered resources keep their ticks.
 pub fn rule_matrix(
     rules: &[PolicyRule],
     namespaced_binding: bool,
@@ -522,7 +511,6 @@ mod tests {
             (true, false)
         );
         assert_eq!(ticked(row(&namespaced, "*", "*")), (true, false));
-        // A `*` group is cluster-scoped only when every discovered match is.
         assert_eq!(ticked(row(&namespaced, "nodes", "*")), (false, true));
         assert_eq!(ticked(row(&namespaced, "pods", "*")), (true, false));
         assert_eq!(ticked(row(&namespaced, "gadgets", "*")), (true, false));
@@ -530,7 +518,6 @@ mod tests {
         assert!(mixed.contains('✓'), "{mixed}");
         assert!(mixed.ends_with("namespaced API groups only"), "{mixed}");
 
-        // Skipped discovery groups may hold a namespaced `nodes`.
         let partial = rule_matrix(&rules, true, &scopes, false);
         let nodes = row(&partial, "nodes", "*");
         assert!(nodes.contains('✓'), "{nodes}");

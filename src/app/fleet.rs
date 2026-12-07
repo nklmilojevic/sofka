@@ -2,24 +2,13 @@ use super::*;
 
 use crate::fleet::{FleetRow, FleetStatus};
 
-/// Never query more than this many contexts at once, so opening the dashboard
-/// against a large fleet doesn't open a connection storm.
 const FLEET_CONCURRENCY: usize = 4;
-/// Per-context budget: a slow or unreachable context fails here instead of
-/// hanging the row (the others are unaffected).
 const FLEET_TIMEOUT_SECS: u64 = 8;
 
-/// The same criteria `argocd_degraded` counts, as a row filter: an
-/// `OutOfSync` sync status or a non-`Healthy`, non-transient health status.
-/// Kept in one place so the count and the drill-in can never disagree.
 const DEGRADED_APPLICATIONS_FILTER: &str =
     "sync=OutOfSync||health=Degraded||health=Missing||health=Unknown";
 
 impl App {
-    /// The fleet contexts in effect: the `[fleet] contexts` config list plus
-    /// contexts marked with `space` in the context switcher, minus config
-    /// entries unmarked the same way. Marks persist across restarts (see
-    /// [`crate::fleet::FleetMarks`]); the config file is never rewritten.
     pub fn fleet_contexts(&self) -> Vec<String> {
         let mut out: Vec<String> = self
             .fleet_cfg
@@ -36,25 +25,15 @@ impl App {
         out
     }
 
-    /// Whether `ctx` is currently part of the fleet (config + marks).
-    ///
-    /// Answers the membership question directly rather than materializing
-    /// [`Self::fleet_contexts`]: the context switcher asks this once per row
-    /// per frame, and building (and cloning into) a `Vec` per row made that
-    /// draw quadratic in allocations.
     pub fn is_fleet_context(&self, ctx: &str) -> bool {
         let listed = self.fleet_cfg.contexts.iter().any(|c| c == ctx)
             && !self.fleet_marks.removed.iter().any(|c| c == ctx);
         listed || self.fleet_marks.added.iter().any(|c| c == ctx)
     }
 
-    /// Toggle a context in/out of the fleet (`space` in the context
-    /// switcher), saving the marks so the fleet survives restarts.
     pub(super) fn toggle_fleet_context(&mut self, ctx: &str) {
         if self.is_fleet_context(ctx) {
             self.fleet_marks.added.retain(|c| c != ctx);
-            // A config-listed context can't be dropped from the config Vec
-            // (it comes back on every re-resolve), so it's masked instead.
             if self.fleet_cfg.contexts.iter().any(|c| c == ctx)
                 && !self.fleet_marks.removed.iter().any(|c| c == ctx)
             {
@@ -78,10 +57,6 @@ impl App {
         }
     }
 
-    /// `:fleet` — open the opt-in cross-context health dashboard. Only the
-    /// contexts in `[fleet].contexts` (plus session `space`-marks) are
-    /// queried; each is gathered off-thread with its own timeout so one slow
-    /// context never blocks the rest.
     pub(super) fn open_fleet(&mut self) {
         let contexts = self.fleet_contexts();
         if contexts.is_empty() {
@@ -90,15 +65,11 @@ impl App {
             );
             return;
         }
-        // Leaving the table view: stop its watches (like the pulse dashboard),
-        // stashing its rows so returning to it renders instantly.
         self.bump_generation();
         self.stash_view_snapshot();
         self.store.clear();
         self.invalidate_rows();
 
-        // Seed a "connecting" row per context, resolving each one's read-only
-        // policy up front (the CLI flag wins; else the per-context config).
         self.fleet_rows = contexts
             .iter()
             .map(|ctx| {
@@ -127,7 +98,6 @@ impl App {
             let genr = self.generation;
             let sema = sema.clone();
             let handle = tokio::spawn(async move {
-                // Bound concurrency: hold a permit for the whole gather.
                 let _permit = sema.acquire().await;
                 let dur = Duration::from_secs(FLEET_TIMEOUT_SECS);
                 let row = match tokio::time::timeout(
@@ -154,7 +124,6 @@ impl App {
         }
     }
 
-    /// Apply a gathered summary to its row (matched by context name).
     pub(super) fn apply_fleet_row(&mut self, row: FleetRow) {
         if let Some(slot) = self
             .fleet_rows
@@ -172,17 +141,11 @@ impl App {
             (Some(Action::Down), _) => list_step(&mut self.fleet_state, len, true),
             (Some(Action::Up), _) => list_step(&mut self.fleet_state, len, false),
             (Some(Action::Refresh), _) => {
-                // Re-gather: reset rows to connecting, keeping resolved policy.
                 for r in &mut self.fleet_rows {
                     *r = FleetRow::connecting(r.context.clone(), r.readonly);
                 }
                 self.spawn_fleet_gathers();
             }
-            // Enter switches to the highlighted context via the normal
-            // context-switch path, landing on its default view — unless the
-            // row is the reason to look, in which case it lands straight on
-            // the Applications dragging the count down, filtered the same
-            // way the count itself was computed.
             (Some(Action::Accept), _) => {
                 if let Some(row) = self
                     .fleet_state
@@ -192,10 +155,6 @@ impl App {
                     let ctx = row.context.clone();
                     self.mode = Mode::Table;
                     if row.argocd_degraded.unwrap_or(0) > 0 {
-                        // The count is a cluster-wide tally (`Api::all_with`),
-                        // so the drill-in must land on every namespace too,
-                        // not whatever the previous context happened to be
-                        // scoped to.
                         self.apply_resource_query(crate::filter::ResourceQuery {
                             resource: "applications".into(),
                             namespace: Some("*".into()),
@@ -213,9 +172,6 @@ impl App {
     }
 }
 
-/// Gather one context's summary: connect, then read version, node readiness,
-/// unhealthy pods, and Flux failures. Any connection/auth error becomes an
-/// `Error` row rather than propagating.
 async fn gather_context(
     ctx: &str,
     readonly: bool,
@@ -238,8 +194,6 @@ async fn gather_context(
     };
     let client = cluster.client.clone();
 
-    // A failed list must not summarize as "0 unhealthy" — record it and mark
-    // the row, keeping whatever partial counts did arrive.
     let mut warn = None;
 
     if let Some(k) = cluster.resolve("nodes") {
@@ -255,11 +209,6 @@ async fn gather_context(
 
     row.flux_failed = count_flux_failures(&cluster, &client, &mut warn).await;
 
-    // Argo CD Applications, counted a page at a time. Unlike the Flux kinds
-    // above, a cluster routinely holds thousands of these and each object runs
-    // to several KiB, so materialising the whole list the way `list_or_warn`
-    // does would pull tens of MiB per context — and the fleet gathers contexts
-    // concurrently. Only the count is kept; each page is dropped as it goes.
     if let Some(k) = cluster.resolve_in_group("Application", ARGOCD_GROUP) {
         row.argocd_degraded = count_degraded_applications(&client, &k.ar, &mut warn).await;
     }
@@ -271,8 +220,6 @@ async fn gather_context(
     row
 }
 
-/// Flux objects with `Ready=False`: Kustomizations, HelmReleases, and
-/// tofu-controller Terraforms. `None` when none of their CRDs exist.
 async fn count_flux_failures(
     cluster: &Cluster,
     client: &Client,
@@ -294,19 +241,10 @@ async fn count_flux_failures(
     flux_failed
 }
 
-/// How many Applications to pull per request while counting.
 const APPLICATION_PAGE: u32 = 500;
 
-/// Stop after this many pages. At 500 per page that is a quarter of a million
-/// Applications, far past any real cluster, and it means a server that keeps
-/// handing back a `continue` token cannot spin the gather forever.
 const APPLICATION_PAGE_LIMIT: usize = 500;
 
-/// Count Applications that are `OutOfSync` or not `Healthy`, paging so the
-/// whole collection is never held at once.
-///
-/// `None` on a failed read: a denied or timed-out list must not summarise as a
-/// confident zero, which is also why the error is recorded in `warn`.
 pub(super) async fn count_degraded_applications(
     client: &Client,
     ar: &ApiResource,
@@ -341,13 +279,7 @@ pub(super) async fn count_degraded_applications(
     None
 }
 
-/// An Application counts against the fleet when it has drifted or is not
-/// healthy. An empty status is a freshly created Application Argo has not
-/// compared yet, which is not a fault.
 pub(super) fn application_degraded(obj: &DynamicObject) -> bool {
-    // `Progressing` is a rollout in flight, not a fault, and it flaps often
-    // enough to make the count twitch. An empty status is an Application Argo
-    // has not compared yet.
     crate::argocd::sync_status(obj) == "OutOfSync"
         || matches!(
             crate::argocd::health_status(obj),
@@ -360,8 +292,6 @@ pub(super) fn update_pod_counts(row: &mut FleetRow, pods: &[DynamicObject]) {
     row.pods_unhealthy = pods.iter().filter(|o| !pod_healthy(o)).count();
 }
 
-/// A pod counts as healthy when it isn't terminating and is Running-and-ready
-/// or Succeeded.
 fn pod_healthy(o: &DynamicObject) -> bool {
     if o.metadata.deletion_timestamp.is_some() {
         return false;
@@ -382,8 +312,6 @@ fn pod_healthy(o: &DynamicObject) -> bool {
     }
 }
 
-/// Whether an object carries a `Ready` condition explicitly set to `False`
-/// (a failing Flux reconciliation).
 fn ready_is_false(o: &DynamicObject) -> bool {
     o.data
         .pointer("/status/conditions")
@@ -396,7 +324,6 @@ fn ready_is_false(o: &DynamicObject) -> bool {
         })
 }
 
-/// First line of a connection error, trimmed for the one-line status cell.
 fn short_error(e: &str) -> String {
     crate::text::ellipsize(e.lines().next().unwrap_or(e).trim(), 60)
 }
@@ -496,5 +423,78 @@ mod tests {
             assert!(pod_healthy(&pod(phase, false)), "{phase}");
             assert!(!pod_healthy(&pod(phase, true)), "{phase}");
         }
+    }
+
+    #[tokio::test]
+    async fn degraded_applications_filter_matches_application_degraded() {
+        let mut cluster = Cluster::fake();
+        cluster.register_kind_version(
+            ARGOCD_GROUP,
+            "v1alpha1",
+            "Application",
+            "applications",
+            true,
+        );
+        let (tx, _rx) = tokio::sync::mpsc::channel(1024);
+        let mut app = App::new(cluster, tx);
+        app.namespace = String::new();
+        app.switch_kind("applications");
+
+        let syncs = ["Synced", "OutOfSync", "Unknown", ""];
+        let healths = [
+            "Healthy",
+            "Progressing",
+            "Suspended",
+            "Degraded",
+            "Missing",
+            "Unknown",
+            "",
+        ];
+        let mut expected_degraded = Vec::new();
+        for (si, sync) in syncs.iter().enumerate() {
+            for (hi, health) in healths.iter().enumerate() {
+                let name = format!("app-{si}-{hi}");
+                let obj: DynamicObject = serde_json::from_value(json!({
+                    "apiVersion": "argoproj.io/v1alpha1",
+                    "kind": "Application",
+                    "metadata": {"name": name, "namespace": "argocd"},
+                    "status": {
+                        "sync": {"status": sync},
+                        "health": {"status": health},
+                    }
+                }))
+                .unwrap();
+                if application_degraded(&obj) {
+                    expected_degraded.push(name);
+                }
+                let key = crate::store::row_key(&obj);
+                app.handle_msg(Msg::Applied {
+                    generation: app.generation,
+                    key,
+                    obj: Box::new(obj),
+                });
+            }
+        }
+        expected_degraded.sort();
+        assert_eq!(
+            app.rows().len(),
+            syncs.len() * healths.len(),
+            "flash={} kind={:?} store={}",
+            app.flash,
+            app.kind_plural,
+            app.store.len()
+        );
+
+        let parsed = crate::filter::parse(DEGRADED_APPLICATIONS_FILTER);
+        assert_eq!(parsed.error(), None, "{parsed:?}");
+        app.filter = DEGRADED_APPLICATIONS_FILTER.into();
+        app.clear_rows_cache();
+        let mut actual_degraded: Vec<String> = app
+            .rows()
+            .iter()
+            .filter_map(|o| o.metadata.name.clone())
+            .collect();
+        actual_degraded.sort();
+        assert_eq!(actual_degraded, expected_degraded);
     }
 }

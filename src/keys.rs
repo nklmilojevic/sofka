@@ -1,42 +1,19 @@
-//! Key chords for user-bindable actions (plugins today, bookmarks next).
-//!
-//! A chord is parsed from a small, forgiving string syntax — a key, optionally
-//! prefixed with `ctrl-`/`alt-`/`shift-` modifiers joined by `-`:
-//!
-//! ```text
-//! g          ctrl-g       alt-x        shift-b
-//! f5         ctrl-f5      shift-f5     ctrl-alt-delete
-//! enter      space        pageup
-//! ```
-//!
-//! Matching is deliberately lenient about `shift` on letters (an uppercase
-//! char already encodes it, exactly like the built-in `G`/`S`/`E` bindings)
-//! and about the case of a `ctrl-`ed letter (terminals deliver `ctrl-g` as a
-//! lowercase `g`). Modifiers `ctrl`/`alt` must match exactly, so a plain `g`
-//! binding never fires on `ctrl-g` and vice-versa.
-
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-/// A parsed key binding: a base key plus the modifiers that must accompany it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeyChord {
     pub code: KeyCode,
     pub ctrl: bool,
     pub alt: bool,
-    /// Enforced for non-`Char` keys (function keys, Enter, …), Space, and
-    /// `ctrl-shift-<letter>`. For non-Ctrl letters, shift is folded into the
-    /// char's case at parse time.
     pub shift: bool,
 }
 
 impl KeyChord {
-    /// Parse a chord string. Returns a human-readable error naming the problem.
     pub fn parse(s: &str) -> Result<KeyChord, String> {
         let trimmed = s.trim();
         if trimmed.is_empty() {
             return Err("empty key binding".into());
         }
-        // A lone single character is the key itself (covers "-", "?", "g").
         if trimmed.chars().count() == 1 {
             let c = trimmed.chars().next().unwrap();
             return Ok(KeyChord {
@@ -81,9 +58,6 @@ impl KeyChord {
             ));
         }
 
-        // Fold shift into a non-Ctrl letter's case so matching stays case-based
-        // (like the built-in bindings); keep it as a flag for ctrl-shift-letter,
-        // space, and function/named keys.
         if let (true, KeyCode::Char(c)) = (shift, code)
             && c.is_ascii_alphabetic()
         {
@@ -109,7 +83,6 @@ impl KeyChord {
         })
     }
 
-    /// Whether `event` triggers this chord.
     pub fn matches(&self, event: &KeyEvent) -> bool {
         let ctrl = event.modifiers.contains(KeyModifiers::CONTROL);
         let alt = event.modifiers.contains(KeyModifiers::ALT);
@@ -133,13 +106,11 @@ impl KeyChord {
                     a == b
                 }
             }
-            // Terminals disagree on whether BackTab carries a SHIFT modifier.
             (KeyCode::BackTab, KeyCode::BackTab) => true,
             (a, b) => a == b && self.shift == event.modifiers.contains(KeyModifiers::SHIFT),
         }
     }
 
-    /// Render the chord back to its canonical string, for help/error text.
     pub fn label(&self) -> String {
         let mut out = String::new();
         if self.ctrl {
@@ -156,8 +127,6 @@ impl KeyChord {
     }
 }
 
-/// Parse the key token (already modifier-stripped): a single char, a function
-/// key `f1`..`f24`, or a named special key.
 fn parse_key(token: &str) -> Option<KeyCode> {
     if token.chars().count() == 1 {
         return Some(KeyCode::Char(token.chars().next().unwrap()));
@@ -241,7 +210,6 @@ mod tests {
         assert!(c.alt && !c.ctrl);
         assert_eq!(c.label(), "alt-x");
 
-        // Aliases.
         assert_eq!(
             KeyChord::parse("control-g").unwrap(),
             KeyChord::parse("ctrl-g").unwrap()
@@ -305,7 +273,6 @@ mod tests {
         let c = KeyChord::parse("shift-b").unwrap();
         assert_eq!(c.code, KeyCode::Char('B'));
         assert!(!c.shift, "shift folded into the char");
-        // Equivalent to writing the uppercase letter directly.
         assert_eq!(c, KeyChord::parse("B").unwrap());
         assert_eq!(c.label(), "B");
     }
@@ -346,13 +313,11 @@ mod tests {
     fn matches_respects_modifiers() {
         let plain = KeyChord::parse("g").unwrap();
         assert!(plain.matches(&ev(KeyCode::Char('g'), KeyModifiers::NONE)));
-        // A plain binding must NOT fire on ctrl-g.
         assert!(!plain.matches(&ev(KeyCode::Char('g'), KeyModifiers::CONTROL)));
 
         let ctrl_g = KeyChord::parse("ctrl-g").unwrap();
         assert!(ctrl_g.matches(&ev(KeyCode::Char('g'), KeyModifiers::CONTROL)));
         assert!(!ctrl_g.matches(&ev(KeyCode::Char('g'), KeyModifiers::NONE)));
-        // ctrl-letter comparison is case-insensitive (terminals send lowercase).
         assert!(
             KeyChord::parse("ctrl-G")
                 .unwrap()
@@ -363,10 +328,8 @@ mod tests {
     #[test]
     fn matches_uppercase_char_ignoring_shift_modifier() {
         let upper = KeyChord::parse("B").unwrap();
-        // Some terminals set SHIFT alongside the uppercase char, some don't.
         assert!(upper.matches(&ev(KeyCode::Char('B'), KeyModifiers::SHIFT)));
         assert!(upper.matches(&ev(KeyCode::Char('B'), KeyModifiers::NONE)));
-        // But not the lowercase.
         assert!(!upper.matches(&ev(KeyCode::Char('b'), KeyModifiers::NONE)));
     }
 
@@ -376,7 +339,6 @@ mod tests {
         assert_eq!(named.code, KeyCode::BackTab);
         assert_eq!(named, KeyChord::parse("shift-tab").unwrap());
         assert_eq!(named.label(), "backtab");
-        // Terminals disagree on whether BackTab carries SHIFT — match both.
         assert!(named.matches(&ev(KeyCode::BackTab, KeyModifiers::SHIFT)));
         assert!(named.matches(&ev(KeyCode::BackTab, KeyModifiers::NONE)));
         assert!(!named.matches(&ev(KeyCode::Tab, KeyModifiers::NONE)));

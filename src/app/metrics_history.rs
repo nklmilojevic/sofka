@@ -58,16 +58,23 @@ impl ContainerHistory {
     }
 }
 
-/// The node's UID and its peak (cpu, memory) per bin, oldest first.
-type NodeBins = (Option<String>, VecDeque<(u64, (i64, i64))>);
+struct NodeBin {
+    bucket: u64,
+    cpu_milli: i64,
+    mem_bytes: i64,
+}
 
-/// Node usage history for the trend columns: the peak (cpu, memory) sample
-/// per 25-second bin, counted from the first sample so bins never shift.
+#[derive(Default)]
+pub(super) struct NodeBinSeries {
+    uid: Option<String>,
+    bins: VecDeque<NodeBin>,
+}
+
 #[derive(Default)]
 pub(crate) struct NodeHistory {
     generation: u64,
     start: Option<Instant>,
-    pub(super) nodes: HashMap<String, NodeBins>,
+    pub(super) nodes: HashMap<String, NodeBinSeries>,
 }
 
 impl NodeHistory {
@@ -92,25 +99,29 @@ impl NodeHistory {
             0
         });
         for (name, uid, (cpu, mem)) in data {
-            let (known, bins) = self.nodes.entry(name).or_default();
-            // A node recreated under the same name starts a new history.
-            if *known != uid {
-                *known = uid;
-                bins.clear();
+            let series = self.nodes.entry(name).or_default();
+            if series.uid != uid {
+                series.uid = uid;
+                series.bins.clear();
             }
-            match bins.back_mut() {
-                Some((last, peak)) if *last == bin => {
-                    *peak = (peak.0.max(cpu), peak.1.max(mem));
+            match series.bins.back_mut() {
+                Some(last) if last.bucket == bin => {
+                    last.cpu_milli = last.cpu_milli.max(cpu);
+                    last.mem_bytes = last.mem_bytes.max(mem);
                 }
-                _ => bins.push_back((bin, (cpu, mem))),
+                _ => series.bins.push_back(NodeBin {
+                    bucket: bin,
+                    cpu_milli: cpu,
+                    mem_bytes: mem,
+                }),
             }
         }
         let oldest = (bin + 1).saturating_sub(NODE_BINS);
-        self.nodes.retain(|_, (_, bins)| {
-            while bins.front().is_some_and(|(b, _)| *b < oldest) {
-                bins.pop_front();
+        self.nodes.retain(|_, series| {
+            while series.bins.front().is_some_and(|b| b.bucket < oldest) {
+                series.bins.pop_front();
             }
-            !bins.is_empty()
+            !series.bins.is_empty()
         });
     }
 
@@ -122,18 +133,22 @@ impl NodeHistory {
         cpu: bool,
         now: Instant,
     ) -> String {
-        let (Some(bin), Some((known, bins))) = (self.bin(now), self.nodes.get(name)) else {
+        let (Some(bin), Some(series)) = (self.bin(now), self.nodes.get(name)) else {
             return "·".repeat(NODE_BINS as usize);
         };
-        if known.as_deref() != uid {
+        if series.uid.as_deref() != uid {
             return "·".repeat(NODE_BINS as usize);
         }
         (0..NODE_BINS)
             .map(|i| {
                 let wanted = (bin + i + 1).checked_sub(NODE_BINS);
-                bins.iter()
-                    .find(|(b, _)| Some(*b) == wanted)
-                    .and_then(|(_, (c, m))| usage_pct(if cpu { *c } else { *m }, allocatable))
+                series
+                    .bins
+                    .iter()
+                    .find(|b| Some(b.bucket) == wanted)
+                    .and_then(|b| {
+                        usage_pct(if cpu { b.cpu_milli } else { b.mem_bytes }, allocatable)
+                    })
                     .map_or('·', |pct| {
                         TREND_LEVELS[((pct.clamp(0, 100) * 8 + 99) / 100) as usize]
                     })
