@@ -93,6 +93,8 @@ impl Fuzzy {
         } = &mut *inner;
         indices.clear();
         atom.indices(utf32(haystack, buf), matcher, indices)?;
+        indices.sort_unstable();
+        indices.dedup();
         if haystack.is_ascii() {
             return Some(indices.iter().map(|&i| i as usize).collect());
         }
@@ -164,6 +166,17 @@ mod tests {
         let chars: Vec<char> = "héllo-world".chars().collect();
         assert_eq!(chars[idx[0]], 'h');
         assert_eq!(chars[idx[1]], 'w');
+    }
+
+    #[test]
+    fn non_ascii_multi_char_positions_are_strictly_ascending_and_complete() {
+        let f = Fuzzy::new();
+        let haystack = "pre\u{0301}prod-ca\u{0301}nary-日本語";
+        let idx = f.indices(haystack, "pecn日").unwrap();
+        assert!(idx.windows(2).all(|w| w[0] < w[1]), "{idx:?}");
+        let chars: Vec<char> = haystack.chars().collect();
+        let matched: String = idx.iter().map(|&i| chars[i]).collect();
+        assert_eq!(matched, "pe\u{0301}cn日");
     }
 
     #[test]

@@ -1721,6 +1721,7 @@ mod tests {
                 return;
             }
             Ok("shell") => {
+                // SAFETY: fd 0 is the PTY slave and this process is a session leader after setsid.
                 unsafe {
                     assert_ne!(libc::ioctl(0, libc::TIOCSCTTY as _, 0), -1);
                 }
@@ -1740,16 +1741,19 @@ mod tests {
                     });
                 }
                 let job = cmd.spawn().unwrap().id() as libc::pid_t;
+                // SAFETY: `job` is our direct child PID; setting its pgrp and foregrounding it on fd 0 is valid.
                 unsafe {
                     libc::setpgid(job, job);
                     assert_eq!(libc::tcsetpgrp(0, job), 0);
                 }
                 let mut status = 0;
                 assert_eq!(
+                    // SAFETY: `job` is our child PID and `status` is a valid out-pointer.
                     unsafe { libc::waitpid(job, &mut status, libc::WUNTRACED) },
                     job
                 );
                 assert!(libc::WIFSTOPPED(status) && libc::WSTOPSIG(status) == libc::SIGTSTP);
+                // SAFETY: Restores our shell pgrp as foreground on fd 0 and resumes our child pgrp `job`.
                 unsafe {
                     assert_eq!(libc::tcsetpgrp(0, libc::getpgrp()), 0);
                     assert_eq!(libc::kill(-job, libc::SIGCONT), 0);
@@ -1758,11 +1762,13 @@ mod tests {
                 println!("JOB_STOPPED");
                 io::stdout().flush().unwrap();
                 std::thread::sleep(Duration::from_millis(100));
+                // SAFETY: `job` is our unreaped child PID.
                 unsafe {
                     assert_eq!(libc::kill(job, libc::SIGTERM), 0);
                 }
                 let deadline = Instant::now() + Duration::from_secs(5);
                 loop {
+                    // SAFETY: `job` is our child PID and `status` is a valid out-pointer.
                     let rc = unsafe { libc::waitpid(job, &mut status, libc::WNOHANG) };
                     if rc == job {
                         assert!(
@@ -1793,6 +1799,7 @@ mod tests {
             ws_ypixel: 0,
         };
         assert_eq!(
+            // SAFETY: `master`, `slave`, and `size` are valid pointers; null name/termp select defaults.
             unsafe {
                 libc::openpty(
                     &mut master,
@@ -1804,9 +1811,11 @@ mod tests {
             },
             0
         );
+        // SAFETY: `openpty` returned two freshly allocated, uniquely owned file descriptors.
         let (mut master, slave) = unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
         for fd in [master.as_raw_fd(), slave.as_raw_fd()] {
             assert_ne!(
+                // SAFETY: `fd` is an open PTY descriptor owned by this test.
                 unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) },
                 -1
             );
@@ -1815,6 +1824,7 @@ mod tests {
         impl Drop for ChildGuard {
             fn drop(&mut self) {
                 if self.0.try_wait().ok().flatten().is_none() {
+                    // SAFETY: Child is an unreaped session/process-group leader spawned with `setsid`.
                     unsafe {
                         libc::kill(-(self.0.id() as libc::pid_t), libc::SIGKILL);
                     }
@@ -1829,6 +1839,7 @@ mod tests {
                 .stdin(Stdio::from(slave.try_clone().unwrap()))
                 .stdout(Stdio::from(slave.try_clone().unwrap()))
                 .stderr(Stdio::from(slave));
+            // SAFETY: `setsid` is async-signal-safe between fork and exec.
             unsafe {
                 cmd.pre_exec(|| {
                     if libc::setsid() == -1 {
@@ -1860,6 +1871,7 @@ mod tests {
                     events: libc::POLLIN,
                     revents: 0,
                 };
+                // SAFETY: `pfd` points to one valid `pollfd` for the open `master` descriptor.
                 if unsafe { libc::poll(&mut pfd, 1, 50) } > 0 {
                     let mut buf = [0u8; 4096];
                     match master.read(&mut buf) {
@@ -1905,6 +1917,7 @@ mod tests {
                 events: libc::POLLIN,
                 revents: 0,
             };
+            // SAFETY: `pfd` points to one valid `pollfd` for the open `master` descriptor.
             if unsafe { libc::poll(&mut pfd, 1, 10) } > 0 && pfd.revents & libc::POLLIN != 0 {
                 let _ = master.read(&mut [0u8; 4096]);
             }
