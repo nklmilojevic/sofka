@@ -533,7 +533,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("namespaces.toml");
         let (ui_tx, _ui_rx) = tokio::sync::mpsc::channel(1);
-        let writer = StateWriter::new(ui_tx).unwrap();
+        let writer = StateWriter::with_grace(ui_tx, Duration::from_secs(5)).unwrap();
 
         let mut first = crate::nsmem::NamespaceMemory::default();
         first.set("prod", "one");
@@ -555,7 +555,7 @@ mod tests {
         let namespace_path = dir.join("namespaces.toml");
         let sort_path = dir.join("sort.toml");
         let (ui_tx, _ui_rx) = tokio::sync::mpsc::channel(1);
-        let writer = StateWriter::new(ui_tx).unwrap();
+        let writer = StateWriter::with_grace(ui_tx, Duration::from_secs(5)).unwrap();
 
         let mut namespaces = crate::nsmem::NamespaceMemory::default();
         namespaces.set("prod", "payments");
