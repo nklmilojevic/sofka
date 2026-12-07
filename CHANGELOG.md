@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.42.2 - 2026-12-07
+
+This release fixes input after suspend, several search and watch bugs, and a JSON security issue. It adds no new features and changes no settings.
+
+### Fixes
+
+- Fixes keyboard input that stalled after sofka resumed from suspend on macOS and Linux. Input now reaches sofka right away after resume.
+- Fixes several bugs in fuzzy search, resource watches, Windows trash cleanup, Argo CD ApplicationSet counts, and journal credential handling.
+- Fixes JSON handling that could overflow the stack with crafted input. This closes a security advisory.
+- Updates the Kubernetes client library to 5.3.0. Exec and attach sessions no longer hang.
+
 ## v0.42.1 - 2026-12-05
 
 This release fixes a blank screen problem. sofka now redraws the full screen when you return from an external editor.
