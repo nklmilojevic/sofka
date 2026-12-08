@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.43.0 - 2026-12-08
+
+This release adds opt-in bearer token authentication for log and metrics providers. It also adds port forwards on workloads and fixes proxy support for providers.
+
+### New features
+
+- Set `auth = "kubeconfig"` in `[providers.logs]` or `[providers.metrics]` to send your bearer token to an HTTPS endpoint. This lets OpenShift LokiStack and Thanos Querier routes work for non-admin users.
+- You can now press `f` or `F` on deployments, statefulsets, daemonsets, and replicasets. Plugins can also start a port forward on these workloads.
+
+### Fixes
+
+- Log and metrics providers now use `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, and `NO_PROXY` for explicit provider URLs. Before this fix, `L` and `:rightsize` ignored these variables and connected directly.
+
 ## v0.42.2 - 2026-12-07
 
 This release fixes input after suspend, several search and watch bugs, and a JSON security issue. It adds no new features and changes no settings.
