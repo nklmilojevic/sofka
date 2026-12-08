@@ -220,7 +220,9 @@ fn select_env_proxy(
     env: impl Fn(&str) -> Option<OsString>,
 ) -> Result<Option<String>, String> {
     let exclusions = first_nonempty(env("NO_PROXY"), env("no_proxy"));
-    if exclusions.is_some_and(|value| matches(server, &value)) {
+    if let Ok(Some(value)) = &exclusions
+        && matches(server, value)
+    {
         return Ok(None);
     }
 
@@ -239,6 +241,7 @@ fn select_env_proxy(
             .map_err(|_| "invalid proxy URL in environment".to_string())?;
         let trimmed = value.trim();
         if !trimmed.is_empty() {
+            exclusions?;
             return Ok(Some(trimmed.to_owned()));
         }
     }
@@ -265,19 +268,27 @@ fn resolve_proxy(
     )
 }
 
-fn first_nonempty(upper: Option<OsString>, lower: Option<OsString>) -> Option<String> {
-    match upper {
-        Some(raw) => match raw.into_string() {
-            Ok(value) if !value.trim().is_empty() => Some(value),
-            Ok(_) => lower
-                .and_then(|v| v.into_string().ok())
-                .filter(|v| !v.trim().is_empty()),
-            Err(_) => None,
-        },
-        None => lower
-            .and_then(|v| v.into_string().ok())
-            .filter(|v| !v.trim().is_empty()),
+fn first_nonempty(
+    upper: Option<OsString>,
+    lower: Option<OsString>,
+) -> Result<Option<String>, String> {
+    let decode = |raw: OsString| {
+        raw.into_string()
+            .map_err(|_| "invalid NO_PROXY setting in environment".to_string())
+    };
+    if let Some(raw) = upper {
+        let value = decode(raw)?;
+        if !value.trim().is_empty() {
+            return Ok(Some(value));
+        }
     }
+    if let Some(raw) = lower {
+        let value = decode(raw)?;
+        if !value.trim().is_empty() {
+            return Ok(Some(value));
+        }
+    }
+    Ok(None)
 }
 
 fn matches(server: &Uri, exclusions: &str) -> bool {
@@ -567,7 +578,9 @@ mod tests {
             (None, Some(" \t\n"), None),
         ] {
             assert_eq!(
-                first_nonempty(upper.map(OsString::from), lower.map(OsString::from)).as_deref(),
+                first_nonempty(upper.map(OsString::from), lower.map(OsString::from))
+                    .unwrap()
+                    .as_deref(),
                 expected
             );
         }
@@ -653,7 +666,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn resolve_env_rejects_non_unicode_proxy_and_does_not_bypass_on_non_unicode_no_proxy() {
+    fn resolve_env_rejects_non_unicode_proxy_and_non_unicode_no_proxy_when_proxied() {
         use std::os::unix::ffi::OsStringExt;
 
         let target: Uri = "https://loki.example.com".parse().unwrap();
@@ -670,16 +683,29 @@ mod tests {
         .unwrap();
         assert!(bypassed.is_none());
 
-        let kept_proxy = resolve_env_with(&target, |k| match k {
+        let err = resolve_env_with(&target, |k| match k {
             "HTTPS_PROXY" => Some(OsString::from("http://proxy.example:8080")),
             "NO_PROXY" => Some(non_utf8()),
             "no_proxy" => Some(OsString::from("*")),
             _ => None,
         })
+        .unwrap_err();
+        assert!(err.contains("invalid NO_PROXY"), "{err}");
+
+        let err = resolve_env_with(&target, |k| match k {
+            "HTTPS_PROXY" => Some(OsString::from("http://proxy.example:8080")),
+            "NO_PROXY" => Some(OsString::from("  ")),
+            "no_proxy" => Some(non_utf8()),
+            _ => None,
+        })
+        .unwrap_err();
+        assert!(err.contains("invalid NO_PROXY"), "{err}");
+
+        let direct = resolve_env_with(&target, |k| match k {
+            "NO_PROXY" => Some(non_utf8()),
+            _ => None,
+        })
         .unwrap();
-        assert_eq!(
-            kept_proxy.unwrap().to_string(),
-            "http://proxy.example:8080/"
-        );
+        assert!(direct.is_none());
     }
 }
