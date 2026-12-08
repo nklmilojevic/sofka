@@ -344,7 +344,9 @@ fn explicit_provider_urls_honor_https_proxy_and_no_proxy() {
                     };
                     let (provider, warnings) = crate::providers::compile_metrics(Some(&cfg));
                     assert!(warnings.is_empty(), "{warnings:?}");
-                    app.metrics_provider = Some(provider.expect("prometheus provider"));
+                    app.metrics_backend = MetricsBackendState::Configured(Box::new(
+                        provider.expect("prometheus provider"),
+                    ));
                     app.switch_kind("pods");
                     apply(
                         &mut app,
@@ -366,7 +368,15 @@ fn explicit_provider_urls_honor_https_proxy_and_no_proxy() {
                     app.handle_key(press(KeyCode::Enter)).unwrap();
                     tokio::time::timeout(Duration::from_secs(5), async {
                         while let Some(msg) = rx.recv().await {
-                            if matches!(msg, Msg::Detail { .. } | Msg::DescribeReady { .. }) {
+                            if let Msg::Detail { warn, lines, .. } = &msg {
+                                assert!(
+                                    warn.is_none(),
+                                    "rightsize reported warning: {warn:?}, lines: {lines:?}"
+                                );
+                                assert!(
+                                    lines.iter().any(|line| line.contains("P50 250m")),
+                                    "expected computed 250m CPU in report: {lines:?}"
+                                );
                                 app.handle_msg(msg);
                                 return;
                             }
@@ -440,7 +450,7 @@ fn explicit_provider_urls_honor_https_proxy_and_no_proxy() {
                             "status": "success",
                             "data": {
                                 "resultType": "vector",
-                                "result": [{"metric": {}, "value": [1, "0.25"]}]
+                                "result": [{"metric": {}, "value": [1, "250"]}]
                             }
                         })
                         .to_string()
@@ -619,7 +629,9 @@ fn explicit_provider_urls_honor_http_forward_proxy_and_auth() {
                     };
                     let (provider, warnings) = crate::providers::compile_metrics(Some(&cfg));
                     assert!(warnings.is_empty(), "{warnings:?}");
-                    app.metrics_provider = Some(provider.expect("prometheus provider"));
+                    app.metrics_backend = MetricsBackendState::Configured(Box::new(
+                        provider.expect("prometheus provider"),
+                    ));
                     app.switch_kind("pods");
                     apply(
                         &mut app,
@@ -641,7 +653,15 @@ fn explicit_provider_urls_honor_http_forward_proxy_and_auth() {
                     app.handle_key(press(KeyCode::Enter)).unwrap();
                     tokio::time::timeout(Duration::from_secs(5), async {
                         while let Some(msg) = rx.recv().await {
-                            if matches!(msg, Msg::Detail { .. } | Msg::DescribeReady { .. }) {
+                            if let Msg::Detail { warn, lines, .. } = &msg {
+                                assert!(
+                                    warn.is_none(),
+                                    "rightsize reported warning: {warn:?}, lines: {lines:?}"
+                                );
+                                assert!(
+                                    lines.iter().any(|line| line.contains("P50 500m")),
+                                    "expected computed 500m CPU in report: {lines:?}"
+                                );
                                 app.handle_msg(msg);
                                 return;
                             }
@@ -730,7 +750,7 @@ fn explicit_provider_urls_honor_http_forward_proxy_and_auth() {
                             "status": "success",
                             "data": {
                                 "resultType": "vector",
-                                "result": [{"metric": {}, "value": [1, "0.5"]}]
+                                "result": [{"metric": {}, "value": [1, "500"]}]
                             }
                         })
                         .to_string()
@@ -892,6 +912,15 @@ fn explicit_provider_urls_honor_https_and_socks5_proxies_and_reject_unsupported(
                         "expected unsupported proxy protocol error, got: {err}"
                     );
                 }
+                "malformed-proxy" => {
+                    let err = query_prom(url).await.unwrap_err();
+                    assert!(
+                        err.contains("invalid proxy URL"),
+                        "expected invalid proxy URL error, got: {err}"
+                    );
+                    assert!(!err.contains("alice"), "error leaked username: {err}");
+                    assert!(!err.contains("secret"), "error leaked password: {err}");
+                }
                 other => panic!("unexpected case: {other}"),
             }
         });
@@ -925,12 +954,15 @@ fn explicit_provider_urls_honor_https_and_socks5_proxies_and_reject_unsupported(
 
         let tls_backend_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let tls_backend_addr = tls_backend_listener.local_addr().unwrap();
+        let tls_backend_hits = Arc::new(AtomicUsize::new(0));
+        let seen_tls_backend = tls_backend_hits.clone();
         let tls_backend_cfg = make_tls_config();
         let tls_backend = tokio::spawn(async move {
             let acceptor = tokio_rustls::TlsAcceptor::from(tls_backend_cfg);
             let mut connections = tokio::task::JoinSet::new();
             loop {
                 let (socket, _) = tls_backend_listener.accept().await.unwrap();
+                seen_tls_backend.fetch_add(1, Ordering::SeqCst);
                 let acceptor = acceptor.clone();
                 connections.spawn(async move {
                     let Ok(mut stream) = acceptor.accept(socket).await else {
@@ -1221,8 +1253,15 @@ fn explicit_provider_urls_honor_https_and_socks5_proxies_and_reject_unsupported(
                 None,
                 vec![("HTTPS_PROXY", "ftp://127.0.0.1:21")],
             ),
+            (
+                "malformed-proxy",
+                tls_backend_url.as_str(),
+                None,
+                vec![("HTTPS_PROXY", "http://alice:secret@[bad proxy")],
+            ),
         ] {
             let before_https = https_proxy_hits.load(Ordering::SeqCst);
+            let before_backend = tls_backend_hits.load(Ordering::SeqCst);
             let output = tokio::time::timeout(
                 Duration::from_secs(15),
                 run_child(case, url, second, &envs).output(),
@@ -1246,6 +1285,13 @@ fn explicit_provider_urls_honor_https_and_socks5_proxies_and_reject_unsupported(
                     "expected exactly 1 HTTPS proxy connection for {case}"
                 );
             }
+            if case == "malformed-proxy" {
+                assert_eq!(
+                    tls_backend_hits.load(Ordering::SeqCst),
+                    before_backend,
+                    "malformed HTTPS_PROXY bypassed proxy and contacted backend directly"
+                );
+            }
         }
 
         let targets = socks_targets.lock().unwrap().clone();
@@ -1263,4 +1309,88 @@ fn explicit_provider_urls_honor_https_and_socks5_proxies_and_reject_unsupported(
         tls_backend.abort();
         direct_http.abort();
     });
+}
+
+#[tokio::test]
+async fn invalid_metrics_provider_url_does_not_fall_back_to_autodiscovery() {
+    let (mut app, mut rx) = test_app();
+    let cfg: crate::config::Config = toml::from_str(
+        r#"
+[providers.metrics]
+type = "prometheus"
+url = "https://alice:secret@metrics.example.com"
+"#,
+    )
+    .unwrap();
+    let applied = app.apply_config(
+        crate::config::Resolved {
+            config: cfg,
+            skin_override: None,
+            warnings: Vec::new(),
+        },
+        ConfigApplyMode::Startup,
+    );
+    assert!(
+        applied
+            .warnings
+            .iter()
+            .any(|w| w.contains("[providers.metrics.headers]")),
+        "{:?}",
+        applied.warnings
+    );
+
+    let api_hits = Arc::new(AtomicUsize::new(0));
+    let seen = api_hits.clone();
+    app.cluster.client = kube::Client::new(
+        tower::service_fn(move |_req: http::Request<kube::client::Body>| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            async {
+                Ok::<
+                    http::Response<http_body_util::Full<hyper::body::Bytes>>,
+                    std::convert::Infallible,
+                >(
+                    http::Response::builder()
+                        .status(500)
+                        .body(http_body_util::Full::new(hyper::body::Bytes::new()))
+                        .unwrap(),
+                )
+            }
+        }),
+        "default",
+    );
+
+    app.switch_kind("pods");
+    apply(
+        &mut app,
+        json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {"name": "api-1", "namespace": "prod"},
+            "spec": {"containers": [{
+                "name": "app",
+                "resources": {"requests": {"cpu": "500m", "memory": "64Mi"}}
+            }]}
+        }),
+    );
+    app.table_state.select(Some(0));
+
+    app.handle_key(press(KeyCode::Char(':'))).unwrap();
+    for c in "rightsize".chars() {
+        app.handle_key(press(KeyCode::Char(c))).unwrap();
+    }
+    app.handle_key(press(KeyCode::Enter)).unwrap();
+
+    assert_eq!(app.mode, Mode::Table);
+    assert!(
+        app.flash.contains("[providers.metrics.headers]"),
+        "expected invalid metrics flash, got: {}",
+        app.flash
+    );
+    assert!(!app.flash.contains("alice"), "{}", app.flash);
+    assert!(!app.flash.contains("secret"), "{}", app.flash);
+    assert!(
+        rx.try_recv().is_err(),
+        "unexpected background rightsize task"
+    );
+    assert_eq!(api_hits.load(Ordering::SeqCst), 0);
 }

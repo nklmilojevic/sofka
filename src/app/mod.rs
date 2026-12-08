@@ -1323,6 +1323,14 @@ impl LogBackendState {
     }
 }
 
+#[derive(Clone, Default)]
+pub enum MetricsBackendState {
+    #[default]
+    Unconfigured,
+    Invalid(String),
+    Configured(Box<crate::providers::MetricsProvider>),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogLookback {
     Tail,
@@ -2336,7 +2344,7 @@ pub struct App {
     #[cfg(test)]
     pub(super) opened_links: Vec<String>,
     pub(super) pending_osc52: Option<String>,
-    pub metrics_provider: Option<crate::providers::MetricsProvider>,
+    pub metrics_backend: MetricsBackendState,
     pub user_views: HashMap<String, crate::views::View>,
     layouts: HashMap<String, String>,
     pub thresholds: crate::thresholds::Compiled,
@@ -2715,7 +2723,7 @@ impl App {
             #[cfg(test)]
             opened_links: Vec::new(),
             pending_osc52: None,
-            metrics_provider: None,
+            metrics_backend: MetricsBackendState::default(),
             user_views: HashMap::new(),
             layouts: HashMap::new(),
             thresholds: crate::thresholds::Compiled::default(),

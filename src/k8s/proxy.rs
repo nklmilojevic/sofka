@@ -1,6 +1,6 @@
 use std::net::IpAddr;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use http::{HeaderValue, Uri};
 use hyper_util::client::legacy::connect::proxy::{SocksV5, Tunnel};
@@ -66,22 +66,71 @@ pub(super) fn apply(
     Ok(())
 }
 
-pub(crate) fn resolve_env(target: &Uri) -> Option<Uri> {
-    resolve_proxy(target, None, |name| std::env::var(name).ok())
-        .ok()
-        .flatten()
+pub(crate) fn resolve_env(target: &Uri) -> Result<Option<Uri>, String> {
+    resolve_env_with(target, |name| std::env::var(name).ok())
+}
+
+fn resolve_env_with(
+    target: &Uri,
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<Option<Uri>, String> {
+    let Some(raw) = select_env_proxy(target, env) else {
+        return Ok(None);
+    };
+    raw.parse::<Uri>()
+        .map(Some)
+        .map_err(|_| "invalid proxy URL in environment".to_string())
 }
 
 pub(crate) fn basic_auth_header(proxy: &Uri) -> Result<Option<HeaderValue>> {
     if let Some(authority) = proxy.authority()
         && let Some((userinfo, _)) = authority.as_str().split_once('@')
     {
-        let credentials = percent_decode_str(userinfo).collect::<Vec<u8>>();
+        let (raw_user, raw_pass) = userinfo.split_once(':').unwrap_or((userinfo, ""));
+        let mut credentials = percent_decode_str(raw_user).collect::<Vec<u8>>();
+        credentials.push(b':');
+        credentials.extend(percent_decode_str(raw_pass));
         let mut header: HeaderValue = format!("Basic {}", STANDARD.encode(credentials)).parse()?;
         header.set_sensitive(true);
         return Ok(Some(header));
     }
     Ok(None)
+}
+
+fn parse_explicit_port(proxy: &Uri) -> Result<Option<u16>> {
+    let authority = proxy
+        .authority()
+        .context("proxy URL is missing a host")?
+        .as_str();
+    let hostport = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, rest)| rest);
+    let port_str = if let Some(rest) = hostport.strip_prefix('[') {
+        let Some((_, suffix)) = rest.split_once(']') else {
+            bail!("proxy URL has an invalid IPv6 host");
+        };
+        if suffix.is_empty() {
+            None
+        } else if let Some(port) = suffix.strip_prefix(':') {
+            Some(port)
+        } else {
+            bail!("proxy URL has an invalid authority");
+        }
+    } else if let Some((_, port)) = hostport.split_once(':') {
+        Some(port)
+    } else {
+        None
+    };
+    match port_str {
+        None => Ok(None),
+        Some(raw) => {
+            ensure!(!raw.is_empty(), "proxy URL has an empty port");
+            let port = raw
+                .parse::<u16>()
+                .context("proxy URL has an invalid port")?;
+            Ok(Some(port))
+        }
+    }
 }
 
 pub(crate) fn strip_userinfo(proxy: &Uri) -> Result<Uri> {
@@ -93,12 +142,13 @@ pub(crate) fn strip_userinfo(proxy: &Uri) -> Result<Uri> {
         .host()
         .filter(|h| !h.is_empty())
         .context("proxy URL is missing a host")?;
+    let port = parse_explicit_port(proxy)?;
     let host_part = if host.contains(':') && !host.starts_with('[') {
         format!("[{host}]")
     } else {
         host.to_string()
     };
-    let authority = match proxy.port_u16() {
+    let authority = match port {
         Some(port) => format!("{host_part}:{port}"),
         None => host_part,
     };
@@ -119,7 +169,7 @@ pub(crate) fn normalize_socks5_proxy(proxy: &Uri) -> Result<Uri> {
         .host()
         .filter(|h| !h.is_empty())
         .context("SOCKS5 proxy URL is missing a host")?;
-    let port = proxy.port_u16().unwrap_or(SOCKS5_DEFAULT_PORT);
+    let port = parse_explicit_port(proxy)?.unwrap_or(SOCKS5_DEFAULT_PORT);
     // `http::Uri::host()` keeps brackets on IPv6 literals (e.g. `[::1]`).
     // Explicit `:1080` prevents `hyper-util`'s `HttpConnector` from defaulting
     // non-https schemes to port 80, and userinfo is stripped because
@@ -164,18 +214,7 @@ pub(crate) fn socks5_with_auth<C>(proxy: &Uri, connector: SocksV5<C>) -> Result<
     Ok(connector)
 }
 
-fn resolve_proxy(
-    server: &Uri,
-    explicit_proxy: Option<&str>,
-    env: impl Fn(&str) -> Option<String>,
-) -> Result<Option<Uri>, KubeconfigError> {
-    if let Some(url) = explicit_proxy.map(str::trim).filter(|url| !url.is_empty()) {
-        return url
-            .parse::<Uri>()
-            .map(Some)
-            .map_err(KubeconfigError::ParseProxyUrl);
-    }
-
+fn select_env_proxy(server: &Uri, env: impl Fn(&str) -> Option<String>) -> Option<String> {
     let env_nonempty = |name: &str| {
         env(name)
             .map(|value| value.trim().to_owned())
@@ -188,18 +227,28 @@ fn resolve_proxy(
         _ => env_nonempty("HTTPS_PROXY").or_else(|| env_nonempty("https_proxy")),
     }
     .or_else(|| env_nonempty("ALL_PROXY"))
-    .or_else(|| env_nonempty("all_proxy"));
-
-    let Some(proxy) = proxy else {
-        return Ok(None);
-    };
+    .or_else(|| env_nonempty("all_proxy"))?;
 
     let exclusions = first_nonempty(env("NO_PROXY"), env("no_proxy"));
     if exclusions.is_some_and(|value| matches(server, &value)) {
-        return Ok(None);
+        return None;
+    }
+    Some(proxy)
+}
+
+fn resolve_proxy(
+    server: &Uri,
+    explicit_proxy: Option<&str>,
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<Option<Uri>, KubeconfigError> {
+    if let Some(url) = explicit_proxy.map(str::trim).filter(|url| !url.is_empty()) {
+        return url
+            .parse::<Uri>()
+            .map(Some)
+            .map_err(KubeconfigError::ParseProxyUrl);
     }
 
-    Ok(proxy.parse::<Uri>().ok())
+    Ok(select_env_proxy(server, env).and_then(|proxy| proxy.parse::<Uri>().ok()))
 }
 
 fn first_nonempty(upper: Option<String>, lower: Option<String>) -> Option<String> {
@@ -510,6 +559,11 @@ mod tests {
                 Some(format!("Basic {}", STANDARD.encode("alice:pa@ss:word"))),
             ),
             (
+                "http://alice@127.0.0.1:8070/",
+                "http://127.0.0.1:8070/",
+                Some(format!("Basic {}", STANDARD.encode("alice:"))),
+            ),
+            (
                 "HTTPS://user:secret@[::1]:8443",
                 "https://[::1]:8443/",
                 Some(format!("Basic {}", STANDARD.encode("user:secret"))),
@@ -535,5 +589,42 @@ mod tests {
         }
 
         assert!(strip_userinfo(&Uri::from_static("/no-host")).is_err());
+
+        for bad in [
+            "http://proxy.example:99999",
+            "http://alice:secret@proxy.example:99999",
+            "https://[::1]:99999",
+            "http://proxy.example:",
+            "socks5://proxy.example:99999",
+            "socks5h://[::1]:99999",
+            "socks5://proxy.example:",
+        ] {
+            let uri: Uri = bad.parse().unwrap();
+            assert!(strip_userinfo(&uri).is_err(), "strip_userinfo({bad})");
+            assert!(
+                normalize_socks5_proxy(&uri).is_err(),
+                "normalize_socks5_proxy({bad})"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_env_rejects_malformed_proxy_without_echoing_it() {
+        let target: Uri = "https://loki.example.com".parse().unwrap();
+        let err = resolve_env_with(&target, |k| {
+            (k == "HTTPS_PROXY").then(|| "http://alice:secret@[bad proxy".into())
+        })
+        .unwrap_err();
+        assert!(err.contains("invalid proxy URL"), "{err}");
+        assert!(!err.contains("alice"), "{err}");
+        assert!(!err.contains("secret"), "{err}");
+
+        let bypassed = resolve_env_with(&target, |k| match k {
+            "HTTPS_PROXY" => Some("http://[bad proxy".into()),
+            "NO_PROXY" => Some("loki.example.com".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(bypassed.is_none());
     }
 }

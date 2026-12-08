@@ -1423,27 +1423,22 @@ type DirectHttpClient = hyper_util::client::legacy::Client<
 
 type SingleIo = hyper_rustls::MaybeHttpsStream<hyper_util::rt::TokioIo<tokio::net::TcpStream>>;
 
-enum ProviderIo {
-    Single(Box<SingleIo>),
-    Nested(Box<hyper_rustls::MaybeHttpsStream<SingleIo>>),
-}
-
 struct ProviderStream {
-    io: ProviderIo,
+    io: Box<hyper_rustls::MaybeHttpsStream<SingleIo>>,
     proxied: bool,
 }
 
 impl ProviderStream {
     fn single(io: SingleIo, proxied: bool) -> Self {
         Self {
-            io: ProviderIo::Single(Box::new(io)),
+            io: Box::new(hyper_rustls::MaybeHttpsStream::Http(io)),
             proxied,
         }
     }
 
     fn nested(io: hyper_rustls::MaybeHttpsStream<SingleIo>) -> Self {
         Self {
-            io: ProviderIo::Nested(Box::new(io)),
+            io: Box::new(io),
             proxied: false,
         }
     }
@@ -1455,10 +1450,7 @@ impl hyper::rt::Read for ProviderStream {
         cx: &mut std::task::Context<'_>,
         buf: hyper::rt::ReadBufCursor<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        match &mut self.io {
-            ProviderIo::Single(io) => std::pin::Pin::new(&mut **io).poll_read(cx, buf),
-            ProviderIo::Nested(io) => std::pin::Pin::new(&mut **io).poll_read(cx, buf),
-        }
+        std::pin::Pin::new(&mut *self.io).poll_read(cx, buf)
     }
 }
 
@@ -1468,37 +1460,25 @@ impl hyper::rt::Write for ProviderStream {
         cx: &mut std::task::Context<'_>,
         buf: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
-        match &mut self.io {
-            ProviderIo::Single(io) => std::pin::Pin::new(&mut **io).poll_write(cx, buf),
-            ProviderIo::Nested(io) => std::pin::Pin::new(&mut **io).poll_write(cx, buf),
-        }
+        std::pin::Pin::new(&mut *self.io).poll_write(cx, buf)
     }
 
     fn poll_flush(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        match &mut self.io {
-            ProviderIo::Single(io) => std::pin::Pin::new(&mut **io).poll_flush(cx),
-            ProviderIo::Nested(io) => std::pin::Pin::new(&mut **io).poll_flush(cx),
-        }
+        std::pin::Pin::new(&mut *self.io).poll_flush(cx)
     }
 
     fn poll_shutdown(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        match &mut self.io {
-            ProviderIo::Single(io) => std::pin::Pin::new(&mut **io).poll_shutdown(cx),
-            ProviderIo::Nested(io) => std::pin::Pin::new(&mut **io).poll_shutdown(cx),
-        }
+        std::pin::Pin::new(&mut *self.io).poll_shutdown(cx)
     }
 
     fn is_write_vectored(&self) -> bool {
-        match &self.io {
-            ProviderIo::Single(io) => io.is_write_vectored(),
-            ProviderIo::Nested(io) => io.is_write_vectored(),
-        }
+        self.io.is_write_vectored()
     }
 
     fn poll_write_vectored(
@@ -1506,19 +1486,13 @@ impl hyper::rt::Write for ProviderStream {
         cx: &mut std::task::Context<'_>,
         bufs: &[std::io::IoSlice<'_>],
     ) -> std::task::Poll<std::io::Result<usize>> {
-        match &mut self.io {
-            ProviderIo::Single(io) => std::pin::Pin::new(&mut **io).poll_write_vectored(cx, bufs),
-            ProviderIo::Nested(io) => std::pin::Pin::new(&mut **io).poll_write_vectored(cx, bufs),
-        }
+        std::pin::Pin::new(&mut *self.io).poll_write_vectored(cx, bufs)
     }
 }
 
 impl hyper_util::client::legacy::connect::Connection for ProviderStream {
     fn connected(&self) -> hyper_util::client::legacy::connect::Connected {
-        let info = match &self.io {
-            ProviderIo::Single(io) => io.connected(),
-            ProviderIo::Nested(io) => io.connected(),
-        };
+        let info = self.io.connected();
         if self.proxied { info.proxy(true) } else { info }
     }
 }
@@ -1600,7 +1574,7 @@ impl tower::Service<http::Uri> for ProxyConnector {
                 None => return Err("missing scheme".into()),
             };
 
-            match crate::k8s::proxy::resolve_env(&dst) {
+            match crate::k8s::proxy::resolve_env(&dst)? {
                 None => {
                     let connector = hyper_rustls::HttpsConnectorBuilder::new()
                         .with_tls_config(tls)
@@ -1749,8 +1723,9 @@ async fn send_direct_request(
         );
     }
     let client = direct_client()?;
+    let proxy = crate::k8s::proxy::resolve_env(req.uri()).map_err(|e| format!("{url}: {e}"))?;
     if req.uri().scheme() == Some(&http::uri::Scheme::HTTP)
-        && let Some(proxy) = crate::k8s::proxy::resolve_env(req.uri())
+        && let Some(proxy) = proxy
         && proxy
             .scheme_str()
             .is_some_and(|s| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https"))

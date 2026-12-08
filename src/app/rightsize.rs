@@ -36,7 +36,15 @@ impl App {
             return;
         }
 
-        let provider = self.metrics_provider.clone().unwrap_or_default();
+        let provider = match &self.metrics_backend {
+            MetricsBackendState::Configured(provider) => (**provider).clone(),
+            MetricsBackendState::Unconfigured => crate::providers::MetricsProvider::default(),
+            MetricsBackendState::Invalid(reason) => {
+                let reason = reason.clone();
+                self.flash_warn(&reason);
+                return;
+            }
+        };
         let client = self.cluster.client.clone();
         let tx = self.tx.clone();
         let genr = self.generation;
