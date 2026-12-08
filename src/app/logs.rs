@@ -1474,6 +1474,7 @@ impl App {
     pub(super) fn spawn_provider_logs(&mut self, request: crate::providers::LogRequest) {
         let provider = self.log_provider().cloned().unwrap_or_default();
         let client = self.cluster.client.clone();
+        let bearer_auth = self.cluster.bearer_auth();
         let tx = self.tx.clone();
         let genr = self.log_gen;
         let flag = self.log_flag.clone();
@@ -1503,7 +1504,7 @@ impl App {
             }
 
             if provider.needs_field_detection() {
-                match provider.detect_fields().await {
+                match provider.detect_fields(&bearer_auth).await {
                     Ok(Some(p)) => {
                         if p.field_names() != provider.field_names() {
                             info.push(format!(
@@ -1536,7 +1537,7 @@ impl App {
             if !info.is_empty() && !send_log_batch(&tx, genr, &mut info).await {
                 return;
             }
-            provider_log_task(provider, request, client, tx, genr, flag).await;
+            provider_log_task(provider, bearer_auth, request, client, tx, genr, flag).await;
         });
         self.log_tasks.push(handle);
     }
@@ -1677,6 +1678,7 @@ impl App {
 
 async fn provider_log_task(
     provider: crate::providers::LogProvider,
+    bearer_auth: crate::legacy_tls::KubeBearerAuth,
     request: crate::providers::LogRequest,
     client: Client,
     tx: Sender<Msg>,
@@ -1733,7 +1735,7 @@ async fn provider_log_task(
     }
 
     let mut backfill_max: i128 = i128::MIN;
-    match provider.query(&scope).await {
+    match provider.query(&scope, &bearer_auth).await {
         Ok(entries) => {
             let mut lines: Vec<String> = Vec::new();
             for e in &entries {
@@ -1761,7 +1763,10 @@ async fn provider_log_task(
     }
 
     let backfill_since = (backfill_max != i128::MIN).then_some(backfill_max);
-    let mut tail = match provider.tail_from(&scope, backfill_since, true).await {
+    let mut tail = match provider
+        .tail_from(&scope, backfill_since, true, &bearer_auth)
+        .await
+    {
         Ok(t) => t,
         Err(e) => {
             let mut lines = vec![format!("[error] live tail unavailable: {e}")];

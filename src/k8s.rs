@@ -44,6 +44,7 @@ pub(crate) async fn build_client(
 pub struct ExecClient {
     pub client: Client,
     leaf_cert_der: Option<Vec<u8>>,
+    pub(crate) bearer_auth: crate::legacy_tls::KubeBearerAuth,
 }
 
 #[cfg(test)]
@@ -52,6 +53,9 @@ impl ExecClient {
         Self {
             client,
             leaf_cert_der: Some(certificate.to_vec()),
+            bearer_auth: crate::legacy_tls::KubeBearerAuth::unavailable(
+                crate::legacy_tls::BearerAuthUnavailable::ClientCertificate,
+            ),
         }
     }
 
@@ -59,6 +63,9 @@ impl ExecClient {
         Self {
             client,
             leaf_cert_der: None,
+            bearer_auth: crate::legacy_tls::KubeBearerAuth::unavailable(
+                crate::legacy_tls::BearerAuthUnavailable::None,
+            ),
         }
     }
 
@@ -81,7 +88,7 @@ pub(crate) async fn build_exec_client(
         exec.interactive_mode = Some(kube::config::ExecInteractiveMode::Never);
         command = exec_command_line(exec);
     }
-    let (builder, leaf_cert_der) = crate::legacy_tls::client_builder_with_certificate(
+    let (builder, leaf_cert_der, bearer_auth) = crate::legacy_tls::client_builder_with_certificate(
         config,
         allow_v1_client_cert,
         no_tls_resumption,
@@ -123,6 +130,7 @@ pub(crate) async fn build_exec_client(
     Ok(ExecClient {
         client,
         leaf_cert_der,
+        bearer_auth,
     })
 }
 
@@ -237,6 +245,17 @@ fn exec_auth_failure(
     None
 }
 
+pub(crate) fn format_exec_auth_error(
+    error: &(dyn std::error::Error + 'static),
+    command: &str,
+) -> String {
+    match exec_auth_failure(error, command) {
+        Some(ExecAuthFailure::NeedsInput(needs)) => needs.to_string(),
+        Some(ExecAuthFailure::Message(message)) => message,
+        None => error.to_string(),
+    }
+}
+
 // The plugin that needs terminal input somewhere in `error`'s source chain.
 // Also looks inside `io::Error`s, whose `source` skips the error they wrap.
 pub fn exec_needs_input<'a>(
@@ -269,7 +288,7 @@ fn is_shell_identifier(name: &str) -> bool {
         && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-fn exec_command_line(exec: &kube::config::ExecConfig) -> String {
+pub(crate) fn exec_command_line(exec: &kube::config::ExecConfig) -> String {
     let mut words = format_exec_env(exec.env.as_deref().unwrap_or_default());
     words.extend(
         exec.command
@@ -775,6 +794,7 @@ pub struct Cluster {
     pub discovery_fallback: Option<String>,
     credential_source: Option<Config>,
     exec_certificate: Option<Vec<u8>>,
+    bearer_auth: crate::legacy_tls::KubeBearerAuth,
 }
 
 const STREAMING_UNKNOWN: u8 = 0;
@@ -944,6 +964,7 @@ impl Cluster {
         let ExecClient {
             client,
             leaf_cert_der: exec_certificate,
+            bearer_auth,
         } = build_exec_client(config, allow_v1_client_cert, no_tls_resumption)
             .await
             .context("building kube client")?;
@@ -972,6 +993,7 @@ impl Cluster {
             discovery_fallback: None,
             credential_source,
             exec_certificate,
+            bearer_auth,
         };
         let version = tokio::time::timeout(VERSION_TIMEOUT, version_client.apiserver_version());
         let (discovery, version) = tokio::join!(cluster.discover(), version);
@@ -1051,6 +1073,9 @@ impl Cluster {
             discovery_fallback: None,
             credential_source: None,
             exec_certificate: None,
+            bearer_auth: crate::legacy_tls::KubeBearerAuth::unavailable(
+                crate::legacy_tls::BearerAuthUnavailable::Disconnected,
+            ),
         }
     }
 
@@ -1080,6 +1105,11 @@ impl Cluster {
     pub fn install_exec_client(&mut self, renewed: ExecClient) {
         self.client = renewed.client;
         self.exec_certificate = renewed.leaf_cert_der;
+        self.bearer_auth = renewed.bearer_auth;
+    }
+
+    pub(crate) fn bearer_auth(&self) -> crate::legacy_tls::KubeBearerAuth {
+        self.bearer_auth.clone()
     }
 
     pub fn kubectl_context(&self) -> Option<&str> {
@@ -2110,6 +2140,11 @@ impl Cluster {
         self.exec_certificate = Some(certificate.to_vec());
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_bearer_auth(&mut self, auth: crate::legacy_tls::KubeBearerAuth) {
+        self.bearer_auth = auth;
+    }
+
     pub fn fake() -> Self {
         let config = Config::new("https://127.0.0.1:6443".parse().unwrap());
         let client = Client::try_from(config).expect("build test client");
@@ -2135,6 +2170,9 @@ impl Cluster {
             discovery_fallback: None,
             credential_source: None,
             exec_certificate: None,
+            bearer_auth: crate::legacy_tls::KubeBearerAuth::unavailable(
+                crate::legacy_tls::BearerAuthUnavailable::None,
+            ),
         };
         cluster.register_kind("", "Pod", "pods", true);
         cluster.register_kind("apps", "Deployment", "deployments", true);

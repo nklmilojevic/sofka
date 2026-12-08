@@ -433,3 +433,273 @@ resource = "nodes"
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[tokio::test]
+async fn provider_auth_config_layering_and_invalid_metrics_do_not_fallback() {
+    let _theme = crate::theme::test_guard();
+    let dir =
+        std::env::temp_dir().join(format!("sofka-provider-auth-layer-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    write_config(
+        &dir,
+        r#"
+[providers.logs]
+type = "loki"
+url = "https://loki.prod.example"
+auth = "kubeconfig"
+
+[providers.metrics]
+type = "prometheus"
+url = "https://thanos.prod.example"
+auth = "kubeconfig"
+"#,
+    );
+    write_config(
+        &dir.join("clusters/dev/local"),
+        r#"
+[providers.logs]
+url = "http://localhost:3100"
+auth = "none"
+
+[providers.metrics]
+url = "http://localhost:9090"
+auth = "none"
+"#,
+    );
+    write_config(
+        &dir.join("clusters/bad/broken"),
+        r#"
+[providers.logs]
+url = "http://insecure-loki.local"
+
+[providers.metrics]
+url = "http://insecure-prom.local"
+"#,
+    );
+
+    let (mut app, _rx) = test_app();
+    app.config = crate::config::ConfigLoader::from_dir(Some(dir.clone()));
+    palette(&mut app, "reload");
+    assert!(app.config_warnings.is_empty(), "{:?}", app.config_warnings);
+    assert_eq!(
+        app.log_provider().unwrap().location(),
+        "https://loki.prod.example"
+    );
+    assert_eq!(
+        app.metrics_provider().unwrap().location(),
+        "https://thanos.prod.example"
+    );
+
+    palette(&mut app, "ctx local");
+    let mut local = Cluster::fake_with_context("local");
+    local.cluster_name = "dev".into();
+    app.handle_msg(Msg::ContextSwitched {
+        generation: app.generation,
+        name: "local".into(),
+        result: Ok(Box::new(local)),
+    });
+    assert!(app.config_warnings.is_empty(), "{:?}", app.config_warnings);
+    assert_eq!(
+        app.log_provider().unwrap().location(),
+        "http://localhost:3100"
+    );
+    assert_eq!(
+        app.metrics_provider().unwrap().location(),
+        "http://localhost:9090"
+    );
+
+    palette(&mut app, "ctx broken");
+    let mut broken = Cluster::fake_with_context("broken");
+    broken.cluster_name = "bad".into();
+    app.handle_msg(Msg::ContextSwitched {
+        generation: app.generation,
+        name: "broken".into(),
+        result: Ok(Box::new(broken)),
+    });
+    assert!(matches!(app.log_backend, LogBackendState::Invalid));
+    assert!(matches!(app.metrics_backend, MetricsBackendState::Invalid));
+    let joined = app.config_warnings.join("\n");
+    assert!(
+        joined.contains("providers.logs: auth = \"kubeconfig\" requires an https:// url"),
+        "{joined}"
+    );
+    assert!(
+        joined.contains("providers.metrics: auth = \"kubeconfig\" requires an https:// url"),
+        "{joined}"
+    );
+
+    palette(&mut app, "pods");
+    apply(
+        &mut app,
+        json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": "web-0", "namespace": "default"},
+            "spec": {"containers": [{"name": "app"}]}
+        }),
+    );
+    app.table_state.select(Some(0));
+
+    app.handle_key(press(KeyCode::Char('L'))).unwrap();
+    assert_eq!(app.mode, Mode::Table);
+    assert!(app.flash_err);
+    assert!(
+        app.flash.contains("[providers.logs] is invalid"),
+        "{}",
+        app.flash
+    );
+
+    palette(&mut app, "rightsize");
+    assert_eq!(app.mode, Mode::Table);
+    assert!(app.flash_err);
+    assert!(
+        app.flash.contains("[providers.metrics] is invalid"),
+        "{}",
+        app.flash
+    );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn provider_kubeconfig_auth_fails_closed_via_handle_key_and_follows_context_switch() {
+    let _theme = crate::theme::test_guard();
+    let dir = std::env::temp_dir().join(format!("sofka-provider-auth-fail-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    write_config(
+        &dir,
+        r#"
+[providers.logs]
+type = "loki"
+url = "https://loki.example.test"
+auth = "kubeconfig"
+
+[providers.metrics]
+type = "prometheus"
+url = "https://thanos.example.test"
+auth = "kubeconfig"
+"#,
+    );
+
+    let (mut app, mut rx) = test_app();
+    app.config = crate::config::ConfigLoader::from_dir(Some(dir.clone()));
+    app.cluster
+        .set_bearer_auth(crate::legacy_tls::KubeBearerAuth::unavailable(
+            crate::legacy_tls::BearerAuthUnavailable::ClientCertificate,
+        ));
+    palette(&mut app, "reload");
+    assert!(app.config_warnings.is_empty(), "{:?}", app.config_warnings);
+
+    palette(&mut app, "pods");
+    apply(
+        &mut app,
+        json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": "api-0", "namespace": "default"},
+            "spec": {"containers": [{"name": "app"}]}
+        }),
+    );
+    app.table_state.select(Some(0));
+
+    app.handle_key(press(KeyCode::Char('L'))).unwrap();
+    assert_eq!(app.mode, Mode::Logs);
+    let mut saw_cert_err = false;
+    for _ in 0..8 {
+        let msg = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("log provider error message")
+            .unwrap();
+        app.handle_msg(msg);
+        if app
+            .logs
+            .view
+            .lines
+            .iter()
+            .any(|line| line.contains("[error]") && line.contains("client certificate"))
+        {
+            saw_cert_err = true;
+            break;
+        }
+    }
+    assert!(
+        saw_cert_err,
+        "expected fail-closed client certificate error in logs: {:?}",
+        app.logs.view.lines
+    );
+
+    app.handle_key(press(KeyCode::Esc)).unwrap();
+    assert_eq!(app.mode, Mode::Table);
+
+    palette(&mut app, "rightsize");
+    let mut saw_metrics_err = false;
+    for _ in 0..8 {
+        let msg = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("rightsize detail message")
+            .unwrap();
+        app.handle_msg(msg);
+        if app.mode == Mode::Detail {
+            let doc = app
+                .detail
+                .lines
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(doc.contains("client certificate"), "{doc}");
+            saw_metrics_err = true;
+            break;
+        }
+    }
+    assert!(saw_metrics_err, "expected right-size fail-closed detail");
+
+    app.handle_key(press(KeyCode::Esc)).unwrap();
+    palette(&mut app, "ctx basic-ctx");
+    let mut basic = Cluster::fake_with_context("basic-ctx");
+    basic.set_bearer_auth(crate::legacy_tls::KubeBearerAuth::unavailable(
+        crate::legacy_tls::BearerAuthUnavailable::BasicAuth,
+    ));
+    app.handle_msg(Msg::ContextSwitched {
+        generation: app.generation,
+        name: "basic-ctx".into(),
+        result: Ok(Box::new(basic)),
+    });
+
+    palette(&mut app, "pods");
+    apply(
+        &mut app,
+        json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": "api-1", "namespace": "default"},
+            "spec": {"containers": [{"name": "app"}]}
+        }),
+    );
+    app.table_state.select(Some(0));
+
+    app.handle_key(press(KeyCode::Char('L'))).unwrap();
+    assert_eq!(app.mode, Mode::Logs);
+    let mut saw_basic_err = false;
+    for _ in 0..8 {
+        let msg = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("basic-auth error message")
+            .unwrap();
+        app.handle_msg(msg);
+        if app
+            .logs
+            .view
+            .lines
+            .iter()
+            .any(|line| line.contains("[error]") && line.contains("basic auth"))
+        {
+            saw_basic_err = true;
+            break;
+        }
+    }
+    assert!(
+        saw_basic_err,
+        "expected new context's basic-auth fail-closed error: {:?}",
+        app.logs.view.lines
+    );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}

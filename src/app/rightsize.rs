@@ -36,8 +36,13 @@ impl App {
             return;
         }
 
-        let provider = self.metrics_provider.clone().unwrap_or_default();
+        if matches!(self.metrics_backend, MetricsBackendState::Invalid) {
+            self.flash_warn("[providers.metrics] is invalid, see :config");
+            return;
+        }
+        let provider = self.metrics_provider().cloned().unwrap_or_default();
         let client = self.cluster.client.clone();
+        let bearer_auth = self.cluster.bearer_auth();
         let tx = self.tx.clone();
         let genr = self.generation;
         let kind_name = self
@@ -69,13 +74,11 @@ impl App {
                 provider
             };
 
-            let window = provider.window.clone();
-            let step = provider.step.clone();
-            let headroom = provider.headroom;
-
-            let results = futures_util::future::join_all(containers.iter().map(|c| {
-                gather_container(&provider, &ns, &pod_matcher, c, &window, &step, headroom)
-            }))
+            let results = futures_util::future::join_all(
+                containers
+                    .iter()
+                    .map(|c| gather_container(&provider, &bearer_auth, &ns, &pod_matcher, c)),
+            )
             .await;
             let mut recs = Vec::new();
             let mut errors = Vec::new();
@@ -86,8 +89,8 @@ impl App {
 
             let lines = render_report(
                 &provider.location(),
-                &window,
-                headroom,
+                &provider.window,
+                provider.headroom,
                 &recs,
                 &errors,
                 target,
@@ -109,13 +112,14 @@ impl App {
 
 async fn gather_container(
     provider: &crate::providers::MetricsProvider,
+    bearer_auth: &crate::legacy_tls::KubeBearerAuth,
     ns: &str,
     pod_matcher: &str,
     spec: &ContainerSpec,
-    window: &str,
-    step: &str,
-    headroom: u32,
 ) -> (ContainerRec, Vec<String>) {
+    let window = &provider.window;
+    let step = &provider.step;
+    let headroom = provider.headroom;
     let sel = format!(
         "namespace={},pod=~{},container={}",
         json!(ns),
@@ -132,7 +136,7 @@ async fn gather_container(
             "max(quantile_over_time({q}, container_memory_working_set_bytes{{{sel}}}[{window}]))"
         )
     };
-    let q = |promql: String| async move { provider.query(&promql).await };
+    let q = |promql: String| async move { provider.query(&promql, bearer_auth).await };
 
     let (c50, c95, c99, m50, m95, m99, oom, throttle) = tokio::join!(
         q(cpu_q("0.5")),
