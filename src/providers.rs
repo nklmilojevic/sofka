@@ -4585,10 +4585,22 @@ mod tests {
             while !buf.ends_with(b"\r\n\r\n") {
                 buf.push(stream.read_u8().await.unwrap());
             }
+            let content_len = String::from_utf8_lossy(&buf)
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            let mut body = vec![0u8; content_len];
+            stream.read_exact(&mut body).await.unwrap();
             let resp = format!(
                 "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             );
             stream.write_all(resp.as_bytes()).await.unwrap();
+            let _ = stream.shutdown().await;
         });
 
         let mcfg: crate::config::MetricsProviderConfig = toml::from_str(&format!(
