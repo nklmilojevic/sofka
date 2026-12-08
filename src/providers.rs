@@ -207,17 +207,12 @@ pub fn compile(cfg: Option<&LogProviderConfig>) -> (Option<LogProvider>, Vec<Str
         }
     };
 
-    let url = cfg.url.trim().trim_end_matches('/').to_string();
-    let transport = if url.is_empty() {
-        Transport::Auto
-    } else if url.starts_with("http://") || url.starts_with("https://") {
-        Transport::Direct { url }
-    } else {
-        warnings.push(format!(
-            "providers.logs: url {:?} must start with http:// or https:// (or be omitted for autodiscovery)",
-            cfg.url
-        ));
-        return (None, warnings);
+    let transport = match parse_direct_transport("providers.logs", &cfg.url) {
+        Ok(transport) => transport,
+        Err(warning) => {
+            warnings.push(warning);
+            return (None, warnings);
+        }
     };
 
     let lookback_label = cfg
@@ -1712,10 +1707,47 @@ fn direct_client() -> Result<DirectHttpClient, String> {
         .clone()
 }
 
+fn parse_direct_transport(section: &str, raw: &str) -> Result<Transport, String> {
+    let url = raw.trim().trim_end_matches('/').to_string();
+    if url.is_empty() {
+        return Ok(Transport::Auto);
+    }
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err(format!(
+            "{section}: url must start with http:// or https:// (or be omitted for autodiscovery)"
+        ));
+    }
+    let uri = url
+        .parse::<http::Uri>()
+        .map_err(|_| format!("{section}: url is not a valid HTTP/HTTPS URL"))?;
+    let Some(authority) = uri.authority() else {
+        return Err(format!("{section}: url is missing a host"));
+    };
+    if authority.as_str().contains('@') {
+        return Err(format!(
+            "{section}: url must not contain credentials (userinfo); configure [{section}.headers] instead"
+        ));
+    }
+    if uri.host().is_none_or(str::is_empty) {
+        return Err(format!("{section}: url is missing a host"));
+    }
+    Ok(Transport::Direct { url })
+}
+
 async fn send_direct_request(
     mut req: hyper::Request<Full<Bytes>>,
     url: &str,
 ) -> Result<hyper::Response<hyper::body::Incoming>, String> {
+    if req
+        .uri()
+        .authority()
+        .is_some_and(|authority| authority.as_str().contains('@'))
+    {
+        return Err(
+            "provider URL must not contain credentials (userinfo); configure provider headers instead"
+                .into(),
+        );
+    }
     let client = direct_client()?;
     if req.uri().scheme() == Some(&http::uri::Scheme::HTTP)
         && let Some(proxy) = crate::k8s::proxy::resolve_env(req.uri())
@@ -2452,17 +2484,12 @@ pub fn compile_metrics(
         }
     }
 
-    let url = cfg.url.trim().trim_end_matches('/').to_string();
-    let transport = if url.is_empty() {
-        Transport::Auto
-    } else if url.starts_with("http://") || url.starts_with("https://") {
-        Transport::Direct { url }
-    } else {
-        warnings.push(format!(
-            "providers.metrics: url {:?} must start with http:// or https:// (or be omitted for autodiscovery)",
-            cfg.url
-        ));
-        return (None, warnings);
+    let transport = match parse_direct_transport("providers.metrics", &cfg.url) {
+        Ok(transport) => transport,
+        Err(warning) => {
+            warnings.push(warning);
+            return (None, warnings);
+        }
     };
 
     let window = cfg
@@ -4245,5 +4272,73 @@ mod tests {
             .unwrap()
             .expect("tail closed immediately");
         assert!(!entry.msg.is_empty());
+    }
+
+    #[test]
+    fn explicit_provider_urls_reject_userinfo_without_echoing_credentials() {
+        for raw_url in [
+            "http://alice:supersecret@loki.example.com",
+            "https://token123@loki.example.com:3100",
+            "http://:secret@loki.example.com",
+            "http://alice:pa%40ss@loki.example.com/prefix",
+        ] {
+            let (log_provider, log_warnings) =
+                compile(Some(&cfg(&format!("type = \"loki\"\nurl = \"{raw_url}\""))));
+            assert!(log_provider.is_none(), "{raw_url}");
+            assert_eq!(log_warnings.len(), 1, "{raw_url}: {log_warnings:?}");
+            assert!(
+                log_warnings[0].contains("[providers.logs.headers]"),
+                "{log_warnings:?}"
+            );
+            for leaked in ["alice", "supersecret", "token123", "secret", "pa%40ss"] {
+                assert!(
+                    !log_warnings[0].contains(leaked),
+                    "warning leaked {leaked:?}: {log_warnings:?}"
+                );
+            }
+
+            let mcfg: crate::config::MetricsProviderConfig =
+                toml::from_str(&format!("type = \"prometheus\"\nurl = \"{raw_url}\"")).unwrap();
+            let (metrics_provider, metrics_warnings) = compile_metrics(Some(&mcfg));
+            assert!(metrics_provider.is_none(), "{raw_url}");
+            assert_eq!(metrics_warnings.len(), 1, "{raw_url}: {metrics_warnings:?}");
+            assert!(
+                metrics_warnings[0].contains("[providers.metrics.headers]"),
+                "{metrics_warnings:?}"
+            );
+            for leaked in ["alice", "supersecret", "token123", "secret", "pa%40ss"] {
+                assert!(
+                    !metrics_warnings[0].contains(leaked),
+                    "warning leaked {leaked:?}: {metrics_warnings:?}"
+                );
+            }
+        }
+
+        let (at_in_path, warnings) = compile(Some(&cfg(
+            "type = \"loki\"\nurl = \"https://loki.example.com/tenant@1\"",
+        )));
+        assert!(at_in_path.is_some());
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        let (ipv6, warnings) = compile(Some(&cfg("type = \"loki\"\nurl = \"http://[::1]:3100\"")));
+        assert!(ipv6.is_some());
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[tokio::test]
+    async fn send_direct_request_rejects_userinfo_without_echoing_url() {
+        let req =
+            hyper::Request::get("http://alice:supersecret@loki.example.invalid/loki/api/v1/labels")
+                .body(Full::new(Bytes::new()))
+                .unwrap();
+        let err = send_direct_request(
+            req,
+            "http://alice:supersecret@loki.example.invalid/loki/api/v1/labels",
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("credentials (userinfo)"), "{err}");
+        assert!(!err.contains("alice"), "{err}");
+        assert!(!err.contains("supersecret"), "{err}");
     }
 }

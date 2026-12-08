@@ -875,7 +875,8 @@ fn explicit_provider_urls_honor_https_and_socks5_proxies_and_reject_unsupported(
                 "https-proxy-https-target"
                 | "https-proxy-http-target"
                 | "socks5-https-target"
-                | "socks5-http-default-port" => {
+                | "socks5-http-default-port"
+                | "socks5-ipv6-literal" => {
                     let val = query_prom(url).await.expect("proxied query should succeed");
                     assert_eq!(val, Some(42.0));
                 }
@@ -1053,13 +1054,13 @@ fn explicit_provider_urls_honor_https_and_socks5_proxies_and_reject_unsupported(
             "socks5h://alice:secret@{}",
             socks_listener.local_addr().unwrap()
         );
-        let socks_ports = Arc::new(std::sync::Mutex::new(Vec::<u16>::new()));
-        let recorded_ports = socks_ports.clone();
+        let socks_targets = Arc::new(std::sync::Mutex::new(Vec::<(u8, Vec<u8>, u16)>::new()));
+        let recorded_targets = socks_targets.clone();
         let socks_proxy = tokio::spawn(async move {
             let mut connections = tokio::task::JoinSet::new();
             loop {
                 let (mut stream, _) = socks_listener.accept().await.unwrap();
-                let recorded_ports = recorded_ports.clone();
+                let recorded_targets = recorded_targets.clone();
                 connections.spawn(async move {
                     assert_eq!(stream.read_u8().await.unwrap(), 5);
                     let nmethods = stream.read_u8().await.unwrap() as usize;
@@ -1082,7 +1083,8 @@ fn explicit_provider_urls_honor_https_and_socks5_proxies_and_reject_unsupported(
                     let mut header = [0u8; 4];
                     stream.read_exact(&mut header).await.unwrap();
                     assert_eq!(&header[..3], &[5, 1, 0]);
-                    let addr_len = match header[3] {
+                    let atyp = header[3];
+                    let addr_len = match atyp {
                         1 => 4,
                         3 => stream.read_u8().await.unwrap() as usize,
                         4 => 16,
@@ -1093,7 +1095,10 @@ fn explicit_provider_urls_honor_https_and_socks5_proxies_and_reject_unsupported(
                     let mut port_buf = [0u8; 2];
                     stream.read_exact(&mut port_buf).await.unwrap();
                     let target_port = u16::from_be_bytes(port_buf);
-                    recorded_ports.lock().unwrap().push(target_port);
+                    recorded_targets
+                        .lock()
+                        .unwrap()
+                        .push((atyp, addr_buf, target_port));
                     stream
                         .write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0])
                         .await
@@ -1195,6 +1200,12 @@ fn explicit_provider_urls_honor_https_and_socks5_proxies_and_reject_unsupported(
                 vec![("ALL_PROXY", socks_url.as_str())],
             ),
             (
+                "socks5-ipv6-literal",
+                "http://[::1]",
+                None,
+                vec![("ALL_PROXY", socks_url.as_str())],
+            ),
+            (
                 "mixed-cached-client",
                 tls_backend_url.as_str(),
                 Some(direct_http_url.as_str()),
@@ -1237,8 +1248,15 @@ fn explicit_provider_urls_honor_https_and_socks5_proxies_and_reject_unsupported(
             }
         }
 
-        let ports = socks_ports.lock().unwrap().clone();
-        assert_eq!(ports, vec![tls_backend_addr.port(), 80]);
+        let targets = socks_targets.lock().unwrap().clone();
+        assert_eq!(
+            targets,
+            vec![
+                (3, b"localhost".to_vec(), tls_backend_addr.port()),
+                (3, b"provider.example.invalid".to_vec(), 80),
+                (4, std::net::Ipv6Addr::LOCALHOST.octets().to_vec(), 80),
+            ]
+        );
 
         https_proxy.abort();
         socks_proxy.abort();
