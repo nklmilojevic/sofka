@@ -433,3 +433,483 @@ resource = "nodes"
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[tokio::test]
+async fn provider_auth_config_layering_and_invalid_metrics_do_not_fallback() {
+    let _theme = crate::theme::test_guard();
+    let dir =
+        std::env::temp_dir().join(format!("sofka-provider-auth-layer-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    write_config(
+        &dir,
+        r#"
+[providers.logs]
+type = "loki"
+url = "https://loki.prod.example"
+auth = "kubeconfig"
+
+[providers.metrics]
+type = "prometheus"
+url = "https://thanos.prod.example"
+auth = "kubeconfig"
+"#,
+    );
+    write_config(
+        &dir.join("clusters/dev/local"),
+        r#"
+[providers.logs]
+url = "http://localhost:3100"
+auth = "none"
+
+[providers.metrics]
+url = "http://localhost:9090"
+auth = "none"
+"#,
+    );
+    write_config(
+        &dir.join("clusters/bad/broken"),
+        r#"
+[providers.logs]
+url = "http://insecure-loki.local"
+
+[providers.metrics]
+url = "http://insecure-prom.local"
+"#,
+    );
+
+    let (mut app, _rx) = test_app();
+    app.config = crate::config::ConfigLoader::from_dir(Some(dir.clone()));
+    palette(&mut app, "reload");
+    assert!(app.config_warnings.is_empty(), "{:?}", app.config_warnings);
+    assert_eq!(
+        app.log_provider().unwrap().location(),
+        "https://loki.prod.example"
+    );
+    assert_eq!(
+        app.metrics_provider().unwrap().location(),
+        "https://thanos.prod.example"
+    );
+
+    palette(&mut app, "ctx local");
+    let mut local = Cluster::fake_with_context("local");
+    local.cluster_name = "dev".into();
+    app.handle_msg(Msg::ContextSwitched {
+        generation: app.generation,
+        name: "local".into(),
+        result: Ok(Box::new(local)),
+    });
+    assert!(app.config_warnings.is_empty(), "{:?}", app.config_warnings);
+    assert_eq!(
+        app.log_provider().unwrap().location(),
+        "http://localhost:3100"
+    );
+    assert_eq!(
+        app.metrics_provider().unwrap().location(),
+        "http://localhost:9090"
+    );
+
+    palette(&mut app, "ctx broken");
+    let mut broken = Cluster::fake_with_context("broken");
+    broken.cluster_name = "bad".into();
+    app.handle_msg(Msg::ContextSwitched {
+        generation: app.generation,
+        name: "broken".into(),
+        result: Ok(Box::new(broken)),
+    });
+    assert!(matches!(app.log_backend, LogBackendState::Invalid));
+    assert!(matches!(app.metrics_backend, MetricsBackendState::Invalid));
+    let joined = app.config_warnings.join("\n");
+    assert!(
+        joined.contains("providers.logs: auth = \"kubeconfig\" requires an https:// url"),
+        "{joined}"
+    );
+    assert!(
+        joined.contains("providers.metrics: auth = \"kubeconfig\" requires an https:// url"),
+        "{joined}"
+    );
+
+    palette(&mut app, "pods");
+    apply(
+        &mut app,
+        json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": "web-0", "namespace": "default"},
+            "spec": {"containers": [{"name": "app"}]}
+        }),
+    );
+    app.table_state.select(Some(0));
+
+    app.handle_key(press(KeyCode::Char('L'))).unwrap();
+    assert_eq!(app.mode, Mode::Table);
+    assert!(app.flash_err);
+    assert!(
+        app.flash.contains("[providers.logs] is invalid"),
+        "{}",
+        app.flash
+    );
+
+    palette(&mut app, "rightsize");
+    assert_eq!(app.mode, Mode::Table);
+    assert!(app.flash_err);
+    assert!(
+        app.flash.contains("[providers.metrics] is invalid"),
+        "{}",
+        app.flash
+    );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+async fn recv_until<F>(
+    app: &mut App,
+    rx: &mut mpsc::Receiver<Msg>,
+    timeout: Duration,
+    mut predicate: F,
+) where
+    F: FnMut(&App) -> bool,
+{
+    tokio::time::timeout(timeout, async {
+        while !predicate(app) {
+            let msg = rx.recv().await.expect("channel open");
+            app.handle_msg(msg);
+        }
+    })
+    .await
+    .expect("timed out waiting for expected UI state");
+}
+
+#[tokio::test]
+async fn provider_kubeconfig_auth_fails_closed_via_handle_key_and_follows_context_switch() {
+    let _theme = crate::theme::test_guard();
+    let dir = std::env::temp_dir().join(format!("sofka-provider-auth-fail-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    write_config(
+        &dir,
+        r#"
+[providers.logs]
+type = "loki"
+url = "https://loki.example.test"
+auth = "kubeconfig"
+
+[providers.metrics]
+type = "prometheus"
+url = "https://thanos.example.test"
+auth = "kubeconfig"
+"#,
+    );
+
+    let (mut app, mut rx) = test_app();
+    app.config = crate::config::ConfigLoader::from_dir(Some(dir.clone()));
+    app.cluster
+        .set_bearer_auth(crate::legacy_tls::KubeBearerAuth::unavailable(
+            crate::legacy_tls::BearerAuthUnavailable::ClientCertificate,
+        ));
+    palette(&mut app, "reload");
+    assert!(app.config_warnings.is_empty(), "{:?}", app.config_warnings);
+
+    palette(&mut app, "pods");
+    apply(
+        &mut app,
+        json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": "api-0", "namespace": "default"},
+            "spec": {"containers": [{"name": "app"}]}
+        }),
+    );
+    app.table_state.select(Some(0));
+
+    app.handle_key(press(KeyCode::Char('L'))).unwrap();
+    assert_eq!(app.mode, Mode::Logs);
+    recv_until(&mut app, &mut rx, Duration::from_secs(2), |app| {
+        app.logs
+            .view
+            .lines
+            .iter()
+            .any(|line| line.contains("[error]") && line.contains("client certificate"))
+    })
+    .await;
+    assert!(
+        !app.logs
+            .view
+            .lines
+            .iter()
+            .any(|line| line.contains("field detection failed")),
+        "auth error during field detection must stop log startup: {:?}",
+        app.logs.view.lines
+    );
+
+    app.handle_key(press(KeyCode::Esc)).unwrap();
+    assert_eq!(app.mode, Mode::Table);
+
+    palette(&mut app, "rightsize");
+    recv_until(&mut app, &mut rx, Duration::from_secs(2), |app| {
+        app.mode == Mode::Detail
+    })
+    .await;
+    let doc = app
+        .detail
+        .lines
+        .iter()
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(doc.contains("client certificate"), "{doc}");
+
+    app.handle_key(press(KeyCode::Esc)).unwrap();
+    palette(&mut app, "ctx basic-ctx");
+    let mut basic = Cluster::fake_with_context("basic-ctx");
+    basic.set_bearer_auth(crate::legacy_tls::KubeBearerAuth::unavailable(
+        crate::legacy_tls::BearerAuthUnavailable::BasicAuth,
+    ));
+    app.handle_msg(Msg::ContextSwitched {
+        generation: app.generation,
+        name: "basic-ctx".into(),
+        result: Ok(Box::new(basic)),
+    });
+
+    palette(&mut app, "pods");
+    apply(
+        &mut app,
+        json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": "api-1", "namespace": "default"},
+            "spec": {"containers": [{"name": "app"}]}
+        }),
+    );
+    app.table_state.select(Some(0));
+
+    app.handle_key(press(KeyCode::Char('L'))).unwrap();
+    assert_eq!(app.mode, Mode::Logs);
+    recv_until(&mut app, &mut rx, Duration::from_secs(2), |app| {
+        app.logs
+            .view
+            .lines
+            .iter()
+            .any(|line| line.contains("[error]") && line.contains("basic auth"))
+    })
+    .await;
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failing_exec_refresh_runs_once_for_provider_logs_and_rightsize() {
+    use k8s_openapi::jiff::{SignedDuration, Timestamp};
+
+    let _theme = crate::theme::test_guard();
+    let dir = std::env::temp_dir().join(format!("sofka-provider-exec-once-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let count_path = dir.join("exec-count.txt");
+    let expired = (Timestamp::now() - SignedDuration::from_secs(10)).to_string();
+
+    let mut cfg = kube::Config::new("https://127.0.0.1:6443".parse().unwrap());
+    cfg.auth_info.exec = Some(
+        serde_json::from_value(json!({
+            "apiVersion": "client.authentication.k8s.io/v1",
+            "command": "sh",
+            "args": [
+                "-c",
+                "n=$(cat \"$COUNT_FILE\" 2>/dev/null || echo 0); n=$((n + 1)); printf '%s' \"$n\" > \"$COUNT_FILE\"; if [ \"$n\" = \"1\" ]; then printf '{\"apiVersion\":\"client.authentication.k8s.io/v1\",\"kind\":\"ExecCredential\",\"status\":{\"token\":\"initial\",\"expirationTimestamp\":\"%s\"}}' \"$EXP\"; else printf 'Enter MFA code: ' >&2; exit 1; fi"
+            ],
+            "interactiveMode": "Never",
+            "env": [
+                {"name": "COUNT_FILE", "value": count_path.to_string_lossy()},
+                {"name": "EXP", "value": expired}
+            ]
+        }))
+        .unwrap(),
+    );
+    let built = crate::k8s::build_exec_client(cfg, false, false)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&count_path).unwrap(), "1");
+
+    write_config(
+        &dir,
+        r#"
+[providers.logs]
+type = "loki"
+url = "https://loki.example.test"
+auth = "kubeconfig"
+
+[providers.metrics]
+type = "prometheus"
+url = "https://thanos.example.test"
+auth = "kubeconfig"
+"#,
+    );
+
+    let (mut app, mut rx) = test_app();
+    app.config = crate::config::ConfigLoader::from_dir(Some(dir.clone()));
+    app.cluster.set_bearer_auth(built.bearer_auth);
+    palette(&mut app, "reload");
+    assert!(app.config_warnings.is_empty(), "{:?}", app.config_warnings);
+
+    palette(&mut app, "pods");
+    apply(
+        &mut app,
+        json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": "api-0", "namespace": "default"},
+            "spec": {"containers": [{"name": "app"}, {"name": "sidecar"}]}
+        }),
+    );
+    app.table_state.select(Some(0));
+
+    app.handle_key(press(KeyCode::Char('L'))).unwrap();
+    assert_eq!(app.mode, Mode::Logs);
+    recv_until(&mut app, &mut rx, Duration::from_secs(2), |app| {
+        app.logs
+            .view
+            .lines
+            .iter()
+            .any(|line| line.contains("[error]") && line.contains("MFA code required"))
+    })
+    .await;
+    assert!(
+        !app.logs
+            .view
+            .lines
+            .iter()
+            .any(|line| line.contains("field detection failed")),
+        "{:?}",
+        app.logs.view.lines
+    );
+    assert_eq!(std::fs::read_to_string(&count_path).unwrap(), "2");
+
+    app.handle_key(press(KeyCode::Esc)).unwrap();
+    assert_eq!(app.mode, Mode::Table);
+
+    write_config(
+        &dir,
+        r#"
+[providers.logs]
+type = "victorialogs"
+url = "https://vlogs.example.test"
+auth = "kubeconfig"
+
+[providers.metrics]
+type = "prometheus"
+url = "https://thanos.example.test"
+auth = "kubeconfig"
+"#,
+    );
+    palette(&mut app, "reload");
+    assert!(app.config_warnings.is_empty(), "{:?}", app.config_warnings);
+
+    app.handle_key(press(KeyCode::Char('L'))).unwrap();
+    assert_eq!(app.mode, Mode::Logs);
+    recv_until(&mut app, &mut rx, Duration::from_secs(2), |app| {
+        app.logs
+            .view
+            .lines
+            .iter()
+            .any(|line| line.contains("[error]") && line.contains("MFA code required"))
+    })
+    .await;
+    assert!(
+        !app.logs
+            .view
+            .lines
+            .iter()
+            .any(|line| line.contains("field detection failed")),
+        "{:?}",
+        app.logs.view.lines
+    );
+    assert_eq!(std::fs::read_to_string(&count_path).unwrap(), "3");
+
+    app.handle_key(press(KeyCode::Esc)).unwrap();
+    assert_eq!(app.mode, Mode::Table);
+
+    palette(&mut app, "rightsize");
+    recv_until(&mut app, &mut rx, Duration::from_secs(2), |app| {
+        app.mode == Mode::Detail
+    })
+    .await;
+    let doc = app
+        .detail
+        .lines
+        .iter()
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(doc.contains("MFA code required"), "{doc}");
+    assert_eq!(std::fs::read_to_string(&count_path).unwrap(), "4");
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn credential_timeout_during_field_detection_does_not_retry_refresh() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let _theme = crate::theme::test_guard();
+    let dir = std::env::temp_dir().join(format!(
+        "sofka-provider-auth-timeout-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    for (kind, url) in [
+        ("loki", "https://loki.example.test"),
+        ("victorialogs", "https://vlogs.example.test"),
+    ] {
+        write_config(
+            &dir,
+            &format!(
+                r#"
+[providers.logs]
+type = {kind:?}
+url = {url:?}
+auth = "kubeconfig"
+"#
+            ),
+        );
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (mut app, mut rx) = test_app();
+        app.config = crate::config::ConfigLoader::from_dir(Some(dir.clone()));
+        app.cluster
+            .set_bearer_auth(crate::legacy_tls::KubeBearerAuth::counting_pending(
+                Arc::clone(&calls),
+            ));
+        palette(&mut app, "reload");
+        assert!(app.config_warnings.is_empty(), "{:?}", app.config_warnings);
+
+        palette(&mut app, "pods");
+        apply(
+            &mut app,
+            json!({
+                "apiVersion": "v1", "kind": "Pod",
+                "metadata": {"name": "api-0", "namespace": "default"},
+                "spec": {"containers": [{"name": "app"}]}
+            }),
+        );
+        app.table_state.select(Some(0));
+
+        app.handle_key(press(KeyCode::Char('L'))).unwrap();
+        assert_eq!(app.mode, Mode::Logs);
+        recv_until(&mut app, &mut rx, Duration::from_secs(60), |app| {
+            app.logs
+                .view
+                .lines
+                .iter()
+                .any(|line| line.contains("[error]") && line.contains("authentication timed out"))
+        })
+        .await;
+        assert!(
+            !app.logs
+                .view
+                .lines
+                .iter()
+                .any(|line| line.contains("field detection failed")),
+            "{kind}: {:?}",
+            app.logs.view.lines
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "{kind}");
+    }
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}

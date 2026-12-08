@@ -1845,12 +1845,7 @@ impl App {
             crate::providers::compile_metrics(cfg.providers.metrics.as_ref());
         self.metrics_backend = match (cfg.providers.metrics.as_ref(), metrics_provider) {
             (_, Some(provider)) => MetricsBackendState::Configured(Box::new(provider)),
-            (Some(_), None) => MetricsBackendState::Invalid(
-                metrics_warnings
-                    .first()
-                    .cloned()
-                    .unwrap_or_else(|| "[providers.metrics] is invalid, see :config".into()),
-            ),
+            (Some(_), None) => MetricsBackendState::Invalid,
             (None, None) => MetricsBackendState::Unconfigured,
         };
         warnings.extend(metrics_warnings);

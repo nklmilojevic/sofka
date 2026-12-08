@@ -60,6 +60,10 @@ impl App {
         self.log_backend.stream()
     }
 
+    pub fn metrics_provider(&self) -> Option<&crate::providers::MetricsProvider> {
+        self.metrics_backend.provider()
+    }
+
     #[cfg(feature = "bench")]
     pub fn bench_invalidate_rows(&self) {
         self.invalidate_rows();
@@ -1327,10 +1331,18 @@ impl LogBackendState {
 pub enum MetricsBackendState {
     #[default]
     Unconfigured,
-    Invalid(String),
+    Invalid,
     Configured(Box<crate::providers::MetricsProvider>),
 }
 
+impl MetricsBackendState {
+    pub fn provider(&self) -> Option<&crate::providers::MetricsProvider> {
+        match self {
+            Self::Configured(provider) => Some(provider),
+            Self::Unconfigured | Self::Invalid => None,
+        }
+    }
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogLookback {
     Tail,

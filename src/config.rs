@@ -638,6 +638,7 @@ pub struct MetricsProviderConfig {
     #[serde(rename = "type")]
     pub kind: String,
     pub url: String,
+    pub auth: Option<String>,
     pub window: Option<String>,
     pub step: Option<String>,
     pub headroom: Option<u32>,
@@ -650,6 +651,7 @@ pub struct LogProviderConfig {
     #[serde(rename = "type")]
     pub kind: String,
     pub url: String,
+    pub auth: Option<String>,
     pub lookback: Option<String>,
     pub limit: Option<usize>,
     pub headers: HashMap<String, String>,

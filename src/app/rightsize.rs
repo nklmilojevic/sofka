@@ -36,16 +36,13 @@ impl App {
             return;
         }
 
-        let provider = match &self.metrics_backend {
-            MetricsBackendState::Configured(provider) => (**provider).clone(),
-            MetricsBackendState::Unconfigured => crate::providers::MetricsProvider::default(),
-            MetricsBackendState::Invalid(reason) => {
-                let reason = reason.clone();
-                self.flash_warn(&reason);
-                return;
-            }
-        };
+        if matches!(self.metrics_backend, MetricsBackendState::Invalid) {
+            self.flash_warn("[providers.metrics] is invalid, see :config");
+            return;
+        }
+        let provider = self.metrics_provider().cloned().unwrap_or_default();
         let client = self.cluster.client.clone();
+        let bearer_auth = self.cluster.bearer_auth();
         let tx = self.tx.clone();
         let genr = self.generation;
         let kind_name = self
@@ -77,13 +74,35 @@ impl App {
                 provider
             };
 
-            let window = provider.window.clone();
-            let step = provider.step.clone();
-            let headroom = provider.headroom;
+            let prepared_auth = match provider.prepare_auth(&bearer_auth).await {
+                Ok(auth) => auth,
+                Err(e) => {
+                    let _ = tx
+                        .send(Msg::Detail {
+                            generation: genr,
+                            claim,
+                            title,
+                            lines: vec![
+                                format!("source:  {}", provider.location()),
+                                format!(
+                                    "window:  {}   headroom: +{}% over P95",
+                                    provider.window, provider.headroom
+                                ),
+                                String::new(),
+                                format!("metrics authentication failed: {e}"),
+                            ],
+                            warn: Some(format!("metrics authentication failed: {e}")),
+                        })
+                        .await;
+                    return;
+                }
+            };
 
-            let results = futures_util::future::join_all(containers.iter().map(|c| {
-                gather_container(&provider, &ns, &pod_matcher, c, &window, &step, headroom)
-            }))
+            let results = futures_util::future::join_all(
+                containers
+                    .iter()
+                    .map(|c| gather_container(&provider, &prepared_auth, &ns, &pod_matcher, c)),
+            )
             .await;
             let mut recs = Vec::new();
             let mut errors = Vec::new();
@@ -94,8 +113,8 @@ impl App {
 
             let lines = render_report(
                 &provider.location(),
-                &window,
-                headroom,
+                &provider.window,
+                provider.headroom,
                 &recs,
                 &errors,
                 target,
@@ -117,13 +136,14 @@ impl App {
 
 async fn gather_container(
     provider: &crate::providers::MetricsProvider,
+    prepared_auth: &crate::providers::PreparedMetricsAuth,
     ns: &str,
     pod_matcher: &str,
     spec: &ContainerSpec,
-    window: &str,
-    step: &str,
-    headroom: u32,
 ) -> (ContainerRec, Vec<String>) {
+    let window = &provider.window;
+    let step = &provider.step;
+    let headroom = provider.headroom;
     let sel = format!(
         "namespace={},pod=~{},container={}",
         json!(ns),
@@ -140,7 +160,7 @@ async fn gather_container(
             "max(quantile_over_time({q}, container_memory_working_set_bytes{{{sel}}}[{window}]))"
         )
     };
-    let q = |promql: String| async move { provider.query(&promql).await };
+    let q = |promql: String| async move { provider.query_with_auth(&promql, prepared_auth).await };
 
     let (c50, c95, c99, m50, m95, m99, oom, throttle) = tokio::join!(
         q(cpu_q("0.5")),

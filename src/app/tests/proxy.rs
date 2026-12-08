@@ -888,7 +888,10 @@ fn explicit_provider_urls_honor_https_and_socks5_proxies_and_reject_unsupported(
                 };
                 let (provider, warnings) = crate::providers::compile_metrics(Some(&cfg));
                 assert!(warnings.is_empty(), "{warnings:?}");
-                provider.unwrap().query("up").await
+                let no_auth = crate::legacy_tls::KubeBearerAuth::unavailable(
+                    crate::legacy_tls::BearerAuthUnavailable::None,
+                );
+                provider.unwrap().query("up", &no_auth).await
             };
 
             match case.as_str() {
@@ -1382,7 +1385,7 @@ url = "https://alice:secret@metrics.example.com"
 
     assert_eq!(app.mode, Mode::Table);
     assert!(
-        app.flash.contains("[providers.metrics.headers]"),
+        app.flash.contains("[providers.metrics] is invalid"),
         "expected invalid metrics flash, got: {}",
         app.flash
     );

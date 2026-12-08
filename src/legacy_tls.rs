@@ -310,6 +310,135 @@ impl ExecTokenAuth {
 }
 
 #[derive(Clone)]
+struct SharedAuthLayer(Arc<AuthLayer>);
+
+impl<S> tower::Layer<S> for SharedAuthLayer {
+    type Service = <AuthLayer as tower::Layer<S>>::Service;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        self.0.layer(inner)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BearerAuthUnavailable {
+    ClientCertificate,
+    BasicAuth,
+    UnsupportedAuthProvider,
+    Impersonation,
+    InCluster,
+    None,
+    Disconnected,
+}
+
+impl BearerAuthUnavailable {
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            Self::ClientCertificate => {
+                "kubeconfig bearer token unavailable: active context authenticates with a client certificate"
+            }
+            Self::BasicAuth => {
+                "kubeconfig bearer token unavailable: active context uses basic auth, not a bearer token"
+            }
+            Self::UnsupportedAuthProvider => {
+                "kubeconfig bearer token unavailable: only oidc auth-provider is supported"
+            }
+            Self::Impersonation => {
+                "kubeconfig bearer token unavailable: active context uses Kubernetes impersonation"
+            }
+            Self::InCluster => {
+                "kubeconfig bearer token unavailable: active connection uses in-cluster service account credentials, not a kubeconfig context"
+            }
+            Self::None => "kubeconfig bearer token unavailable: active context has no bearer token",
+            Self::Disconnected => "kubeconfig bearer token unavailable: not connected to a cluster",
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct KubeBearerAuth(KubeBearerAuthKind);
+
+#[derive(Clone)]
+enum KubeBearerAuthKind {
+    Exec {
+        auth: ExecTokenAuth,
+        command: String,
+    },
+    Layer(Arc<AuthLayer>),
+    Unavailable(BearerAuthUnavailable),
+    #[cfg(test)]
+    Pending(Arc<std::sync::atomic::AtomicUsize>),
+}
+
+impl KubeBearerAuth {
+    pub(crate) fn unavailable(reason: BearerAuthUnavailable) -> Self {
+        Self(KubeBearerAuthKind::Unavailable(reason))
+    }
+
+    pub(crate) async fn header(&self) -> std::result::Result<HeaderValue, String> {
+        match &self.0 {
+            KubeBearerAuthKind::Exec { auth, command } => auth
+                .header()
+                .await
+                .map_err(|err| crate::k8s::format_exec_auth_error(&err, command)),
+            KubeBearerAuthKind::Layer(layer) => {
+                use tower::Layer as _;
+                let svc = tower::service_fn(|req: Request<Body>| async move {
+                    Ok::<_, BoxError>(Response::new(
+                        req.headers().get(http::header::AUTHORIZATION).cloned(),
+                    ))
+                });
+                let mut layered = layer.layer(svc);
+                let resp = layered
+                    .ready()
+                    .await
+                    .map_err(|err| format!("kubeconfig bearer token unavailable: {err}"))?
+                    .call(Request::new(Body::empty()))
+                    .await
+                    .map_err(|err| format!("kubeconfig bearer token unavailable: {err}"))?;
+                let mut value = resp.into_body().ok_or_else(|| {
+                    "kubeconfig bearer token unavailable: auth layer produced no Authorization header"
+                        .to_string()
+                })?;
+                let bytes = value.as_bytes();
+                if !bytes
+                    .get(..7)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"Bearer "))
+                    || bytes.len() <= 7
+                {
+                    return Err(
+                        "kubeconfig bearer token unavailable: active context did not provide a bearer token"
+                            .into(),
+                    );
+                }
+                value.set_sensitive(true);
+                Ok(value)
+            }
+            KubeBearerAuthKind::Unavailable(reason) => Err(reason.message().into()),
+            #[cfg(test)]
+            KubeBearerAuthKind::Pending(counter) => {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::future::pending::<()>().await;
+                unreachable!()
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn static_token(token: &str) -> Self {
+        Self(KubeBearerAuthKind::Exec {
+            auth: ExecTokenAuth::Static(bearer_header(token).expect("valid test bearer token")),
+            command: String::new(),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn counting_pending(counter: Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        Self(KubeBearerAuthKind::Pending(counter))
+    }
+}
+
+#[derive(Clone)]
 struct ExecTokenLayer {
     auth: ExecTokenAuth,
 }
@@ -378,6 +507,32 @@ fn has_non_exec_auth(auth: &AuthInfo) -> bool {
         || auth.token_file.is_some()
 }
 
+fn has_static_client_cert(auth: &AuthInfo) -> bool {
+    auth.client_certificate
+        .as_deref()
+        .is_some_and(|s| !s.is_empty())
+        || auth
+            .client_certificate_data
+            .as_deref()
+            .is_some_and(|s| !s.is_empty())
+}
+
+fn has_impersonation(auth: &AuthInfo) -> bool {
+    auth.impersonate.as_deref().is_some_and(|s| !s.is_empty())
+        || auth
+            .impersonate_uid
+            .as_deref()
+            .is_some_and(|s| !s.is_empty())
+        || auth
+            .impersonate_groups
+            .as_ref()
+            .is_some_and(|groups| !groups.is_empty())
+        || auth
+            .impersonate_user_extra
+            .as_ref()
+            .is_some_and(|extra| !extra.is_empty())
+}
+
 fn ensure_trailing_newline(bytes: &[u8]) -> Vec<u8> {
     let mut out = bytes.to_vec();
     if out.last().is_some_and(|&b| b != b'\n') {
@@ -394,14 +549,14 @@ pub(crate) async fn client_builder(
 ) -> Result<Builder> {
     client_builder_with_certificate(config, allow_v1, no_tls_resumption)
         .await
-        .map(|(builder, _)| builder)
+        .map(|(builder, _, _)| builder)
 }
 
 pub(crate) async fn client_builder_with_certificate(
     config: Config,
     allow_v1: bool,
     no_tls_resumption: bool,
-) -> Result<(Builder, Option<Vec<u8>>)> {
+) -> Result<(Builder, Option<Vec<u8>>, KubeBearerAuth)> {
     // Every client goes through `connect`: kube-rs builds its own connector
     // with no way to enable TCP keepalive on it.
     if rustls::crypto::CryptoProvider::get_default().is_none() {
@@ -409,10 +564,11 @@ pub(crate) async fn client_builder_with_certificate(
     }
     let roots = crate::server_tls::pinned_server_roots(&config);
 
-    let mut auth: Option<AuthLayer> = None;
+    let mut auth: Option<SharedAuthLayer> = None;
     let mut exec_token: Option<ExecTokenLayer> = None;
     let mut expiration: Option<Timestamp> = None;
     let mut certificate: Option<Vec<u8>> = None;
+    let bearer_auth: KubeBearerAuth;
 
     let mut tls = if !has_non_exec_auth(&config.auth_info)
         && let Some(exec) = config.auth_info.exec.as_ref()
@@ -465,11 +621,15 @@ pub(crate) async fn client_builder_with_certificate(
                     .map_or(not_after, |expiry| expiry.min(not_after)),
             );
             certificate = Some(leaf.to_vec());
+            bearer_auth = KubeBearerAuth::unavailable(BearerAuthUnavailable::ClientCertificate);
             tls
         } else if let Some(token) = exec_result.token {
-            exec_token = Some(ExecTokenLayer {
-                auth: ExecTokenAuth::new(token, exec_result.expiration, exec.clone())?,
+            let auth_handle = ExecTokenAuth::new(token, exec_result.expiration, exec.clone())?;
+            bearer_auth = KubeBearerAuth(KubeBearerAuthKind::Exec {
+                auth: auth_handle.clone(),
+                command: crate::k8s::exec_command_line(exec),
             });
+            exec_token = Some(ExecTokenLayer { auth: auth_handle });
             // Strip `exec` so static client certificates (including v1 with
             // consent) load cleanly without re-running the plugin or colliding
             // with exec certificate tracking.
@@ -485,11 +645,42 @@ pub(crate) async fn client_builder_with_certificate(
     } else {
         let mut non_exec = config.clone();
         non_exec.auth_info.exec = None;
-        auth = non_exec.auth_layer()?;
+        non_exec.auth_info.token = non_exec
+            .auth_info
+            .token
+            .filter(|token| !token.expose_secret().is_empty());
+        let auth_layer = non_exec.auth_layer()?.map(Arc::new);
+        let has_basic =
+            non_exec.auth_info.username.is_some() && non_exec.auth_info.password.is_some();
+        bearer_auth = if let Some(provider) = non_exec.auth_info.auth_provider.as_ref() {
+            if provider.name == "oidc" {
+                match &auth_layer {
+                    Some(layer) => KubeBearerAuth(KubeBearerAuthKind::Layer(Arc::clone(layer))),
+                    None => KubeBearerAuth::unavailable(BearerAuthUnavailable::None),
+                }
+            } else {
+                KubeBearerAuth::unavailable(BearerAuthUnavailable::UnsupportedAuthProvider)
+            }
+        } else if has_basic {
+            KubeBearerAuth::unavailable(BearerAuthUnavailable::BasicAuth)
+        } else if let Some(layer) = &auth_layer {
+            KubeBearerAuth(KubeBearerAuthKind::Layer(Arc::clone(layer)))
+        } else {
+            KubeBearerAuth::unavailable(BearerAuthUnavailable::None)
+        };
+        auth = auth_layer.map(SharedAuthLayer);
         match non_exec.rustls_client_config() {
             Ok(tls) => tls,
             Err(error) => v1_config(&non_exec, allow_v1, error)?,
         }
+    };
+
+    let bearer_auth = if has_impersonation(&config.auth_info) {
+        KubeBearerAuth::unavailable(BearerAuthUnavailable::Impersonation)
+    } else if has_static_client_cert(&config.auth_info) {
+        KubeBearerAuth::unavailable(BearerAuthUnavailable::ClientCertificate)
+    } else {
+        bearer_auth
     };
 
     if let Some(roots) = roots {
@@ -502,6 +693,7 @@ pub(crate) async fn client_builder_with_certificate(
     Ok((
         connect(config, tls, auth, exec_token, no_tls_resumption)?.with_valid_until(expiration),
         certificate,
+        bearer_auth,
     ))
 }
 
@@ -562,7 +754,7 @@ fn https_proxy_connector(
 fn connect(
     config: Config,
     tls: ClientConfig,
-    auth: Option<AuthLayer>,
+    auth: Option<SharedAuthLayer>,
     exec_token: Option<ExecTokenLayer>,
     no_tls_resumption: bool,
 ) -> Result<Builder> {
@@ -704,7 +896,7 @@ fn transport<H>(
     connector: H,
     config: Config,
     tls: ClientConfig,
-    auth: Option<AuthLayer>,
+    auth: Option<SharedAuthLayer>,
     exec_token: Option<ExecTokenLayer>,
 ) -> Result<Builder>
 where
@@ -2284,5 +2476,333 @@ printf '%s' '{"apiVersion":"client.authentication.k8s.io/v1","kind":"ExecCredent
         assert_eq!(resp.status(), http::StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn bearer_auth_extracts_static_token_and_token_file() {
+        let mut static_config = without_identity(&config());
+        static_config.auth_info.token = Some("static-secret".into());
+        let built = crate::k8s::build_exec_client(static_config, false, false)
+            .await
+            .unwrap();
+        let header = built.bearer_auth.header().await.unwrap();
+        assert_eq!(header.to_str().unwrap(), "Bearer static-secret");
+        assert!(header.is_sensitive());
+
+        let token_path = std::env::temp_dir().join(format!(
+            "sofka-bearer-token-file-{}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&token_path, "file-secret").unwrap();
+        let mut file_config = without_identity(&config());
+        file_config.auth_info.token_file = Some(token_path.to_string_lossy().into_owned());
+        let built = crate::k8s::build_exec_client(file_config, false, false)
+            .await
+            .unwrap();
+        let header = built.bearer_auth.header().await.unwrap();
+        assert_eq!(header.to_str().unwrap(), "Bearer file-secret");
+        assert!(header.is_sensitive());
+        let _ = std::fs::remove_file(&token_path);
+    }
+
+    #[tokio::test]
+    async fn bearer_auth_fails_closed_for_non_bearer_auth_modes() {
+        let mut basic = without_identity(&config());
+        basic.auth_info.username = Some("alice".into());
+        basic.auth_info.password = Some("s3cr3t".into());
+        basic.auth_info.token = Some("ignored-by-basic-precedence".into());
+        let built = crate::k8s::build_exec_client(basic, false, false)
+            .await
+            .unwrap();
+        let err = built.bearer_auth.header().await.unwrap_err();
+        assert!(err.contains("basic auth"), "{err}");
+
+        let mut cert_only = config();
+        cert_only.auth_info.client_certificate_data = Some(STANDARD.encode(CLIENT_V3));
+        cert_only.auth_info.token = Some("".into());
+        let built = crate::k8s::build_exec_client(cert_only, false, false)
+            .await
+            .unwrap();
+        let err = built.bearer_auth.header().await.unwrap_err();
+        assert!(err.contains("client certificate"), "{err}");
+
+        let mut mixed_cert_token = config();
+        mixed_cert_token.auth_info.client_certificate_data = Some(STANDARD.encode(CLIENT_V3));
+        mixed_cert_token.auth_info.token = Some("also-a-token".into());
+        let built = crate::k8s::build_exec_client(mixed_cert_token, false, false)
+            .await
+            .unwrap();
+        let err = built.bearer_auth.header().await.unwrap_err();
+        assert!(err.contains("client certificate"), "{err}");
+
+        let future_expiry = (Timestamp::now() + SignedDuration::from_secs(3600)).to_string();
+        let (gcp_url, gcp_task) = server_with_auth(SERVER, &rustls::version::TLS13, false).await;
+        let mut gcp = without_identity(&config());
+        gcp.cluster_url = gcp_url;
+        gcp.auth_info.auth_provider = Some(kube::config::AuthProviderConfig {
+            name: "gcp".into(),
+            config: std::collections::HashMap::from([
+                ("access-token".into(), "gcp-cached-token".into()),
+                ("expiry".into(), future_expiry),
+            ]),
+            ..Default::default()
+        });
+        let built = crate::k8s::build_exec_client(gcp, false, false)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), built.client.apiserver_version())
+            .await
+            .unwrap()
+            .unwrap();
+        let gcp_request = gcp_task.await.unwrap().unwrap();
+        assert!(
+            gcp_request.contains("Bearer gcp-cached-token"),
+            "{gcp_request}"
+        );
+        let err = built.bearer_auth.header().await.unwrap_err();
+        assert!(err.contains("only oidc auth-provider"), "{err}");
+
+        let mut impersonate_user = without_identity(&config());
+        impersonate_user.auth_info.token = Some("underlying-token".into());
+        impersonate_user.auth_info.impersonate = Some("alice".into());
+        let built = crate::k8s::build_exec_client(impersonate_user, false, false)
+            .await
+            .unwrap();
+        let err = built.bearer_auth.header().await.unwrap_err();
+        assert!(err.contains("impersonation"), "{err}");
+
+        let mut impersonate_groups = without_identity(&config());
+        impersonate_groups.auth_info.token = Some("underlying-token".into());
+        impersonate_groups.auth_info.impersonate_groups = Some(vec!["system:masters".into()]);
+        let built = crate::k8s::build_exec_client(impersonate_groups, false, false)
+            .await
+            .unwrap();
+        let err = built.bearer_auth.header().await.unwrap_err();
+        assert!(err.contains("impersonation"), "{err}");
+
+        let mut impersonate_uid = without_identity(&config());
+        impersonate_uid.auth_info.token = Some("underlying-token".into());
+        impersonate_uid.auth_info.impersonate_uid = Some("uid-123".into());
+        let built = crate::k8s::build_exec_client(impersonate_uid, false, false)
+            .await
+            .unwrap();
+        let err = built.bearer_auth.header().await.unwrap_err();
+        assert!(err.contains("impersonation"), "{err}");
+
+        let mut impersonate_extra = without_identity(&config());
+        impersonate_extra.auth_info.token = Some("underlying-token".into());
+        impersonate_extra.auth_info.impersonate_user_extra = Some(std::collections::HashMap::from(
+            [("scopes".into(), vec!["admin".into()])],
+        ));
+        let built = crate::k8s::build_exec_client(impersonate_extra, false, false)
+            .await
+            .unwrap();
+        let err = built.bearer_auth.header().await.unwrap_err();
+        assert!(err.contains("impersonation"), "{err}");
+
+        let none = without_identity(&config());
+        let built = crate::k8s::build_exec_client(none, false, false)
+            .await
+            .unwrap();
+        let err = built.bearer_auth.header().await.unwrap_err();
+        assert!(err.contains("no bearer token"), "{err}");
+
+        let disconnected = crate::k8s::Cluster::disconnected(None);
+        let err = disconnected.bearer_auth().header().await.unwrap_err();
+        assert!(err.contains("not connected"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bearer_auth_shares_exec_token_cache_and_refreshes_on_expiry() {
+        let count_path = std::env::temp_dir().join(format!(
+            "sofka-bearer-exec-count-{}.txt",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&count_path);
+        let future_expiry = (Timestamp::now() + SignedDuration::from_secs(3600)).to_string();
+        let (url, task) = server_with_auth(SERVER, &rustls::version::TLS13, false).await;
+
+        let mut cfg = without_identity(&config());
+        cfg.cluster_url = url;
+        cfg.auth_info.exec = Some(
+            serde_json::from_value(serde_json::json!({
+                "apiVersion": "client.authentication.k8s.io/v1",
+                "command": "sh",
+                "args": [
+                    "-c",
+                    "n=$(cat \"$COUNT_FILE\" 2>/dev/null || echo 0); n=$((n + 1)); printf '%s' \"$n\" > \"$COUNT_FILE\"; printf '{\"apiVersion\":\"client.authentication.k8s.io/v1\",\"kind\":\"ExecCredential\",\"status\":{\"token\":\"tok-%s\",\"expirationTimestamp\":\"%s\"}}' \"$n\" \"$EXPIRY\""
+                ],
+                "interactiveMode": "Never",
+                "env": [
+                    {"name": "COUNT_FILE", "value": count_path.to_string_lossy()},
+                    {"name": "EXPIRY", "value": future_expiry}
+                ]
+            }))
+            .unwrap(),
+        );
+
+        let built = crate::k8s::build_exec_client(cfg, false, false)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), built.client.apiserver_version())
+            .await
+            .unwrap()
+            .unwrap();
+        let request = task.await.unwrap().unwrap();
+        assert!(request.contains("Bearer tok-1"), "{request}");
+
+        let header = built.bearer_auth.header().await.unwrap();
+        assert_eq!(header.to_str().unwrap(), "Bearer tok-1");
+        assert!(header.is_sensitive());
+        assert_eq!(std::fs::read_to_string(&count_path).unwrap(), "1");
+        let _ = std::fs::remove_file(&count_path);
+
+        let refresh_count_path = std::env::temp_dir().join(format!(
+            "sofka-bearer-exec-refresh-{}.txt",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&refresh_count_path);
+        let expired = (Timestamp::now() - SignedDuration::from_secs(10)).to_string();
+        let later = (Timestamp::now() + SignedDuration::from_secs(3600)).to_string();
+        let (refresh_url, refresh_task) =
+            server_with_auth(SERVER, &rustls::version::TLS13, false).await;
+        let mut refresh_cfg = without_identity(&config());
+        refresh_cfg.cluster_url = refresh_url;
+        refresh_cfg.auth_info.exec = Some(
+            serde_json::from_value(serde_json::json!({
+                "apiVersion": "client.authentication.k8s.io/v1",
+                "command": "sh",
+                "args": [
+                    "-c",
+                    "n=$(cat \"$COUNT_FILE\" 2>/dev/null || echo 0); n=$((n + 1)); printf '%s' \"$n\" > \"$COUNT_FILE\"; if [ \"$n\" = \"1\" ]; then exp=\"$EXP1\"; else exp=\"$EXP2\"; fi; printf '{\"apiVersion\":\"client.authentication.k8s.io/v1\",\"kind\":\"ExecCredential\",\"status\":{\"token\":\"refreshed-%s\",\"expirationTimestamp\":\"%s\"}}' \"$n\" \"$exp\""
+                ],
+                "interactiveMode": "Never",
+                "env": [
+                    {"name": "COUNT_FILE", "value": refresh_count_path.to_string_lossy()},
+                    {"name": "EXP1", "value": expired},
+                    {"name": "EXP2", "value": later}
+                ]
+            }))
+            .unwrap(),
+        );
+        let built = crate::k8s::build_exec_client(refresh_cfg, false, false)
+            .await
+            .unwrap();
+        let header = built.bearer_auth.header().await.unwrap();
+        assert_eq!(header.to_str().unwrap(), "Bearer refreshed-2");
+        let cached = built.bearer_auth.header().await.unwrap();
+        assert_eq!(cached.to_str().unwrap(), "Bearer refreshed-2");
+        tokio::time::timeout(Duration::from_secs(5), built.client.apiserver_version())
+            .await
+            .unwrap()
+            .unwrap();
+        let refresh_request = refresh_task.await.unwrap().unwrap();
+        assert!(
+            refresh_request.contains("Bearer refreshed-2"),
+            "{refresh_request}"
+        );
+        assert_eq!(std::fs::read_to_string(&refresh_count_path).unwrap(), "2");
+        let _ = std::fs::remove_file(&refresh_count_path);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bearer_auth_exec_client_cert_fails_closed_and_refresh_error_formats_mfa() {
+        let credential = serde_json::json!({
+            "apiVersion": "client.authentication.k8s.io/v1",
+            "kind": "ExecCredential",
+            "status": {
+                "clientCertificateData": std::str::from_utf8(CLIENT_V3).unwrap(),
+                "clientKeyData": std::str::from_utf8(KEY).unwrap()
+            }
+        });
+        let mut cert_cfg = without_identity(&config());
+        cert_cfg.auth_info.exec = Some(
+            serde_json::from_value(serde_json::json!({
+                "apiVersion": "client.authentication.k8s.io/v1",
+                "command": "sh",
+                "args": ["-c", "printf '%s' \"$CRED\""],
+                "interactiveMode": "Never",
+                "env": [{"name": "CRED", "value": credential.to_string()}]
+            }))
+            .unwrap(),
+        );
+        let built = crate::k8s::build_exec_client(cert_cfg, false, false)
+            .await
+            .unwrap();
+        let err = built.bearer_auth.header().await.unwrap_err();
+        assert!(err.contains("client certificate"), "{err}");
+
+        let token_cred = serde_json::json!({
+            "apiVersion": "client.authentication.k8s.io/v1",
+            "kind": "ExecCredential",
+            "status": {
+                "token": "exec-token-with-static-cert"
+            }
+        });
+        let mut mixed_exec_cfg = config();
+        mixed_exec_cfg.auth_info.client_certificate_data = Some(STANDARD.encode(CLIENT_V3));
+        mixed_exec_cfg.auth_info.exec = Some(
+            serde_json::from_value(serde_json::json!({
+                "apiVersion": "client.authentication.k8s.io/v1",
+                "command": "sh",
+                "args": ["-c", "printf '%s' \"$CRED\""],
+                "interactiveMode": "Never",
+                "env": [{"name": "CRED", "value": token_cred.to_string()}]
+            }))
+            .unwrap(),
+        );
+        let built = crate::k8s::build_exec_client(mixed_exec_cfg, false, false)
+            .await
+            .unwrap();
+        let err = built.bearer_auth.header().await.unwrap_err();
+        assert!(err.contains("client certificate"), "{err}");
+
+        let mut impersonate_exec_cfg = without_identity(&config());
+        impersonate_exec_cfg.auth_info.impersonate = Some("bob".into());
+        impersonate_exec_cfg.auth_info.exec = Some(
+            serde_json::from_value(serde_json::json!({
+                "apiVersion": "client.authentication.k8s.io/v1",
+                "command": "sh",
+                "args": ["-c", "printf '%s' \"$CRED\""],
+                "interactiveMode": "Never",
+                "env": [{"name": "CRED", "value": token_cred.to_string()}]
+            }))
+            .unwrap(),
+        );
+        let built = crate::k8s::build_exec_client(impersonate_exec_cfg, false, false)
+            .await
+            .unwrap();
+        let err = built.bearer_auth.header().await.unwrap_err();
+        assert!(err.contains("impersonation"), "{err}");
+
+        let mfa_count =
+            std::env::temp_dir().join(format!("sofka-bearer-exec-mfa-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&mfa_count);
+        let expired = (Timestamp::now() - SignedDuration::from_secs(10)).to_string();
+        let mut mfa_cfg = without_identity(&config());
+        mfa_cfg.auth_info.exec = Some(
+            serde_json::from_value(serde_json::json!({
+                "apiVersion": "client.authentication.k8s.io/v1",
+                "command": "sh",
+                "args": [
+                    "-c",
+                    "if [ ! -f \"$FLAG\" ]; then touch \"$FLAG\"; printf '{\"apiVersion\":\"client.authentication.k8s.io/v1\",\"kind\":\"ExecCredential\",\"status\":{\"token\":\"initial\",\"expirationTimestamp\":\"%s\"}}' \"$EXP\"; else printf 'Enter MFA code: ' >&2; exit 1; fi"
+                ],
+                "interactiveMode": "Never",
+                "env": [
+                    {"name": "FLAG", "value": mfa_count.to_string_lossy()},
+                    {"name": "EXP", "value": expired}
+                ]
+            }))
+            .unwrap(),
+        );
+        let built = crate::k8s::build_exec_client(mfa_cfg, false, false)
+            .await
+            .unwrap();
+        let err = built.bearer_auth.header().await.unwrap_err();
+        assert!(err.contains("MFA code required"), "{err}");
+        let _ = std::fs::remove_file(&mfa_count);
     }
 }
