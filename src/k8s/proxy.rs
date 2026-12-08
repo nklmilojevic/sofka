@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::net::IpAddr;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -67,14 +68,14 @@ pub(super) fn apply(
 }
 
 pub(crate) fn resolve_env(target: &Uri) -> Result<Option<Uri>, String> {
-    resolve_env_with(target, |name| std::env::var(name).ok())
+    resolve_env_with(target, |name| std::env::var_os(name))
 }
 
 fn resolve_env_with(
     target: &Uri,
-    env: impl Fn(&str) -> Option<String>,
+    env: impl Fn(&str) -> Option<OsString>,
 ) -> Result<Option<Uri>, String> {
-    let Some(raw) = select_env_proxy(target, env) else {
+    let Some(raw) = select_env_proxy(target, env)? else {
         return Ok(None);
     };
     raw.parse::<Uri>()
@@ -214,26 +215,34 @@ pub(crate) fn socks5_with_auth<C>(proxy: &Uri, connector: SocksV5<C>) -> Result<
     Ok(connector)
 }
 
-fn select_env_proxy(server: &Uri, env: impl Fn(&str) -> Option<String>) -> Option<String> {
-    let env_nonempty = |name: &str| {
-        env(name)
-            .map(|value| value.trim().to_owned())
-            .filter(|value| !value.is_empty())
-    };
-    let proxy = match server.scheme_str() {
-        Some(scheme) if scheme.eq_ignore_ascii_case("http") => {
-            env_nonempty("HTTP_PROXY").or_else(|| env_nonempty("http_proxy"))
-        }
-        _ => env_nonempty("HTTPS_PROXY").or_else(|| env_nonempty("https_proxy")),
-    }
-    .or_else(|| env_nonempty("ALL_PROXY"))
-    .or_else(|| env_nonempty("all_proxy"))?;
-
+fn select_env_proxy(
+    server: &Uri,
+    env: impl Fn(&str) -> Option<OsString>,
+) -> Result<Option<String>, String> {
     let exclusions = first_nonempty(env("NO_PROXY"), env("no_proxy"));
     if exclusions.is_some_and(|value| matches(server, &value)) {
-        return None;
+        return Ok(None);
     }
-    Some(proxy)
+
+    let names: &[&str] = match server.scheme_str() {
+        Some(scheme) if scheme.eq_ignore_ascii_case("http") => {
+            &["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
+        }
+        _ => &["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"],
+    };
+    for name in names {
+        let Some(raw) = env(name) else {
+            continue;
+        };
+        let value = raw
+            .into_string()
+            .map_err(|_| "invalid proxy URL in environment".to_string())?;
+        let trimmed = value.trim();
+        if !trimmed.is_empty() {
+            return Ok(Some(trimmed.to_owned()));
+        }
+    }
+    Ok(None)
 }
 
 fn resolve_proxy(
@@ -248,13 +257,27 @@ fn resolve_proxy(
             .map_err(KubeconfigError::ParseProxyUrl);
     }
 
-    Ok(select_env_proxy(server, env).and_then(|proxy| proxy.parse::<Uri>().ok()))
+    Ok(
+        select_env_proxy(server, |name| env(name).map(OsString::from))
+            .ok()
+            .flatten()
+            .and_then(|proxy| proxy.parse::<Uri>().ok()),
+    )
 }
 
-fn first_nonempty(upper: Option<String>, lower: Option<String>) -> Option<String> {
-    upper
-        .filter(|value| !value.trim().is_empty())
-        .or(lower.filter(|value| !value.trim().is_empty()))
+fn first_nonempty(upper: Option<OsString>, lower: Option<OsString>) -> Option<String> {
+    match upper {
+        Some(raw) => match raw.into_string() {
+            Ok(value) if !value.trim().is_empty() => Some(value),
+            Ok(_) => lower
+                .and_then(|v| v.into_string().ok())
+                .filter(|v| !v.trim().is_empty()),
+            Err(_) => None,
+        },
+        None => lower
+            .and_then(|v| v.into_string().ok())
+            .filter(|v| !v.trim().is_empty()),
+    }
 }
 
 fn matches(server: &Uri, exclusions: &str) -> bool {
@@ -544,7 +567,7 @@ mod tests {
             (None, Some(" \t\n"), None),
         ] {
             assert_eq!(
-                first_nonempty(upper.map(str::to_owned), lower.map(str::to_owned)).as_deref(),
+                first_nonempty(upper.map(OsString::from), lower.map(OsString::from)).as_deref(),
                 expected
             );
         }
@@ -612,7 +635,7 @@ mod tests {
     fn resolve_env_rejects_malformed_proxy_without_echoing_it() {
         let target: Uri = "https://loki.example.com".parse().unwrap();
         let err = resolve_env_with(&target, |k| {
-            (k == "HTTPS_PROXY").then(|| "http://alice:secret@[bad proxy".into())
+            (k == "HTTPS_PROXY").then(|| OsString::from("http://alice:secret@[bad proxy"))
         })
         .unwrap_err();
         assert!(err.contains("invalid proxy URL"), "{err}");
@@ -620,11 +643,43 @@ mod tests {
         assert!(!err.contains("secret"), "{err}");
 
         let bypassed = resolve_env_with(&target, |k| match k {
-            "HTTPS_PROXY" => Some("http://[bad proxy".into()),
-            "NO_PROXY" => Some("loki.example.com".into()),
+            "HTTPS_PROXY" => Some(OsString::from("http://[bad proxy")),
+            "NO_PROXY" => Some(OsString::from("loki.example.com")),
             _ => None,
         })
         .unwrap();
         assert!(bypassed.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_env_rejects_non_unicode_proxy_and_does_not_bypass_on_non_unicode_no_proxy() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let target: Uri = "https://loki.example.com".parse().unwrap();
+        let non_utf8 = || OsString::from_vec(vec![0xff, 0xfe]);
+
+        let err = resolve_env_with(&target, |k| (k == "HTTPS_PROXY").then(non_utf8)).unwrap_err();
+        assert!(err.contains("invalid proxy URL"), "{err}");
+
+        let bypassed = resolve_env_with(&target, |k| match k {
+            "HTTPS_PROXY" => Some(non_utf8()),
+            "NO_PROXY" => Some(OsString::from("loki.example.com")),
+            _ => None,
+        })
+        .unwrap();
+        assert!(bypassed.is_none());
+
+        let kept_proxy = resolve_env_with(&target, |k| match k {
+            "HTTPS_PROXY" => Some(OsString::from("http://proxy.example:8080")),
+            "NO_PROXY" => Some(non_utf8()),
+            "no_proxy" => Some(OsString::from("*")),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(
+            kept_proxy.unwrap().to_string(),
+            "http://proxy.example:8080/"
+        );
     }
 }
