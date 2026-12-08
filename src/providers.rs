@@ -945,6 +945,12 @@ fn format_loki_label(name: &str) -> String {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum DetectFieldsError {
+    Auth(String),
+    Other(String),
+}
+
 enum FetchError {
     Http {
         status: http::StatusCode,
@@ -952,6 +958,15 @@ enum FetchError {
     },
     Auth(String),
     Other(String),
+}
+
+impl From<FetchError> for DetectFieldsError {
+    fn from(err: FetchError) -> Self {
+        match err {
+            FetchError::Auth(message) => Self::Auth(message),
+            FetchError::Http { message, .. } | FetchError::Other(message) => Self::Other(message),
+        }
+    }
 }
 
 impl FetchError {
@@ -1095,7 +1110,7 @@ impl LogProvider {
     pub(crate) async fn detect_fields(
         &self,
         bearer_auth: &KubeBearerAuth,
-    ) -> Result<Option<LogProvider>, String> {
+    ) -> Result<Option<LogProvider>, DetectFieldsError> {
         let now = Timestamp::now();
         let start = Timestamp::from_second(now.as_second() - self.lookback_secs)
             .unwrap_or(Timestamp::UNIX_EPOCH);
@@ -1109,11 +1124,13 @@ impl LogProvider {
                     tokio::time::timeout(std::time::Duration::from_secs(QUERY_TIMEOUT_SECS), fut)
                         .await
                         .map_err(|_| {
-                            format!("field detection timed out after {QUERY_TIMEOUT_SECS}s")
+                            DetectFieldsError::Other(format!(
+                                "field detection timed out after {QUERY_TIMEOUT_SECS}s"
+                            ))
                         })?
-                        .map_err(FetchError::into_message)?;
+                        .map_err(DetectFieldsError::from)?;
 
-                let names = parse_loki_labels_response(&text)?;
+                let names = parse_loki_labels_response(&text).map_err(DetectFieldsError::Other)?;
                 Ok(pick_loki_fields(&names).map(|fields| {
                     let mut p = self.clone();
                     p.fields = fields;
@@ -1129,11 +1146,18 @@ impl LogProvider {
                     tokio::time::timeout(std::time::Duration::from_secs(QUERY_TIMEOUT_SECS), fut)
                         .await
                         .map_err(|_| {
-                            format!("field detection timed out after {QUERY_TIMEOUT_SECS}s")
-                        })??;
+                            DetectFieldsError::Other(format!(
+                                "field detection timed out after {QUERY_TIMEOUT_SECS}s"
+                            ))
+                        })?
+                        .map_err(DetectFieldsError::from)?;
 
                 let names: std::collections::HashSet<String> = serde_json::from_str::<Value>(&text)
-                    .map_err(|e| format!("field detection: unexpected response: {e}"))?
+                    .map_err(|e| {
+                        DetectFieldsError::Other(format!(
+                            "field detection: unexpected response: {e}"
+                        ))
+                    })?
                     .get("values")
                     .and_then(Value::as_array)
                     .map(|vals| {
@@ -1211,7 +1235,8 @@ impl LogProvider {
                 let text =
                     tokio::time::timeout(std::time::Duration::from_secs(QUERY_TIMEOUT_SECS), fut)
                         .await
-                        .map_err(|_| format!("query timed out after {QUERY_TIMEOUT_SECS}s"))??;
+                        .map_err(|_| format!("query timed out after {QUERY_TIMEOUT_SECS}s"))?
+                        .map_err(FetchError::into_message)?;
 
                 let mut entries: Vec<LogEntry> = text
                     .lines()
@@ -1282,7 +1307,8 @@ impl LogProvider {
                 Transport::Direct { url, auth } => {
                     let resp = self
                         .post_direct(url, *auth, "/select/logsql/tail", &params, bearer_auth)
-                        .await?;
+                        .await
+                        .map_err(FetchError::into_message)?;
                     let status = resp.status();
                     if !status.is_success() {
                         let body = read_error_body(resp.into_body(), MAX_ERROR_BODY_BYTES).await;
@@ -1426,7 +1452,7 @@ impl LogProvider {
         path: &str,
         params: &[(&str, &str)],
         bearer_auth: &KubeBearerAuth,
-    ) -> Result<String, String> {
+    ) -> Result<String, FetchError> {
         match &self.transport {
             Transport::Direct { url, auth } => {
                 let resp = self
@@ -1435,32 +1461,38 @@ impl LogProvider {
                 let status = resp.status();
                 if !status.is_success() {
                     let body = read_error_body(resp.into_body(), MAX_ERROR_BODY_BYTES).await;
-                    return Err(http_error(status, &body));
-                }
-                let body = read_bounded_body(resp.into_body(), MAX_RESPONSE_BYTES).await?;
-                Ok(String::from_utf8_lossy(&body).into_owned())
-            }
-            Transport::ServiceProxy { client, .. } => {
-                let req = self.proxy_request(path, params)?;
-                let resp = client
-                    .send(req.map(kube::client::Body::from))
-                    .await
-                    .map_err(|e| format!("{}: {e}", self.location()))?;
-                let status = resp.status();
-                if !status.is_success() {
-                    let body = read_error_body(resp.into_body(), MAX_ERROR_BODY_BYTES).await;
-                    return Err(format!(
-                        "{}: {}",
-                        self.location(),
-                        http_error(status, &body)
-                    ));
+                    return Err(FetchError::Http {
+                        status,
+                        message: http_error(status, &body),
+                    });
                 }
                 let body = read_bounded_body(resp.into_body(), MAX_RESPONSE_BYTES)
                     .await
-                    .map_err(|e| format!("{}: {e}", self.location()))?;
+                    .map_err(FetchError::Other)?;
                 Ok(String::from_utf8_lossy(&body).into_owned())
             }
-            Transport::Auto => Err("provider not discovered yet".into()),
+            Transport::ServiceProxy { client, .. } => {
+                let req = self
+                    .proxy_request(path, params)
+                    .map_err(FetchError::Other)?;
+                let resp = client
+                    .send(req.map(kube::client::Body::from))
+                    .await
+                    .map_err(|e| FetchError::Other(format!("{}: {e}", self.location())))?;
+                let status = resp.status();
+                if !status.is_success() {
+                    let body = read_error_body(resp.into_body(), MAX_ERROR_BODY_BYTES).await;
+                    return Err(FetchError::Http {
+                        status,
+                        message: format!("{}: {}", self.location(), http_error(status, &body)),
+                    });
+                }
+                let body = read_bounded_body(resp.into_body(), MAX_RESPONSE_BYTES)
+                    .await
+                    .map_err(|e| FetchError::Other(format!("{}: {e}", self.location())))?;
+                Ok(String::from_utf8_lossy(&body).into_owned())
+            }
+            Transport::Auto => Err(FetchError::Other("provider not discovered yet".into())),
         }
     }
 
@@ -1471,13 +1503,14 @@ impl LogProvider {
         path: &str,
         params: &[(&str, &str)],
         bearer_auth: &KubeBearerAuth,
-    ) -> Result<hyper::Response<hyper::body::Incoming>, String> {
-        let client = direct_client()?;
+    ) -> Result<hyper::Response<hyper::body::Incoming>, FetchError> {
+        let client = direct_client().map_err(FetchError::Other)?;
         let (url, req) =
-            build_direct_post_request(base, auth, &self.headers, path, params, bearer_auth)
-                .await
-                .map_err(FetchError::into_message)?;
-        client.request(req).await.map_err(|e| format!("{url}: {e}"))
+            build_direct_post_request(base, auth, &self.headers, path, params, bearer_auth).await?;
+        client
+            .request(req)
+            .await
+            .map_err(|e| FetchError::Other(format!("{url}: {e}")))
     }
 
     fn proxy_request(
@@ -1556,13 +1589,12 @@ async fn build_direct_get_request(
     Ok((url, req))
 }
 
-async fn build_direct_post_request(
+fn build_direct_post_request_with_auth(
     base: &str,
-    auth: DirectAuth,
     headers: &[(String, String)],
     path: &str,
     params: &[(&str, &str)],
-    bearer_auth: &KubeBearerAuth,
+    auth_header: Option<http::HeaderValue>,
 ) -> Result<(String, hyper::Request<Full<Bytes>>), FetchError> {
     let url = format!("{base}{path}");
     let mut req = hyper::Request::post(&url).header(
@@ -1572,13 +1604,25 @@ async fn build_direct_post_request(
     for (name, value) in headers {
         req = req.header(name.as_str(), value.as_str());
     }
-    if let Some(auth_header) = resolve_direct_auth_header(base, auth, bearer_auth).await? {
+    if let Some(auth_header) = auth_header {
         req = req.header(http::header::AUTHORIZATION, auth_header);
     }
     let req = req
         .body(Full::new(Bytes::from(form_body(params))))
         .map_err(|e| FetchError::Other(format!("building request: {e}")))?;
     Ok((url, req))
+}
+
+async fn build_direct_post_request(
+    base: &str,
+    auth: DirectAuth,
+    headers: &[(String, String)],
+    path: &str,
+    params: &[(&str, &str)],
+    bearer_auth: &KubeBearerAuth,
+) -> Result<(String, hyper::Request<Full<Bytes>>), FetchError> {
+    let auth_header = resolve_direct_auth_header(base, auth, bearer_auth).await?;
+    build_direct_post_request_with_auth(base, headers, path, params, auth_header)
 }
 
 type DirectHttpClient = hyper_util::client::legacy::Client<
@@ -2437,6 +2481,9 @@ pub fn bench_pick_metrics_service(services: &[Service]) -> Option<(String, Strin
     pick_metrics_service(services).ok().flatten()
 }
 
+#[derive(Clone)]
+pub(crate) struct PreparedMetricsAuth(Option<http::HeaderValue>);
+
 impl MetricsProvider {
     pub fn needs_discovery(&self) -> bool {
         matches!(self.transport, Transport::Auto)
@@ -2452,16 +2499,45 @@ impl MetricsProvider {
         }
     }
 
+    pub(crate) async fn prepare_auth(
+        &self,
+        bearer_auth: &KubeBearerAuth,
+    ) -> Result<PreparedMetricsAuth, String> {
+        match &self.transport {
+            Transport::Direct { url, auth } => tokio::time::timeout(
+                std::time::Duration::from_secs(QUERY_TIMEOUT_SECS),
+                resolve_direct_auth_header(url, *auth, bearer_auth),
+            )
+            .await
+            .map_err(|_| {
+                format!("authenticating metrics query timed out after {QUERY_TIMEOUT_SECS}s")
+            })?
+            .map(PreparedMetricsAuth)
+            .map_err(FetchError::into_message),
+            Transport::ServiceProxy { .. } | Transport::Auto => Ok(PreparedMetricsAuth(None)),
+        }
+    }
+
+    pub(crate) async fn query_with_auth(
+        &self,
+        promql: &str,
+        prepared: &PreparedMetricsAuth,
+    ) -> Result<Option<f64>, String> {
+        let fut = self.fetch_query_with_auth(promql, prepared);
+        let body = tokio::time::timeout(std::time::Duration::from_secs(QUERY_TIMEOUT_SECS), fut)
+            .await
+            .map_err(|_| format!("query timed out after {QUERY_TIMEOUT_SECS}s"))??;
+        Ok(crate::rightsize::scalar_from_query(&body))
+    }
+
+    #[cfg(test)]
     pub(crate) async fn query(
         &self,
         promql: &str,
         bearer_auth: &KubeBearerAuth,
     ) -> Result<Option<f64>, String> {
-        let fut = self.fetch_query(promql, bearer_auth);
-        let body = tokio::time::timeout(std::time::Duration::from_secs(QUERY_TIMEOUT_SECS), fut)
-            .await
-            .map_err(|_| format!("query timed out after {QUERY_TIMEOUT_SECS}s"))??;
-        Ok(crate::rightsize::scalar_from_query(&body))
+        let prepared = self.prepare_auth(bearer_auth).await?;
+        self.query_with_auth(promql, &prepared).await
     }
 
     fn proxy_query_request(&self, promql: &str) -> Result<http::Request<Vec<u8>>, String> {
@@ -2487,10 +2563,10 @@ impl MetricsProvider {
             .map_err(|e| format!("building request: {e}"))
     }
 
-    async fn fetch_query(
+    async fn fetch_query_with_auth(
         &self,
         promql: &str,
-        bearer_auth: &KubeBearerAuth,
+        prepared: &PreparedMetricsAuth,
     ) -> Result<String, String> {
         let params = [("query", promql)];
         match &self.transport {
@@ -2515,16 +2591,26 @@ impl MetricsProvider {
                 Ok(String::from_utf8_lossy(&body).into_owned())
             }
             Transport::Direct { url, auth } => {
+                let auth_header = match auth {
+                    DirectAuth::None => None,
+                    DirectAuth::Kubeconfig => {
+                        if !url.starts_with("https://") {
+                            return Err("auth = \"kubeconfig\" requires an https:// url".into());
+                        }
+                        let Some(header) = prepared.0.clone() else {
+                            return Err("kubeconfig bearer token unavailable".into());
+                        };
+                        Some(header)
+                    }
+                };
                 let http_client = direct_client()?;
-                let (full, req) = build_direct_post_request(
+                let (full, req) = build_direct_post_request_with_auth(
                     url,
-                    *auth,
                     &self.headers,
                     "/api/v1/query",
                     &params,
-                    bearer_auth,
+                    auth_header,
                 )
-                .await
                 .map_err(FetchError::into_message)?;
                 let resp = http_client
                     .request(req)
@@ -4427,5 +4513,32 @@ mod tests {
         tokio::task::yield_now().await;
         assert_eq!(target_hits.load(Ordering::SeqCst), 0);
         target_task.abort();
+    }
+
+    #[tokio::test]
+    async fn detect_fields_returns_auth_error_for_loki_and_victorialogs() {
+        let unavailable = KubeBearerAuth::unavailable(
+            crate::legacy_tls::BearerAuthUnavailable::ClientCertificate,
+        );
+        for kind in ["loki", "victorialogs"] {
+            let (provider, warnings) = compile(Some(&cfg(&format!(
+                "type = {kind:?}\nurl = \"https://logs.example.test\"\nauth = \"kubeconfig\""
+            ))));
+            assert!(warnings.is_empty(), "{kind}: {warnings:?}");
+            let err = provider
+                .unwrap()
+                .detect_fields(&unavailable)
+                .await
+                .err()
+                .expect("auth error expected");
+            match err {
+                DetectFieldsError::Auth(msg) => {
+                    assert!(msg.contains("client certificate"), "{kind}: {msg}");
+                }
+                DetectFieldsError::Other(msg) => {
+                    panic!("expected DetectFieldsError::Auth for {kind}, got Other({msg})");
+                }
+            }
+        }
     }
 }

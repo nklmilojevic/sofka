@@ -74,10 +74,34 @@ impl App {
                 provider
             };
 
+            let prepared_auth = match provider.prepare_auth(&bearer_auth).await {
+                Ok(auth) => auth,
+                Err(e) => {
+                    let _ = tx
+                        .send(Msg::Detail {
+                            generation: genr,
+                            claim,
+                            title,
+                            lines: vec![
+                                format!("source:  {}", provider.location()),
+                                format!(
+                                    "window:  {}   headroom: +{}% over P95",
+                                    provider.window, provider.headroom
+                                ),
+                                String::new(),
+                                format!("metrics authentication failed: {e}"),
+                            ],
+                            warn: Some(format!("metrics authentication failed: {e}")),
+                        })
+                        .await;
+                    return;
+                }
+            };
+
             let results = futures_util::future::join_all(
                 containers
                     .iter()
-                    .map(|c| gather_container(&provider, &bearer_auth, &ns, &pod_matcher, c)),
+                    .map(|c| gather_container(&provider, &prepared_auth, &ns, &pod_matcher, c)),
             )
             .await;
             let mut recs = Vec::new();
@@ -112,7 +136,7 @@ impl App {
 
 async fn gather_container(
     provider: &crate::providers::MetricsProvider,
-    bearer_auth: &crate::legacy_tls::KubeBearerAuth,
+    prepared_auth: &crate::providers::PreparedMetricsAuth,
     ns: &str,
     pod_matcher: &str,
     spec: &ContainerSpec,
@@ -136,7 +160,7 @@ async fn gather_container(
             "max(quantile_over_time({q}, container_memory_working_set_bytes{{{sel}}}[{window}]))"
         )
     };
-    let q = |promql: String| async move { provider.query(&promql, bearer_auth).await };
+    let q = |promql: String| async move { provider.query_with_auth(&promql, prepared_auth).await };
 
     let (c50, c95, c99, m50, m95, m99, oom, throttle) = tokio::join!(
         q(cpu_q("0.5")),

@@ -794,6 +794,7 @@ pub struct Cluster {
     pub discovery_fallback: Option<String>,
     credential_source: Option<Config>,
     exec_certificate: Option<Vec<u8>>,
+    in_cluster: bool,
     bearer_auth: crate::legacy_tls::KubeBearerAuth,
 }
 
@@ -919,16 +920,7 @@ impl std::error::Error for MissingCurrentContext {}
 impl Cluster {
     pub async fn connect(allow_v1_client_cert: bool, no_tls_resumption: bool) -> Result<Self> {
         let loaded = kubeconfig::load(None)?;
-        Self::from_config(
-            loaded.config,
-            loaded.context,
-            loaded.cli_context,
-            loaded.cluster_name,
-            loaded.context_namespace,
-            allow_v1_client_cert,
-            no_tls_resumption,
-        )
-        .await
+        Self::from_loaded(loaded, allow_v1_client_cert, no_tls_resumption).await
     }
 
     pub async fn connect_context(
@@ -937,27 +929,22 @@ impl Cluster {
         no_tls_resumption: bool,
     ) -> Result<Self> {
         let loaded = kubeconfig::load(Some(name))?;
-        Self::from_config(
-            loaded.config,
-            loaded.context,
-            loaded.cli_context,
-            loaded.cluster_name,
-            loaded.context_namespace,
-            allow_v1_client_cert,
-            no_tls_resumption,
-        )
-        .await
+        Self::from_loaded(loaded, allow_v1_client_cert, no_tls_resumption).await
     }
 
-    async fn from_config(
-        config: Config,
-        context: String,
-        cli_context: Option<String>,
-        cluster_name: String,
-        context_namespace: Option<String>,
+    async fn from_loaded(
+        loaded: kubeconfig::LoadedConfig,
         allow_v1_client_cert: bool,
         no_tls_resumption: bool,
     ) -> Result<Self> {
+        let kubeconfig::LoadedConfig {
+            config,
+            context,
+            cli_context,
+            cluster_name,
+            context_namespace,
+            in_cluster,
+        } = loaded;
         let cluster_url = config.cluster_url.to_string();
         let default_namespace = config.default_namespace.clone();
         let source = config.clone();
@@ -968,6 +955,13 @@ impl Cluster {
         } = build_exec_client(config, allow_v1_client_cert, no_tls_resumption)
             .await
             .context("building kube client")?;
+        let bearer_auth = if in_cluster {
+            crate::legacy_tls::KubeBearerAuth::unavailable(
+                crate::legacy_tls::BearerAuthUnavailable::InCluster,
+            )
+        } else {
+            bearer_auth
+        };
         let credential_source = client.valid_until().is_some().then_some(source);
         let version_client = client.clone();
 
@@ -993,6 +987,7 @@ impl Cluster {
             discovery_fallback: None,
             credential_source,
             exec_certificate,
+            in_cluster,
             bearer_auth,
         };
         let version = tokio::time::timeout(VERSION_TIMEOUT, version_client.apiserver_version());
@@ -1073,6 +1068,7 @@ impl Cluster {
             discovery_fallback: None,
             credential_source: None,
             exec_certificate: None,
+            in_cluster: false,
             bearer_auth: crate::legacy_tls::KubeBearerAuth::unavailable(
                 crate::legacy_tls::BearerAuthUnavailable::Disconnected,
             ),
@@ -1105,7 +1101,9 @@ impl Cluster {
     pub fn install_exec_client(&mut self, renewed: ExecClient) {
         self.client = renewed.client;
         self.exec_certificate = renewed.leaf_cert_der;
-        self.bearer_auth = renewed.bearer_auth;
+        if !self.in_cluster {
+            self.bearer_auth = renewed.bearer_auth;
+        }
     }
 
     pub(crate) fn bearer_auth(&self) -> crate::legacy_tls::KubeBearerAuth {
@@ -2170,6 +2168,7 @@ impl Cluster {
             discovery_fallback: None,
             credential_source: None,
             exec_certificate: None,
+            in_cluster: false,
             bearer_auth: crate::legacy_tls::KubeBearerAuth::unavailable(
                 crate::legacy_tls::BearerAuthUnavailable::None,
             ),
@@ -4104,16 +4103,72 @@ clusters:
     pub(crate) async fn connect_mock(url: String) -> Result<Cluster> {
         let mut config = Config::new(url.parse().expect("mock url"));
         config.default_retry = false;
-        Cluster::from_config(
-            config,
-            "test".into(),
-            None,
-            String::new(),
-            None,
+        Cluster::from_loaded(
+            kubeconfig::LoadedConfig {
+                config,
+                context: "test".into(),
+                cli_context: None,
+                cluster_name: String::new(),
+                context_namespace: None,
+                in_cluster: false,
+            },
             false,
             false,
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn incluster_service_account_token_is_excluded_from_provider_bearer_auth() {
+        let token_path = std::env::temp_dir().join(format!(
+            "sofka-incluster-sa-token-{}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&token_path, "sa-pod-secret").unwrap();
+        let (url, _requests) = mock_apiserver_with_requests(MockOptions {
+            supports_aggregated: true,
+            serve_version: true,
+            ..MockOptions::default()
+        })
+        .await;
+
+        let mut incluster_cfg = Config::new(url.parse().unwrap());
+        incluster_cfg.default_retry = false;
+        incluster_cfg.auth_info.token_file = Some(token_path.to_string_lossy().into_owned());
+        let loaded = kubeconfig::infer_with(
+            || Err::<Kubeconfig, _>(anyhow::anyhow!("no kubeconfig")),
+            || Ok::<_, anyhow::Error>(incluster_cfg),
+        )
+        .unwrap();
+        assert!(loaded.in_cluster);
+
+        let cluster = Cluster::from_loaded(loaded, false, false).await.unwrap();
+        let version = cluster.client.apiserver_version().await.unwrap();
+        assert!(!version.git_version.is_empty());
+        let err = cluster.bearer_auth().header().await.unwrap_err();
+        assert!(err.contains("in-cluster service account"), "{err}");
+
+        let mut kubeconfig_cfg = Config::new(url.parse().unwrap());
+        kubeconfig_cfg.default_retry = false;
+        kubeconfig_cfg.auth_info.token_file = Some(token_path.to_string_lossy().into_owned());
+        let cluster = Cluster::from_loaded(
+            kubeconfig::LoadedConfig {
+                config: kubeconfig_cfg,
+                context: "dev".into(),
+                cli_context: Some("dev".into()),
+                cluster_name: "dev".into(),
+                context_namespace: None,
+                in_cluster: false,
+            },
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        let header = cluster.bearer_auth().header().await.unwrap();
+        assert_eq!(header.to_str().unwrap(), "Bearer sa-pod-secret");
+
+        let _ = std::fs::remove_file(&token_path);
     }
 
     #[tokio::test]

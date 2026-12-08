@@ -560,6 +560,24 @@ url = "http://insecure-prom.local"
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+async fn recv_until<F>(
+    app: &mut App,
+    rx: &mut mpsc::Receiver<Msg>,
+    timeout: Duration,
+    mut predicate: F,
+) where
+    F: FnMut(&App) -> bool,
+{
+    tokio::time::timeout(timeout, async {
+        while !predicate(app) {
+            let msg = rx.recv().await.expect("channel open");
+            app.handle_msg(msg);
+        }
+    })
+    .await
+    .expect("timed out waiting for expected UI state");
+}
+
 #[tokio::test]
 async fn provider_kubeconfig_auth_fails_closed_via_handle_key_and_follows_context_switch() {
     let _theme = crate::theme::test_guard();
@@ -602,27 +620,21 @@ auth = "kubeconfig"
 
     app.handle_key(press(KeyCode::Char('L'))).unwrap();
     assert_eq!(app.mode, Mode::Logs);
-    let mut saw_cert_err = false;
-    for _ in 0..8 {
-        let msg = tokio::time::timeout(Duration::from_secs(2), rx.recv())
-            .await
-            .expect("log provider error message")
-            .unwrap();
-        app.handle_msg(msg);
-        if app
-            .logs
+    recv_until(&mut app, &mut rx, Duration::from_secs(2), |app| {
+        app.logs
             .view
             .lines
             .iter()
             .any(|line| line.contains("[error]") && line.contains("client certificate"))
-        {
-            saw_cert_err = true;
-            break;
-        }
-    }
+    })
+    .await;
     assert!(
-        saw_cert_err,
-        "expected fail-closed client certificate error in logs: {:?}",
+        !app.logs
+            .view
+            .lines
+            .iter()
+            .any(|line| line.contains("field detection failed")),
+        "auth error during field detection must stop log startup: {:?}",
         app.logs.view.lines
     );
 
@@ -630,27 +642,18 @@ auth = "kubeconfig"
     assert_eq!(app.mode, Mode::Table);
 
     palette(&mut app, "rightsize");
-    let mut saw_metrics_err = false;
-    for _ in 0..8 {
-        let msg = tokio::time::timeout(Duration::from_secs(2), rx.recv())
-            .await
-            .expect("rightsize detail message")
-            .unwrap();
-        app.handle_msg(msg);
-        if app.mode == Mode::Detail {
-            let doc = app
-                .detail
-                .lines
-                .iter()
-                .cloned()
-                .collect::<Vec<_>>()
-                .join("\n");
-            assert!(doc.contains("client certificate"), "{doc}");
-            saw_metrics_err = true;
-            break;
-        }
-    }
-    assert!(saw_metrics_err, "expected right-size fail-closed detail");
+    recv_until(&mut app, &mut rx, Duration::from_secs(2), |app| {
+        app.mode == Mode::Detail
+    })
+    .await;
+    let doc = app
+        .detail
+        .lines
+        .iter()
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(doc.contains("client certificate"), "{doc}");
 
     app.handle_key(press(KeyCode::Esc)).unwrap();
     palette(&mut app, "ctx basic-ctx");
@@ -677,29 +680,163 @@ auth = "kubeconfig"
 
     app.handle_key(press(KeyCode::Char('L'))).unwrap();
     assert_eq!(app.mode, Mode::Logs);
-    let mut saw_basic_err = false;
-    for _ in 0..8 {
-        let msg = tokio::time::timeout(Duration::from_secs(2), rx.recv())
-            .await
-            .expect("basic-auth error message")
-            .unwrap();
-        app.handle_msg(msg);
-        if app
-            .logs
+    recv_until(&mut app, &mut rx, Duration::from_secs(2), |app| {
+        app.logs
             .view
             .lines
             .iter()
             .any(|line| line.contains("[error]") && line.contains("basic auth"))
-        {
-            saw_basic_err = true;
-            break;
-        }
-    }
+    })
+    .await;
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failing_exec_refresh_runs_once_for_provider_logs_and_rightsize() {
+    use k8s_openapi::jiff::{SignedDuration, Timestamp};
+
+    let _theme = crate::theme::test_guard();
+    let dir = std::env::temp_dir().join(format!("sofka-provider-exec-once-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let count_path = dir.join("exec-count.txt");
+    let expired = (Timestamp::now() - SignedDuration::from_secs(10)).to_string();
+
+    let mut cfg = kube::Config::new("https://127.0.0.1:6443".parse().unwrap());
+    cfg.auth_info.exec = Some(
+        serde_json::from_value(json!({
+            "apiVersion": "client.authentication.k8s.io/v1",
+            "command": "sh",
+            "args": [
+                "-c",
+                "n=$(cat \"$COUNT_FILE\" 2>/dev/null || echo 0); n=$((n + 1)); printf '%s' \"$n\" > \"$COUNT_FILE\"; if [ \"$n\" = \"1\" ]; then printf '{\"apiVersion\":\"client.authentication.k8s.io/v1\",\"kind\":\"ExecCredential\",\"status\":{\"token\":\"initial\",\"expirationTimestamp\":\"%s\"}}' \"$EXP\"; else printf 'Enter MFA code: ' >&2; exit 1; fi"
+            ],
+            "interactiveMode": "Never",
+            "env": [
+                {"name": "COUNT_FILE", "value": count_path.to_string_lossy()},
+                {"name": "EXP", "value": expired}
+            ]
+        }))
+        .unwrap(),
+    );
+    let built = crate::k8s::build_exec_client(cfg, false, false)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&count_path).unwrap(), "1");
+
+    write_config(
+        &dir,
+        r#"
+[providers.logs]
+type = "loki"
+url = "https://loki.example.test"
+auth = "kubeconfig"
+
+[providers.metrics]
+type = "prometheus"
+url = "https://thanos.example.test"
+auth = "kubeconfig"
+"#,
+    );
+
+    let (mut app, mut rx) = test_app();
+    app.config = crate::config::ConfigLoader::from_dir(Some(dir.clone()));
+    app.cluster.set_bearer_auth(built.bearer_auth);
+    palette(&mut app, "reload");
+    assert!(app.config_warnings.is_empty(), "{:?}", app.config_warnings);
+
+    palette(&mut app, "pods");
+    apply(
+        &mut app,
+        json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": "api-0", "namespace": "default"},
+            "spec": {"containers": [{"name": "app"}, {"name": "sidecar"}]}
+        }),
+    );
+    app.table_state.select(Some(0));
+
+    app.handle_key(press(KeyCode::Char('L'))).unwrap();
+    assert_eq!(app.mode, Mode::Logs);
+    recv_until(&mut app, &mut rx, Duration::from_secs(2), |app| {
+        app.logs
+            .view
+            .lines
+            .iter()
+            .any(|line| line.contains("[error]") && line.contains("MFA code required"))
+    })
+    .await;
     assert!(
-        saw_basic_err,
-        "expected new context's basic-auth fail-closed error: {:?}",
+        !app.logs
+            .view
+            .lines
+            .iter()
+            .any(|line| line.contains("field detection failed")),
+        "{:?}",
         app.logs.view.lines
     );
+    assert_eq!(std::fs::read_to_string(&count_path).unwrap(), "2");
+
+    app.handle_key(press(KeyCode::Esc)).unwrap();
+    assert_eq!(app.mode, Mode::Table);
+
+    write_config(
+        &dir,
+        r#"
+[providers.logs]
+type = "victorialogs"
+url = "https://vlogs.example.test"
+auth = "kubeconfig"
+
+[providers.metrics]
+type = "prometheus"
+url = "https://thanos.example.test"
+auth = "kubeconfig"
+"#,
+    );
+    palette(&mut app, "reload");
+    assert!(app.config_warnings.is_empty(), "{:?}", app.config_warnings);
+
+    app.handle_key(press(KeyCode::Char('L'))).unwrap();
+    assert_eq!(app.mode, Mode::Logs);
+    recv_until(&mut app, &mut rx, Duration::from_secs(2), |app| {
+        app.logs
+            .view
+            .lines
+            .iter()
+            .any(|line| line.contains("[error]") && line.contains("MFA code required"))
+    })
+    .await;
+    assert!(
+        !app.logs
+            .view
+            .lines
+            .iter()
+            .any(|line| line.contains("field detection failed")),
+        "{:?}",
+        app.logs.view.lines
+    );
+    assert_eq!(std::fs::read_to_string(&count_path).unwrap(), "3");
+
+    app.handle_key(press(KeyCode::Esc)).unwrap();
+    assert_eq!(app.mode, Mode::Table);
+
+    palette(&mut app, "rightsize");
+    recv_until(&mut app, &mut rx, Duration::from_secs(2), |app| {
+        app.mode == Mode::Detail
+    })
+    .await;
+    let doc = app
+        .detail
+        .lines
+        .iter()
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(doc.contains("MFA code required"), "{doc}");
+    assert_eq!(std::fs::read_to_string(&count_path).unwrap(), "4");
 
     std::fs::remove_dir_all(&dir).unwrap();
 }

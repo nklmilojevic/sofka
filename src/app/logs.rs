@@ -1519,7 +1519,12 @@ impl App {
                         "[provider] no known log field convention found — using {} (set [providers.logs.fields] if logs are missing)",
                         provider.field_names()
                     )),
-                    Err(e) => info.push(format!(
+                    Err(crate::providers::DetectFieldsError::Auth(e)) => {
+                        let mut lines = vec![format!("[error] {e}")];
+                        let _ = send_log_batch(&tx, genr, &mut lines).await;
+                        return;
+                    }
+                    Err(crate::providers::DetectFieldsError::Other(e)) => info.push(format!(
                         "[provider] field detection failed: {e} — using {}",
                         provider.field_names()
                     )),

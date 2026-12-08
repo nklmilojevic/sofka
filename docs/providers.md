@@ -144,10 +144,13 @@ Setting `auth = "kubeconfig"` on `[providers.logs]` (`type = "victorialogs"` or
 - Requires an explicit `https://` `url`. Plain `http://`, omitted `url`
   (autodiscovery), `type = "gcp"` or `"link"`, and combining `auth = "kubeconfig"`
   with a static `Authorization` header are rejected as invalid provider config.
-- Supports bearer-token kubeconfig methods: static `token`, `token-file`,
-  `auth-provider` (OIDC), and `exec` plugins returning `status.token` (reusing the
-  active Kubernetes client's cached token and refresh behavior). Contexts using
-  client certificates, basic auth, or no bearer token fail closed with an error.
+- Supports these kubeconfig bearer-token sources: static `token`, `tokenFile`,
+  `auth-provider` with `name = "oidc"`, and `exec` plugins that return
+  `status.token`. Exec token plugins reuse the active Kubernetes client's cached
+  token and refresh cycle. Contexts that use client certificates, basic auth,
+  other `auth-provider` types, Kubernetes impersonation, in-cluster service
+  account credentials, or no bearer token fail closed with an error, even if a
+  token is also configured.
 - Direct provider requests verify TLS against system roots (never inheriting
   cluster `insecure-skip-tls-verify`) and do not follow HTTP redirects.
 - Put `url` and `auth = "kubeconfig"` in a per-cluster or per-context override
