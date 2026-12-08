@@ -121,7 +121,7 @@ ownership scope are cleared. Startup still uses the configured default resource.
 | `:dir [path]`                                                        | browse local manifests and apply or delete them (see below)                                                                                                                                                                           |
 | `i`                                                                  | set container image; on a Flux HelmRelease, set `spec.chart.spec.version`                                                                                                                                                             |
 | `r`                                                                  | rollout restart (marked workloads, or current) / force-sync (ExternalSecrets/PushSecrets) / rollback (Helm or rollout history) / refresh (elsewhere)                                                                                  |
-| `f` / `shift-f`                                                      | port-forward (pods/services) — picker shows declared ports, marks busy local ports `in use`, or "Custom…" for remote and local ports; active forwards show `●` next to the name                                                       |
+| `f` / `shift-f`                                                      | port-forward (pods, services, deployments, statefulsets, daemonsets, replicasets) — picker shows declared ports, marks busy local ports `in use`, or "Custom…" for remote and local ports; active forwards show `●` next to the name  |
 | `:pf`                                                                | View or stop background port-forwards.                                                                                                                                                                                                |
 | `t`                                                                  | Flux, flux-operator, Terraform: suspend/resume/reconcile (+ force on some) · ArgoCD: suspend/resume (+ refresh, hard refresh, sync, sync with prune for App) · CronJobs: trigger/suspend/resume · pods: file transfer                 |
 | `V` / `N`                                                            | CertificateSigningRequests: approve / deny (marked rows, or current); confirm shows requester, signer and usages; already decided requests are skipped                                                                                |
@@ -161,7 +161,7 @@ During a drain, navigation is disabled. Canceling stops requests and waiting; it
 cannot reverse a request that the API has accepted. Nodes remain cordoned.
 See [Node drain options](features.md#node-drain-options) for defaults and limits.
 
-## Port-forward picker (`f` on a pod or service)
+## Port-forward picker (`f` on a pod, service, or workload)
 
 | Key                  | Action                                                                      |
 | -------------------- | --------------------------------------------------------------------------- |

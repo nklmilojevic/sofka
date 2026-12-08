@@ -266,6 +266,7 @@ pub(super) fn draw_table(frame: &mut Frame, app: &mut App, area: Rect) {
     }
     let status_width = if app.kind_plural == "nodes" { 27 } else { 26 };
     if !app.port_forwards.is_empty()
+        && (app.workloads_active() || app.action_applies(crate::keymap::Action::PortForward))
         && let Some(n) = needed.get_mut(name_col)
     {
         *n = n.saturating_add(2);
@@ -352,7 +353,10 @@ pub(super) fn draw_table(frame: &mut Frame, app: &mut App, area: Rect) {
             let marked_row = !app.marked.is_empty() && app.marked.contains(&row_key);
             let pf_ns = obj.metadata.namespace.as_deref().unwrap_or_default();
             let pf_name = obj.metadata.name.as_deref().unwrap_or_default();
-            let forwarded = app.has_port_forward(pf_ns, pf_name, &app.kind_plural);
+            let pf_plural = app.watched_plural(&row_key);
+            let forwarded = (app.workloads_active()
+                || app.action_applies(crate::keymap::Action::PortForward))
+                && app.has_port_forward(pf_ns, pf_name, pf_plural);
             let (base_cells, status_idx) = cell_cache
                 .get(&row_key)
                 .expect("visible rows are warmed in the table cell cache");

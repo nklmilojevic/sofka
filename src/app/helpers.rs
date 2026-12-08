@@ -649,10 +649,17 @@ impl App {
         })
     }
 
-    pub(super) fn action_applies(&self, action: Action) -> bool {
+    pub(crate) fn action_applies(&self, action: Action) -> bool {
         action.kinds().is_some_and(|kinds| {
             kinds.contains(&self.kind_plural.as_str())
                 && (self.kind_plural != "helmreleases" || self.flux_helmrelease_kind())
+                && (action != Action::PortForward
+                    || self.kind.as_ref().is_none_or(|k| {
+                        crate::k8s::portforward::ForwardTarget::matches_group_and_plural(
+                            &k.ar.group,
+                            &self.kind_plural,
+                        )
+                    }))
         })
     }
 
