@@ -19,6 +19,10 @@ const DEFAULT_LOKI_POD_FIELD: &str = "pod";
 const DEFAULT_LOKI_CONTAINER_FIELD: &str = "container";
 pub const DEFAULT_LOOKBACK: &str = "1h";
 const DEFAULT_LIMIT: usize = 300;
+#[cfg(not(test))]
+const AUTH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(35);
+#[cfg(test)]
+const AUTH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 const QUERY_TIMEOUT_SECS: u64 = 30;
 const CONNECT_TIMEOUT_SECS: u64 = 10;
 const WRITE_TIMEOUT_SECS: u64 = 15;
@@ -1107,10 +1111,24 @@ impl LogProvider {
         )
     }
 
+    async fn resolve_transport_auth(
+        &self,
+        bearer_auth: &KubeBearerAuth,
+    ) -> Result<Option<http::HeaderValue>, FetchError> {
+        let Transport::Direct { url, auth } = &self.transport else {
+            return Ok(None);
+        };
+        resolve_direct_auth_header_with_timeout(url, *auth, bearer_auth).await
+    }
+
     pub(crate) async fn detect_fields(
         &self,
         bearer_auth: &KubeBearerAuth,
     ) -> Result<Option<LogProvider>, DetectFieldsError> {
+        let auth_header = self
+            .resolve_transport_auth(bearer_auth)
+            .await
+            .map_err(DetectFieldsError::from)?;
         let now = Timestamp::now();
         let start = Timestamp::from_second(now.as_second() - self.lookback_secs)
             .unwrap_or(Timestamp::UNIX_EPOCH);
@@ -1119,7 +1137,8 @@ impl LogProvider {
                 let start_ns = start.as_nanosecond().to_string();
                 let end_ns = now.as_nanosecond().max(start.as_nanosecond()).to_string();
                 let params = [("start", start_ns.as_str()), ("end", end_ns.as_str())];
-                let fut = self.fetch_get_text("/loki/api/v1/labels", &params, bearer_auth);
+                let fut =
+                    self.fetch_get_text_with_auth("/loki/api/v1/labels", &params, auth_header);
                 let text =
                     tokio::time::timeout(std::time::Duration::from_secs(QUERY_TIMEOUT_SECS), fut)
                         .await
@@ -1140,8 +1159,11 @@ impl LogProvider {
             }
             LogBackend::VictoriaLogs | LogBackend::Auto => {
                 let params = [("query", "*"), ("start", &start.to_string())];
-                let fut =
-                    self.fetch_text("/select/logsql/stream_field_names", &params, bearer_auth);
+                let fut = self.fetch_text_with_auth(
+                    "/select/logsql/stream_field_names",
+                    &params,
+                    auth_header,
+                );
                 let text =
                     tokio::time::timeout(std::time::Duration::from_secs(QUERY_TIMEOUT_SECS), fut)
                         .await
@@ -1359,10 +1381,21 @@ impl LogProvider {
         params: &[(&str, &str)],
         bearer_auth: &KubeBearerAuth,
     ) -> Result<String, FetchError> {
+        let auth_header = self.resolve_transport_auth(bearer_auth).await?;
+        self.fetch_get_text_with_auth(path, params, auth_header)
+            .await
+    }
+
+    async fn fetch_get_text_with_auth(
+        &self,
+        path: &str,
+        params: &[(&str, &str)],
+        auth_header: Option<http::HeaderValue>,
+    ) -> Result<String, FetchError> {
         match &self.transport {
-            Transport::Direct { url, auth } => {
+            Transport::Direct { url, .. } => {
                 let resp = self
-                    .get_direct(url, *auth, path, params, bearer_auth)
+                    .get_direct_with_auth(url, path, params, auth_header)
                     .await?;
                 let status = resp.status();
                 if !status.is_success() {
@@ -1402,17 +1435,16 @@ impl LogProvider {
         }
     }
 
-    async fn get_direct(
+    async fn get_direct_with_auth(
         &self,
         base: &str,
-        auth: DirectAuth,
         path: &str,
         params: &[(&str, &str)],
-        bearer_auth: &KubeBearerAuth,
+        auth_header: Option<http::HeaderValue>,
     ) -> Result<hyper::Response<hyper::body::Incoming>, FetchError> {
         let client = direct_client().map_err(FetchError::Other)?;
         let (url, req) =
-            build_direct_get_request(base, auth, &self.headers, path, params, bearer_auth).await?;
+            build_direct_get_request_with_auth(base, &self.headers, path, params, auth_header)?;
         client
             .request(req)
             .await
@@ -1453,10 +1485,20 @@ impl LogProvider {
         params: &[(&str, &str)],
         bearer_auth: &KubeBearerAuth,
     ) -> Result<String, FetchError> {
+        let auth_header = self.resolve_transport_auth(bearer_auth).await?;
+        self.fetch_text_with_auth(path, params, auth_header).await
+    }
+
+    async fn fetch_text_with_auth(
+        &self,
+        path: &str,
+        params: &[(&str, &str)],
+        auth_header: Option<http::HeaderValue>,
+    ) -> Result<String, FetchError> {
         match &self.transport {
-            Transport::Direct { url, auth } => {
+            Transport::Direct { url, .. } => {
                 let resp = self
-                    .post_direct(url, *auth, path, params, bearer_auth)
+                    .post_direct_with_auth(url, path, params, auth_header)
                     .await?;
                 let status = resp.status();
                 if !status.is_success() {
@@ -1504,9 +1546,21 @@ impl LogProvider {
         params: &[(&str, &str)],
         bearer_auth: &KubeBearerAuth,
     ) -> Result<hyper::Response<hyper::body::Incoming>, FetchError> {
+        let auth_header = resolve_direct_auth_header_with_timeout(base, auth, bearer_auth).await?;
+        self.post_direct_with_auth(base, path, params, auth_header)
+            .await
+    }
+
+    async fn post_direct_with_auth(
+        &self,
+        base: &str,
+        path: &str,
+        params: &[(&str, &str)],
+        auth_header: Option<http::HeaderValue>,
+    ) -> Result<hyper::Response<hyper::body::Incoming>, FetchError> {
         let client = direct_client().map_err(FetchError::Other)?;
         let (url, req) =
-            build_direct_post_request(base, auth, &self.headers, path, params, bearer_auth).await?;
+            build_direct_post_request_with_auth(base, &self.headers, path, params, auth_header)?;
         client
             .request(req)
             .await
@@ -1562,13 +1616,30 @@ async fn resolve_direct_auth_header(
     }
 }
 
-async fn build_direct_get_request(
+async fn resolve_direct_auth_header_with_timeout(
     base: &str,
     auth: DirectAuth,
+    bearer_auth: &KubeBearerAuth,
+) -> Result<Option<http::HeaderValue>, FetchError> {
+    tokio::time::timeout(
+        AUTH_TIMEOUT,
+        resolve_direct_auth_header(base, auth, bearer_auth),
+    )
+    .await
+    .map_err(|_| {
+        FetchError::Auth(format!(
+            "authentication timed out after {}s",
+            AUTH_TIMEOUT.as_secs()
+        ))
+    })?
+}
+
+fn build_direct_get_request_with_auth(
+    base: &str,
     headers: &[(String, String)],
     path: &str,
     params: &[(&str, &str)],
-    bearer_auth: &KubeBearerAuth,
+    auth_header: Option<http::HeaderValue>,
 ) -> Result<(String, hyper::Request<Full<Bytes>>), FetchError> {
     let qs = form_body(params);
     let url = if qs.is_empty() {
@@ -1580,13 +1651,26 @@ async fn build_direct_get_request(
     for (name, value) in headers {
         req = req.header(name.as_str(), value.as_str());
     }
-    if let Some(auth_header) = resolve_direct_auth_header(base, auth, bearer_auth).await? {
+    if let Some(auth_header) = auth_header {
         req = req.header(http::header::AUTHORIZATION, auth_header);
     }
     let req = req
         .body(Full::new(Bytes::new()))
         .map_err(|e| FetchError::Other(format!("building request: {e}")))?;
     Ok((url, req))
+}
+
+#[cfg(test)]
+async fn build_direct_get_request(
+    base: &str,
+    auth: DirectAuth,
+    headers: &[(String, String)],
+    path: &str,
+    params: &[(&str, &str)],
+    bearer_auth: &KubeBearerAuth,
+) -> Result<(String, hyper::Request<Full<Bytes>>), FetchError> {
+    let auth_header = resolve_direct_auth_header(base, auth, bearer_auth).await?;
+    build_direct_get_request_with_auth(base, headers, path, params, auth_header)
 }
 
 fn build_direct_post_request_with_auth(
@@ -1613,6 +1697,7 @@ fn build_direct_post_request_with_auth(
     Ok((url, req))
 }
 
+#[cfg(test)]
 async fn build_direct_post_request(
     base: &str,
     auth: DirectAuth,
@@ -1773,18 +1858,28 @@ impl LokiPollState {
             ("direction", "forward"),
         ];
 
-        let fut =
-            self.provider
-                .fetch_get_text("/loki/api/v1/query_range", &params, &self.bearer_auth);
-        let res =
-            match tokio::time::timeout(std::time::Duration::from_secs(QUERY_TIMEOUT_SECS), fut)
-                .await
-            {
-                Ok(r) => r,
-                Err(_) => Err(FetchError::Other(format!(
-                    "query timed out after {QUERY_TIMEOUT_SECS}s"
-                ))),
-            };
+        let res = match self
+            .provider
+            .resolve_transport_auth(&self.bearer_auth)
+            .await
+        {
+            Ok(auth_header) => {
+                let fut = self.provider.fetch_get_text_with_auth(
+                    "/loki/api/v1/query_range",
+                    &params,
+                    auth_header,
+                );
+                match tokio::time::timeout(std::time::Duration::from_secs(QUERY_TIMEOUT_SECS), fut)
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(_) => Err(FetchError::Other(format!(
+                        "query timed out after {QUERY_TIMEOUT_SECS}s"
+                    ))),
+                }
+            }
+            Err(err) => Err(err),
+        };
 
         let text = match res {
             Ok(text) => text,
@@ -2504,16 +2599,12 @@ impl MetricsProvider {
         bearer_auth: &KubeBearerAuth,
     ) -> Result<PreparedMetricsAuth, String> {
         match &self.transport {
-            Transport::Direct { url, auth } => tokio::time::timeout(
-                std::time::Duration::from_secs(QUERY_TIMEOUT_SECS),
-                resolve_direct_auth_header(url, *auth, bearer_auth),
-            )
-            .await
-            .map_err(|_| {
-                format!("authenticating metrics query timed out after {QUERY_TIMEOUT_SECS}s")
-            })?
-            .map(PreparedMetricsAuth)
-            .map_err(FetchError::into_message),
+            Transport::Direct { url, auth } => {
+                resolve_direct_auth_header_with_timeout(url, *auth, bearer_auth)
+                    .await
+                    .map(PreparedMetricsAuth)
+                    .map_err(FetchError::into_message)
+            }
             Transport::ServiceProxy { .. } | Transport::Auto => Ok(PreparedMetricsAuth(None)),
         }
     }
@@ -4540,5 +4631,55 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn detect_fields_and_loki_poll_classify_credential_timeout_as_auth() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for kind in ["loki", "victorialogs"] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let pending = KubeBearerAuth::counting_pending(Arc::clone(&calls));
+            let (provider, warnings) = compile(Some(&cfg(&format!(
+                "type = {kind:?}\nurl = \"https://logs.example.test\"\nauth = \"kubeconfig\""
+            ))));
+            assert!(warnings.is_empty(), "{kind}: {warnings:?}");
+            let err = provider
+                .unwrap()
+                .detect_fields(&pending)
+                .await
+                .err()
+                .expect("auth timeout expected");
+            match err {
+                DetectFieldsError::Auth(msg) => {
+                    assert!(msg.contains("authentication timed out"), "{kind}: {msg}");
+                }
+                DetectFieldsError::Other(msg) => {
+                    panic!("expected DetectFieldsError::Auth for {kind}, got Other({msg})");
+                }
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "{kind}");
+        }
+
+        let poll_calls = Arc::new(AtomicUsize::new(0));
+        let pending = KubeBearerAuth::counting_pending(Arc::clone(&poll_calls));
+        let (provider, warnings) = compile(Some(&cfg(
+            "type = \"loki\"\nurl = \"https://logs.example.test\"\nauth = \"kubeconfig\"",
+        )));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let scope = LogScope::Pod {
+            ns: "default".into(),
+            pod: "web-0".into(),
+            container: None,
+        };
+        let mut tail = provider
+            .unwrap()
+            .tail_from(&scope, None, false, &pending)
+            .await
+            .unwrap();
+        let err = tail.next_entry().await.unwrap_err();
+        assert!(err.contains("authentication timed out"), "{err}");
+        assert_eq!(poll_calls.load(Ordering::SeqCst), 1);
     }
 }

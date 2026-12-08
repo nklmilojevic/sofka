@@ -361,6 +361,8 @@ enum KubeBearerAuthKind {
     },
     Layer(Arc<AuthLayer>),
     Unavailable(BearerAuthUnavailable),
+    #[cfg(test)]
+    Pending(Arc<std::sync::atomic::AtomicUsize>),
 }
 
 impl KubeBearerAuth {
@@ -408,6 +410,12 @@ impl KubeBearerAuth {
                 Ok(value)
             }
             KubeBearerAuthKind::Unavailable(reason) => Err(reason.message().into()),
+            #[cfg(test)]
+            KubeBearerAuthKind::Pending(counter) => {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::future::pending::<()>().await;
+                unreachable!()
+            }
         }
     }
 
@@ -417,6 +425,11 @@ impl KubeBearerAuth {
             auth: ExecTokenAuth::Static(bearer_header(token).expect("valid test bearer token")),
             command: String::new(),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn counting_pending(counter: Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        Self(KubeBearerAuthKind::Pending(counter))
     }
 }
 

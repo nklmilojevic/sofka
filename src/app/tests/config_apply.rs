@@ -840,3 +840,76 @@ auth = "kubeconfig"
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[tokio::test]
+async fn credential_timeout_during_field_detection_does_not_retry_refresh() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let _theme = crate::theme::test_guard();
+    let dir = std::env::temp_dir().join(format!(
+        "sofka-provider-auth-timeout-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    for (kind, url) in [
+        ("loki", "https://loki.example.test"),
+        ("victorialogs", "https://vlogs.example.test"),
+    ] {
+        write_config(
+            &dir,
+            &format!(
+                r#"
+[providers.logs]
+type = {kind:?}
+url = {url:?}
+auth = "kubeconfig"
+"#
+            ),
+        );
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (mut app, mut rx) = test_app();
+        app.config = crate::config::ConfigLoader::from_dir(Some(dir.clone()));
+        app.cluster
+            .set_bearer_auth(crate::legacy_tls::KubeBearerAuth::counting_pending(
+                Arc::clone(&calls),
+            ));
+        palette(&mut app, "reload");
+        assert!(app.config_warnings.is_empty(), "{:?}", app.config_warnings);
+
+        palette(&mut app, "pods");
+        apply(
+            &mut app,
+            json!({
+                "apiVersion": "v1", "kind": "Pod",
+                "metadata": {"name": "api-0", "namespace": "default"},
+                "spec": {"containers": [{"name": "app"}]}
+            }),
+        );
+        app.table_state.select(Some(0));
+
+        app.handle_key(press(KeyCode::Char('L'))).unwrap();
+        assert_eq!(app.mode, Mode::Logs);
+        recv_until(&mut app, &mut rx, Duration::from_secs(60), |app| {
+            app.logs
+                .view
+                .lines
+                .iter()
+                .any(|line| line.contains("[error]") && line.contains("authentication timed out"))
+        })
+        .await;
+        assert!(
+            !app.logs
+                .view
+                .lines
+                .iter()
+                .any(|line| line.contains("field detection failed")),
+            "{kind}: {:?}",
+            app.logs.view.lines
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "{kind}");
+    }
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
