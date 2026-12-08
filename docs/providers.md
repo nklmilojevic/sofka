@@ -1,7 +1,9 @@
 # Providers and fleet
 
 Both providers autodiscover in-cluster by default. Configure them only to point
-at an external endpoint or to change the defaults.
+at an external endpoint or to change the defaults. Requests to an explicit
+`url` follow the same `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, and `NO_PROXY`
+environment settings as API server traffic.
 
 ## Right-sizing (metrics provider)
 

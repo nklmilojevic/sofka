@@ -603,9 +603,11 @@ for an IPv6 address with a port, such as `[2001:db8::1]:6443`. A single `*` excl
 all servers. CIDR entries match literal server IP addresses; sofka does not
 resolve host names to test these entries.
 
-These exclusions apply to the environment proxy on startup and context changes.
-Servers without a matching exclusion keep using the proxy. An explicit
-`proxy-url` in the selected kubeconfig cluster takes priority over exclusions.
+These exclusions apply to the environment proxy on startup, context changes,
+and explicit `[providers.logs]` and `[providers.metrics]` URLs. Servers without
+a matching exclusion keep using the proxy. An explicit `proxy-url` in the
+selected kubeconfig cluster takes priority over exclusions for API server
+traffic.
 
 Empty entries, such as the one a trailing comma leaves, are skipped. sofka
 prints a warning and ignores any entry that is not a host name, IP address or

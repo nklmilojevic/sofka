@@ -21,7 +21,6 @@ use kube::{
     client::{Body, ClientBuilder, ConfigExt, DynBody, middleware::AuthLayer, retry::RetryPolicy},
     config::{AuthInfo, ExecConfig},
 };
-use percent_encoding::percent_decode_str;
 use rustls::{
     ClientConfig,
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
@@ -32,6 +31,12 @@ use serde::Deserialize;
 use tower::{BoxError, Service, ServiceBuilder, ServiceExt, retry::RetryLayer, util::BoxService};
 use tower_http::{ServiceExt as _, decompression::DecompressionLayer, trace::TraceLayer};
 use x509_parser::prelude::*;
+
+#[cfg(test)]
+use crate::k8s::proxy::socks5_credentials;
+use crate::k8s::proxy::{
+    normalize_socks5_proxy, socks5_with_auth, strip_userinfo, tunnel_with_auth,
+};
 
 type Builder = ClientBuilder<BoxService<Request<Body>, Response<Box<DynBody>>, BoxError>>;
 
@@ -570,7 +575,7 @@ fn connect(
             }) =>
         {
             let normalized = normalize_socks5_proxy(proxy)?;
-            let connector = socks5_auth(proxy, SocksV5::new(normalized, connector))?;
+            let connector = socks5_with_auth(proxy, SocksV5::new(normalized, connector))?;
             transport(connector, config, tls, auth, exec_token)
         }
         Some(proxy)
@@ -578,7 +583,8 @@ fn connect(
                 .scheme_str()
                 .is_some_and(|s| s.eq_ignore_ascii_case("http")) =>
         {
-            let connector = proxy_auth(proxy, Tunnel::new(proxy.clone(), connector))?;
+            let clean = strip_userinfo(proxy)?;
+            let connector = tunnel_with_auth(proxy, Tunnel::new(clean, connector))?;
             transport(connector, config, tls, auth, exec_token)
         }
         Some(proxy)
@@ -586,8 +592,9 @@ fn connect(
                 .scheme_str()
                 .is_some_and(|s| s.eq_ignore_ascii_case("https")) =>
         {
+            let clean = strip_userinfo(proxy)?;
             let connector = https_proxy_connector(connector, no_tls_resumption)?;
-            let connector = proxy_auth(proxy, Tunnel::new(proxy.clone(), connector))?;
+            let connector = tunnel_with_auth(proxy, Tunnel::new(clean, connector))?;
             transport(connector, config, tls, auth, exec_token)
         }
         Some(proxy) => bail!("unsupported proxy protocol: {:?}", proxy.scheme_str()),
@@ -679,69 +686,6 @@ fn legacy_config(config: &Config, chain: Vec<CertificateDer<'static>>) -> Result
     );
     tls.client_auth_cert_resolver = Arc::new(SingleCertAndKey::from(CertifiedKey::new(chain, key)));
     Ok(tls)
-}
-
-fn proxy_auth<C>(proxy: &Uri, connector: Tunnel<C>) -> Result<Tunnel<C>> {
-    if let Some(authority) = proxy.authority()
-        && let Some((userinfo, _)) = authority.as_str().split_once('@')
-    {
-        let credentials = percent_decode_str(userinfo).collect::<Vec<u8>>();
-        let header = format!("Basic {}", STANDARD.encode(credentials)).parse()?;
-        return Ok(connector.with_auth(header));
-    }
-    Ok(connector)
-}
-
-const SOCKS5_DEFAULT_PORT: u16 = 1080;
-
-fn normalize_socks5_proxy(proxy: &Uri) -> Result<Uri> {
-    let host = proxy
-        .host()
-        .filter(|h| !h.is_empty())
-        .context("SOCKS5 proxy URL is missing a host")?;
-    let port = proxy.port_u16().unwrap_or(SOCKS5_DEFAULT_PORT);
-    // `http::Uri::host()` keeps brackets on IPv6 literals (e.g. `[::1]`).
-    // Explicit `:1080` prevents `hyper-util`'s `HttpConnector` from defaulting
-    // non-https schemes to port 80, and userinfo is stripped because
-    // credentials are supplied separately via `SocksV5::with_auth`.
-    let authority = if host.contains(':') && !host.starts_with('[') {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
-    };
-    let scheme = proxy.scheme_str().unwrap_or("socks5").to_ascii_lowercase();
-    format!("{scheme}://{authority}")
-        .parse::<Uri>()
-        .context("building normalized SOCKS5 proxy URL")
-}
-
-fn socks5_credentials(proxy: &Uri) -> Result<Option<(String, String)>> {
-    if let Some(authority) = proxy.authority()
-        && let Some((userinfo, _)) = authority.as_str().split_once('@')
-    {
-        let (raw_user, raw_pass) = userinfo.split_once(':').unwrap_or((userinfo, ""));
-        let user = percent_decode_str(raw_user)
-            .decode_utf8()
-            .context("SOCKS5 proxy username is not valid UTF-8")?
-            .into_owned();
-        let pass = percent_decode_str(raw_pass)
-            .decode_utf8()
-            .context("SOCKS5 proxy password is not valid UTF-8")?
-            .into_owned();
-        ensure!(
-            user.len() <= 255 && pass.len() <= 255,
-            "SOCKS5 proxy credentials exceed 255-byte RFC 1929 limit"
-        );
-        return Ok(Some((user, pass)));
-    }
-    Ok(None)
-}
-
-fn socks5_auth<C>(proxy: &Uri, connector: SocksV5<C>) -> Result<SocksV5<C>> {
-    if let Some((user, pass)) = socks5_credentials(proxy)? {
-        return Ok(connector.with_auth(user, pass));
-    }
-    Ok(connector)
 }
 
 fn https<H>(connector: H, config: &Config, tls: ClientConfig) -> Result<HttpsConnector<H>> {

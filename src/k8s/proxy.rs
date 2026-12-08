@@ -1,7 +1,13 @@
 use std::net::IpAddr;
 
-use http::Uri;
+use anyhow::{Context, Result, ensure};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use http::{HeaderValue, Uri};
+use hyper_util::client::legacy::connect::proxy::{SocksV5, Tunnel};
 use kube::{Config, config::KubeconfigError};
+use percent_encoding::percent_decode_str;
+
+const SOCKS5_DEFAULT_PORT: u16 = 1080;
 
 pub(super) fn check_env() -> Vec<String> {
     check_env_with(|name| std::env::var(name).ok())
@@ -60,6 +66,104 @@ pub(super) fn apply(
     Ok(())
 }
 
+pub(crate) fn resolve_env(target: &Uri) -> Option<Uri> {
+    resolve_proxy(target, None, |name| std::env::var(name).ok())
+        .ok()
+        .flatten()
+}
+
+pub(crate) fn basic_auth_header(proxy: &Uri) -> Result<Option<HeaderValue>> {
+    if let Some(authority) = proxy.authority()
+        && let Some((userinfo, _)) = authority.as_str().split_once('@')
+    {
+        let credentials = percent_decode_str(userinfo).collect::<Vec<u8>>();
+        let mut header: HeaderValue = format!("Basic {}", STANDARD.encode(credentials)).parse()?;
+        header.set_sensitive(true);
+        return Ok(Some(header));
+    }
+    Ok(None)
+}
+
+pub(crate) fn strip_userinfo(proxy: &Uri) -> Result<Uri> {
+    let scheme = proxy
+        .scheme_str()
+        .context("proxy URL is missing a scheme")?
+        .to_ascii_lowercase();
+    let host = proxy
+        .host()
+        .filter(|h| !h.is_empty())
+        .context("proxy URL is missing a host")?;
+    let host_part = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    let authority = match proxy.port_u16() {
+        Some(port) => format!("{host_part}:{port}"),
+        None => host_part,
+    };
+    format!("{scheme}://{authority}")
+        .parse::<Uri>()
+        .context("building normalized proxy URL")
+}
+
+pub(crate) fn tunnel_with_auth<C>(proxy: &Uri, connector: Tunnel<C>) -> Result<Tunnel<C>> {
+    if let Some(header) = basic_auth_header(proxy)? {
+        return Ok(connector.with_auth(header));
+    }
+    Ok(connector)
+}
+
+pub(crate) fn normalize_socks5_proxy(proxy: &Uri) -> Result<Uri> {
+    let host = proxy
+        .host()
+        .filter(|h| !h.is_empty())
+        .context("SOCKS5 proxy URL is missing a host")?;
+    let port = proxy.port_u16().unwrap_or(SOCKS5_DEFAULT_PORT);
+    // `http::Uri::host()` keeps brackets on IPv6 literals (e.g. `[::1]`).
+    // Explicit `:1080` prevents `hyper-util`'s `HttpConnector` from defaulting
+    // non-https schemes to port 80, and userinfo is stripped because
+    // credentials are supplied separately via `SocksV5::with_auth`.
+    let authority = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let scheme = proxy.scheme_str().unwrap_or("socks5").to_ascii_lowercase();
+    format!("{scheme}://{authority}")
+        .parse::<Uri>()
+        .context("building normalized SOCKS5 proxy URL")
+}
+
+pub(crate) fn socks5_credentials(proxy: &Uri) -> Result<Option<(String, String)>> {
+    if let Some(authority) = proxy.authority()
+        && let Some((userinfo, _)) = authority.as_str().split_once('@')
+    {
+        let (raw_user, raw_pass) = userinfo.split_once(':').unwrap_or((userinfo, ""));
+        let user = percent_decode_str(raw_user)
+            .decode_utf8()
+            .context("SOCKS5 proxy username is not valid UTF-8")?
+            .into_owned();
+        let pass = percent_decode_str(raw_pass)
+            .decode_utf8()
+            .context("SOCKS5 proxy password is not valid UTF-8")?
+            .into_owned();
+        ensure!(
+            user.len() <= 255 && pass.len() <= 255,
+            "SOCKS5 proxy credentials exceed 255-byte RFC 1929 limit"
+        );
+        return Ok(Some((user, pass)));
+    }
+    Ok(None)
+}
+
+pub(crate) fn socks5_with_auth<C>(proxy: &Uri, connector: SocksV5<C>) -> Result<SocksV5<C>> {
+    if let Some((user, pass)) = socks5_credentials(proxy)? {
+        return Ok(connector.with_auth(user, pass));
+    }
+    Ok(connector)
+}
+
 fn resolve_proxy(
     server: &Uri,
     explicit_proxy: Option<&str>,
@@ -78,7 +182,9 @@ fn resolve_proxy(
             .filter(|value| !value.is_empty())
     };
     let proxy = match server.scheme_str() {
-        Some("http") => env_nonempty("HTTP_PROXY").or_else(|| env_nonempty("http_proxy")),
+        Some(scheme) if scheme.eq_ignore_ascii_case("http") => {
+            env_nonempty("HTTP_PROXY").or_else(|| env_nonempty("http_proxy"))
+        }
         _ => env_nonempty("HTTPS_PROXY").or_else(|| env_nonempty("https_proxy")),
     }
     .or_else(|| env_nonempty("ALL_PROXY"))
@@ -393,5 +499,41 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn strip_userinfo_and_basic_auth_decode_credentials() {
+        for (raw, want_uri, want_auth) in [
+            (
+                "http://alice:pa%40ss%3Aword@127.0.0.1:8070/",
+                "http://127.0.0.1:8070/",
+                Some(format!("Basic {}", STANDARD.encode("alice:pa@ss:word"))),
+            ),
+            (
+                "HTTPS://user:secret@[::1]:8443",
+                "https://[::1]:8443/",
+                Some(format!("Basic {}", STANDARD.encode("user:secret"))),
+            ),
+            (
+                "http://proxy.example.com",
+                "http://proxy.example.com/",
+                None,
+            ),
+            ("https://[::1]", "https://[::1]/", None),
+        ] {
+            let uri: Uri = raw.parse().unwrap();
+            assert_eq!(strip_userinfo(&uri).unwrap().to_string(), want_uri, "{raw}");
+            let header = basic_auth_header(&uri).unwrap();
+            assert_eq!(
+                header.as_ref().map(|h| h.to_str().unwrap().to_owned()),
+                want_auth,
+                "{raw}"
+            );
+            if let Some(h) = header {
+                assert!(h.is_sensitive(), "{raw}");
+            }
+        }
+
+        assert!(strip_userinfo(&Uri::from_static("/no-host")).is_err());
     }
 }

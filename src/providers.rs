@@ -1294,7 +1294,6 @@ impl LogProvider {
         path: &str,
         params: &[(&str, &str)],
     ) -> Result<hyper::Response<hyper::body::Incoming>, String> {
-        let client = direct_client()?;
         let qs = form_body(params);
         let url = if qs.is_empty() {
             format!("{base}{path}")
@@ -1308,7 +1307,7 @@ impl LogProvider {
         let req = req
             .body(Full::new(Bytes::new()))
             .map_err(|e| format!("building request: {e}"))?;
-        client.request(req).await.map_err(|e| format!("{url}: {e}"))
+        send_direct_request(req, &url).await
     }
 
     fn proxy_get_request(
@@ -1381,7 +1380,6 @@ impl LogProvider {
         path: &str,
         params: &[(&str, &str)],
     ) -> Result<hyper::Response<hyper::body::Incoming>, String> {
-        let client = direct_client()?;
         let url = format!("{base}{path}");
         let mut req = hyper::Request::post(&url).header(
             http::header::CONTENT_TYPE,
@@ -1393,7 +1391,7 @@ impl LogProvider {
         let req = req
             .body(Full::new(Bytes::from(form_body(params))))
             .map_err(|e| format!("building request: {e}"))?;
-        client.request(req).await.map_err(|e| format!("{url}: {e}"))
+        send_direct_request(req, &url).await
     }
 
     fn proxy_request(
@@ -1424,28 +1422,285 @@ impl LogProvider {
 }
 
 type DirectHttpClient = hyper_util::client::legacy::Client<
-    hyper_timeout::TimeoutConnector<
-        hyper_rustls::HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>,
-    >,
+    hyper_timeout::TimeoutConnector<ProxyConnector>,
     Full<Bytes>,
 >;
 
-// The hyper client for direct-transport requests, built once per process.
-// `with_native_roots()` reads and parses the system root store from disk —
-// per request that dwarfed the request itself — and one client also pools
-// connections across the burst of queries right-sizing sends.
+type SingleIo = hyper_rustls::MaybeHttpsStream<hyper_util::rt::TokioIo<tokio::net::TcpStream>>;
+
+enum ProviderIo {
+    Single(Box<SingleIo>),
+    Nested(Box<hyper_rustls::MaybeHttpsStream<SingleIo>>),
+}
+
+struct ProviderStream {
+    io: ProviderIo,
+    proxied: bool,
+}
+
+impl ProviderStream {
+    fn single(io: SingleIo, proxied: bool) -> Self {
+        Self {
+            io: ProviderIo::Single(Box::new(io)),
+            proxied,
+        }
+    }
+
+    fn nested(io: hyper_rustls::MaybeHttpsStream<SingleIo>) -> Self {
+        Self {
+            io: ProviderIo::Nested(Box::new(io)),
+            proxied: false,
+        }
+    }
+}
+
+impl hyper::rt::Read for ProviderStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: hyper::rt::ReadBufCursor<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match &mut self.io {
+            ProviderIo::Single(io) => std::pin::Pin::new(&mut **io).poll_read(cx, buf),
+            ProviderIo::Nested(io) => std::pin::Pin::new(&mut **io).poll_read(cx, buf),
+        }
+    }
+}
+
+impl hyper::rt::Write for ProviderStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        match &mut self.io {
+            ProviderIo::Single(io) => std::pin::Pin::new(&mut **io).poll_write(cx, buf),
+            ProviderIo::Nested(io) => std::pin::Pin::new(&mut **io).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match &mut self.io {
+            ProviderIo::Single(io) => std::pin::Pin::new(&mut **io).poll_flush(cx),
+            ProviderIo::Nested(io) => std::pin::Pin::new(&mut **io).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match &mut self.io {
+            ProviderIo::Single(io) => std::pin::Pin::new(&mut **io).poll_shutdown(cx),
+            ProviderIo::Nested(io) => std::pin::Pin::new(&mut **io).poll_shutdown(cx),
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        match &self.io {
+            ProviderIo::Single(io) => io.is_write_vectored(),
+            ProviderIo::Nested(io) => io.is_write_vectored(),
+        }
+    }
+
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        match &mut self.io {
+            ProviderIo::Single(io) => std::pin::Pin::new(&mut **io).poll_write_vectored(cx, bufs),
+            ProviderIo::Nested(io) => std::pin::Pin::new(&mut **io).poll_write_vectored(cx, bufs),
+        }
+    }
+}
+
+impl hyper_util::client::legacy::connect::Connection for ProviderStream {
+    fn connected(&self) -> hyper_util::client::legacy::connect::Connected {
+        let info = match &self.io {
+            ProviderIo::Single(io) => io.connected(),
+            ProviderIo::Nested(io) => io.connected(),
+        };
+        if self.proxied { info.proxy(true) } else { info }
+    }
+}
+
+#[derive(Clone)]
+struct ProxyConnector {
+    http: hyper_util::client::legacy::connect::HttpConnector,
+    tls: rustls::ClientConfig,
+}
+
+impl ProxyConnector {
+    fn new() -> Result<Self, String> {
+        use hyper_rustls::ConfigBuilderExt;
+
+        if rustls::crypto::CryptoProvider::get_default().is_none() {
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        }
+        let tls = rustls::ClientConfig::builder()
+            .with_native_roots()
+            .map_err(|e| format!("loading system TLS roots: {e}"))?
+            .with_no_client_auth();
+        let mut http = hyper_util::client::legacy::connect::HttpConnector::new();
+        http.enforce_http(false);
+        Ok(Self { http, tls })
+    }
+}
+
+fn ensure_target_port(dst: &http::Uri) -> Result<http::Uri, String> {
+    if dst.port_u16().is_some() {
+        return Ok(dst.clone());
+    }
+    let default_port = if dst.scheme() == Some(&http::uri::Scheme::HTTPS) {
+        443
+    } else {
+        80
+    };
+    let scheme = dst
+        .scheme_str()
+        .ok_or_else(|| "target URL is missing a scheme".to_string())?;
+    let host = dst
+        .host()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| "target URL is missing a host".to_string())?;
+    let host_part = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    let path = dst.path_and_query().map_or("", |pq| pq.as_str());
+    format!("{scheme}://{host_part}:{default_port}{path}")
+        .parse::<http::Uri>()
+        .map_err(|e| format!("building target URL: {e}"))
+}
+
+impl tower::Service<http::Uri> for ProxyConnector {
+    type Response = ProviderStream;
+    type Error = tower::BoxError;
+    type Future =
+        std::pin::Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        self.http.poll_ready(cx).map_err(Into::into)
+    }
+
+    fn call(&mut self, dst: http::Uri) -> Self::Future {
+        use hyper_util::client::legacy::connect::proxy::{SocksV5, Tunnel};
+        use tower::ServiceExt;
+
+        let http = self.http.clone();
+        let tls = self.tls.clone();
+        Box::pin(async move {
+            let dst_is_https = match dst.scheme() {
+                Some(scheme) if scheme == &http::uri::Scheme::HTTPS => true,
+                Some(scheme) if scheme == &http::uri::Scheme::HTTP => false,
+                Some(scheme) => return Err(format!("unsupported scheme {scheme}").into()),
+                None => return Err("missing scheme".into()),
+            };
+
+            match crate::k8s::proxy::resolve_env(&dst) {
+                None => {
+                    let connector = hyper_rustls::HttpsConnectorBuilder::new()
+                        .with_tls_config(tls)
+                        .https_or_http()
+                        .enable_http1()
+                        .wrap_connector(http);
+                    let io = connector.oneshot(dst).await?;
+                    Ok(ProviderStream::single(io, false))
+                }
+                Some(proxy)
+                    if proxy.scheme_str().is_some_and(|s| {
+                        s.eq_ignore_ascii_case("socks5") || s.eq_ignore_ascii_case("socks5h")
+                    }) =>
+                {
+                    let normalized = crate::k8s::proxy::normalize_socks5_proxy(&proxy)?;
+                    let socks = crate::k8s::proxy::socks5_with_auth(
+                        &proxy,
+                        SocksV5::new(normalized, http),
+                    )?;
+                    // `hyper-util`'s `SocksV5::call` defaults omitted target ports to 443 even for `http://`.
+                    let target = ensure_target_port(&dst)?;
+                    let connector = hyper_rustls::HttpsConnectorBuilder::new()
+                        .with_tls_config(tls)
+                        .https_or_http()
+                        .enable_http1()
+                        .wrap_connector(socks);
+                    let io = connector.oneshot(target).await?;
+                    Ok(ProviderStream::single(io, false))
+                }
+                Some(proxy)
+                    if proxy
+                        .scheme_str()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("http")) =>
+                {
+                    let clean = crate::k8s::proxy::strip_userinfo(&proxy)?;
+                    if dst_is_https {
+                        let tunnel =
+                            crate::k8s::proxy::tunnel_with_auth(&proxy, Tunnel::new(clean, http))?;
+                        let connector = hyper_rustls::HttpsConnectorBuilder::new()
+                            .with_tls_config(tls)
+                            .https_only()
+                            .enable_http1()
+                            .wrap_connector(tunnel);
+                        let io = connector.oneshot(dst).await?;
+                        Ok(ProviderStream::single(io, false))
+                    } else {
+                        let io = http.oneshot(clean).await?;
+                        Ok(ProviderStream::single(
+                            hyper_rustls::MaybeHttpsStream::Http(io),
+                            true,
+                        ))
+                    }
+                }
+                Some(proxy)
+                    if proxy
+                        .scheme_str()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("https")) =>
+                {
+                    let clean = crate::k8s::proxy::strip_userinfo(&proxy)?;
+                    let proxy_https = hyper_rustls::HttpsConnectorBuilder::new()
+                        .with_tls_config(tls.clone())
+                        .https_only()
+                        .enable_http1()
+                        .wrap_connector(http);
+                    if dst_is_https {
+                        let tunnel = crate::k8s::proxy::tunnel_with_auth(
+                            &proxy,
+                            Tunnel::new(clean, proxy_https),
+                        )?;
+                        let connector = hyper_rustls::HttpsConnectorBuilder::new()
+                            .with_tls_config(tls)
+                            .https_only()
+                            .enable_http1()
+                            .wrap_connector(tunnel);
+                        let io = connector.oneshot(dst).await?;
+                        Ok(ProviderStream::nested(io))
+                    } else {
+                        let io = proxy_https.oneshot(clean).await?;
+                        Ok(ProviderStream::single(io, true))
+                    }
+                }
+                Some(proxy) => {
+                    Err(format!("unsupported proxy protocol: {:?}", proxy.scheme_str()).into())
+                }
+            }
+        })
+    }
+}
+
 fn direct_client() -> Result<DirectHttpClient, String> {
     static CLIENT: std::sync::OnceLock<Result<DirectHttpClient, String>> =
         std::sync::OnceLock::new();
     CLIENT
         .get_or_init(|| {
-            let https = hyper_rustls::HttpsConnectorBuilder::new()
-                .with_native_roots()
-                .map_err(|e| format!("loading system TLS roots: {e}"))?
-                .https_or_http()
-                .enable_http1()
-                .build();
-            let mut connector = hyper_timeout::TimeoutConnector::new(https);
+            let mut connector = hyper_timeout::TimeoutConnector::new(ProxyConnector::new()?);
             connector
                 .set_connect_timeout(Some(std::time::Duration::from_secs(CONNECT_TIMEOUT_SECS)));
             connector.set_write_timeout(Some(std::time::Duration::from_secs(WRITE_TIMEOUT_SECS)));
@@ -1455,6 +1710,29 @@ fn direct_client() -> Result<DirectHttpClient, String> {
             )
         })
         .clone()
+}
+
+async fn send_direct_request(
+    mut req: hyper::Request<Full<Bytes>>,
+    url: &str,
+) -> Result<hyper::Response<hyper::body::Incoming>, String> {
+    let client = direct_client()?;
+    if req.uri().scheme() == Some(&http::uri::Scheme::HTTP)
+        && let Some(proxy) = crate::k8s::proxy::resolve_env(req.uri())
+        && proxy
+            .scheme_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https"))
+        && let Some(auth) =
+            crate::k8s::proxy::basic_auth_header(&proxy).map_err(|e| format!("{url}: {e}"))?
+    {
+        req.headers_mut()
+            .entry(http::header::PROXY_AUTHORIZATION)
+            .or_insert(auth);
+    }
+    client
+        .request(req)
+        .await
+        .map_err(|e| format!("{url}: {:#}", anyhow::Error::from(e)))
 }
 
 async fn read_bounded_body<B>(mut body: B, limit: usize) -> Result<Vec<u8>, String>
@@ -2338,7 +2616,6 @@ impl MetricsProvider {
                 Ok(String::from_utf8_lossy(&body).into_owned())
             }
             Transport::Direct { url } => {
-                let http_client = direct_client()?;
                 let full = format!("{url}/api/v1/query");
                 let mut req = hyper::Request::post(&full).header(
                     http::header::CONTENT_TYPE,
@@ -2350,10 +2627,7 @@ impl MetricsProvider {
                 let req = req
                     .body(Full::new(Bytes::from(form_body(&params))))
                     .map_err(|e| format!("building request: {e}"))?;
-                let resp = http_client
-                    .request(req)
-                    .await
-                    .map_err(|e| format!("{full}: {e}"))?;
+                let resp = send_direct_request(req, &full).await?;
                 let status = resp.status();
                 if !status.is_success() {
                     let body = read_error_body(resp.into_body(), MAX_ERROR_BODY_BYTES).await;
