@@ -28,7 +28,7 @@ mod discovery;
 pub(crate) mod kubeconfig;
 pub use kubeconfig::DEFAULT_CONTEXT;
 pub mod portforward;
-mod proxy;
+pub(crate) mod proxy;
 mod table;
 
 pub(crate) async fn build_client(

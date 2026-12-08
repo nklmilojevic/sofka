@@ -220,27 +220,25 @@ pub fn compile(cfg: Option<&LogProviderConfig>) -> (Option<LogProvider>, Vec<Str
         }
     };
 
-    let url = cfg.url.trim().trim_end_matches('/').to_string();
-    if !url.is_empty() && !(url.starts_with("http://") || url.starts_with("https://")) {
-        warnings.push(format!(
-            "providers.logs: url {:?} must start with http:// or https:// (or be omitted for autodiscovery)",
-            cfg.url
-        ));
-        return (None, warnings);
-    }
+    let url = match parse_direct_url("providers.logs", &cfg.url) {
+        Ok(url) => url,
+        Err(warning) => {
+            warnings.push(warning);
+            return (None, warnings);
+        }
+    };
     let Some(auth) = compile_auth(
         "providers.logs",
         cfg.auth.as_deref(),
-        &url,
+        url.as_deref().unwrap_or(""),
         &cfg.headers,
         &mut warnings,
     ) else {
         return (None, warnings);
     };
-    let transport = if url.is_empty() {
-        Transport::Auto
-    } else {
-        Transport::Direct { url, auth }
+    let transport = match url {
+        None => Transport::Auto,
+        Some(url) => Transport::Direct { url, auth },
     };
 
     let lookback_label = cfg
@@ -1442,13 +1440,11 @@ impl LogProvider {
         params: &[(&str, &str)],
         auth_header: Option<http::HeaderValue>,
     ) -> Result<hyper::Response<hyper::body::Incoming>, FetchError> {
-        let client = direct_client().map_err(FetchError::Other)?;
         let (url, req) =
             build_direct_get_request_with_auth(base, &self.headers, path, params, auth_header)?;
-        client
-            .request(req)
+        send_direct_request(req, &url)
             .await
-            .map_err(|e| FetchError::Other(format!("{url}: {e}")))
+            .map_err(FetchError::Other)
     }
 
     fn proxy_get_request(
@@ -1558,13 +1554,11 @@ impl LogProvider {
         params: &[(&str, &str)],
         auth_header: Option<http::HeaderValue>,
     ) -> Result<hyper::Response<hyper::body::Incoming>, FetchError> {
-        let client = direct_client().map_err(FetchError::Other)?;
         let (url, req) =
             build_direct_post_request_with_auth(base, &self.headers, path, params, auth_header)?;
-        client
-            .request(req)
+        send_direct_request(req, &url)
             .await
-            .map_err(|e| FetchError::Other(format!("{url}: {e}")))
+            .map_err(FetchError::Other)
     }
 
     fn proxy_request(
@@ -1711,28 +1705,259 @@ async fn build_direct_post_request(
 }
 
 type DirectHttpClient = hyper_util::client::legacy::Client<
-    hyper_timeout::TimeoutConnector<
-        hyper_rustls::HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>,
-    >,
+    hyper_timeout::TimeoutConnector<ProxyConnector>,
     Full<Bytes>,
 >;
 
-// The hyper client for direct-transport requests, built once per process.
-// `with_native_roots()` reads and parses the system root store from disk —
-// per request that dwarfed the request itself — and one client also pools
-// connections across the burst of queries right-sizing sends.
+type SingleIo = hyper_rustls::MaybeHttpsStream<hyper_util::rt::TokioIo<tokio::net::TcpStream>>;
+
+struct ProviderStream {
+    io: Box<hyper_rustls::MaybeHttpsStream<SingleIo>>,
+    proxied: bool,
+}
+
+impl ProviderStream {
+    fn single(io: SingleIo, proxied: bool) -> Self {
+        Self {
+            io: Box::new(hyper_rustls::MaybeHttpsStream::Http(io)),
+            proxied,
+        }
+    }
+
+    fn nested(io: hyper_rustls::MaybeHttpsStream<SingleIo>) -> Self {
+        Self {
+            io: Box::new(io),
+            proxied: false,
+        }
+    }
+}
+
+impl hyper::rt::Read for ProviderStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: hyper::rt::ReadBufCursor<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut *self.io).poll_read(cx, buf)
+    }
+}
+
+impl hyper::rt::Write for ProviderStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut *self.io).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut *self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut *self.io).poll_shutdown(cx)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut *self.io).poll_write_vectored(cx, bufs)
+    }
+}
+
+impl hyper_util::client::legacy::connect::Connection for ProviderStream {
+    fn connected(&self) -> hyper_util::client::legacy::connect::Connected {
+        let info = self.io.connected();
+        if self.proxied { info.proxy(true) } else { info }
+    }
+}
+
+#[derive(Clone)]
+struct ProxyConnector {
+    http: hyper_util::client::legacy::connect::HttpConnector,
+    tls: rustls::ClientConfig,
+}
+
+impl ProxyConnector {
+    fn new() -> Result<Self, String> {
+        use hyper_rustls::ConfigBuilderExt;
+
+        if rustls::crypto::CryptoProvider::get_default().is_none() {
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        }
+        let tls = rustls::ClientConfig::builder()
+            .with_native_roots()
+            .map_err(|e| format!("loading system TLS roots: {e}"))?
+            .with_no_client_auth();
+        let mut http = hyper_util::client::legacy::connect::HttpConnector::new();
+        http.enforce_http(false);
+        Ok(Self { http, tls })
+    }
+}
+
+fn ensure_target_port(dst: &http::Uri) -> Result<http::Uri, String> {
+    if dst.port_u16().is_some() {
+        return Ok(dst.clone());
+    }
+    let default_port = if dst.scheme() == Some(&http::uri::Scheme::HTTPS) {
+        443
+    } else {
+        80
+    };
+    let scheme = dst
+        .scheme_str()
+        .ok_or_else(|| "target URL is missing a scheme".to_string())?;
+    let host = dst
+        .host()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| "target URL is missing a host".to_string())?;
+    let host_part = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    let path = dst.path_and_query().map_or("", |pq| pq.as_str());
+    format!("{scheme}://{host_part}:{default_port}{path}")
+        .parse::<http::Uri>()
+        .map_err(|e| format!("building target URL: {e}"))
+}
+
+impl tower::Service<http::Uri> for ProxyConnector {
+    type Response = ProviderStream;
+    type Error = tower::BoxError;
+    type Future =
+        std::pin::Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        self.http.poll_ready(cx).map_err(Into::into)
+    }
+
+    fn call(&mut self, dst: http::Uri) -> Self::Future {
+        use hyper_util::client::legacy::connect::proxy::{SocksV5, Tunnel};
+        use tower::ServiceExt;
+
+        let http = self.http.clone();
+        let tls = self.tls.clone();
+        Box::pin(async move {
+            let dst_is_https = match dst.scheme() {
+                Some(scheme) if scheme == &http::uri::Scheme::HTTPS => true,
+                Some(scheme) if scheme == &http::uri::Scheme::HTTP => false,
+                Some(scheme) => return Err(format!("unsupported scheme {scheme}").into()),
+                None => return Err("missing scheme".into()),
+            };
+
+            match crate::k8s::proxy::resolve_env(&dst)? {
+                None => {
+                    let connector = hyper_rustls::HttpsConnectorBuilder::new()
+                        .with_tls_config(tls)
+                        .https_or_http()
+                        .enable_http1()
+                        .wrap_connector(http);
+                    let io = connector.oneshot(dst).await?;
+                    Ok(ProviderStream::single(io, false))
+                }
+                Some(proxy)
+                    if proxy.scheme_str().is_some_and(|s| {
+                        s.eq_ignore_ascii_case("socks5") || s.eq_ignore_ascii_case("socks5h")
+                    }) =>
+                {
+                    let normalized = crate::k8s::proxy::normalize_socks5_proxy(&proxy)?;
+                    let socks = crate::k8s::proxy::socks5_with_auth(
+                        &proxy,
+                        SocksV5::new(normalized, http),
+                    )?;
+                    // `hyper-util`'s `SocksV5::call` defaults omitted target ports to 443 even for `http://`.
+                    let target = ensure_target_port(&dst)?;
+                    let connector = hyper_rustls::HttpsConnectorBuilder::new()
+                        .with_tls_config(tls)
+                        .https_or_http()
+                        .enable_http1()
+                        .wrap_connector(socks);
+                    let io = connector.oneshot(target).await?;
+                    Ok(ProviderStream::single(io, false))
+                }
+                Some(proxy)
+                    if proxy
+                        .scheme_str()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("http")) =>
+                {
+                    let clean = crate::k8s::proxy::strip_userinfo(&proxy)?;
+                    if dst_is_https {
+                        let tunnel =
+                            crate::k8s::proxy::tunnel_with_auth(&proxy, Tunnel::new(clean, http))?;
+                        let connector = hyper_rustls::HttpsConnectorBuilder::new()
+                            .with_tls_config(tls)
+                            .https_only()
+                            .enable_http1()
+                            .wrap_connector(tunnel);
+                        let io = connector.oneshot(dst).await?;
+                        Ok(ProviderStream::single(io, false))
+                    } else {
+                        let io = http.oneshot(clean).await?;
+                        Ok(ProviderStream::single(
+                            hyper_rustls::MaybeHttpsStream::Http(io),
+                            true,
+                        ))
+                    }
+                }
+                Some(proxy)
+                    if proxy
+                        .scheme_str()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("https")) =>
+                {
+                    let clean = crate::k8s::proxy::strip_userinfo(&proxy)?;
+                    let proxy_https = hyper_rustls::HttpsConnectorBuilder::new()
+                        .with_tls_config(tls.clone())
+                        .https_only()
+                        .enable_http1()
+                        .wrap_connector(http);
+                    if dst_is_https {
+                        let tunnel = crate::k8s::proxy::tunnel_with_auth(
+                            &proxy,
+                            Tunnel::new(clean, proxy_https),
+                        )?;
+                        let connector = hyper_rustls::HttpsConnectorBuilder::new()
+                            .with_tls_config(tls)
+                            .https_only()
+                            .enable_http1()
+                            .wrap_connector(tunnel);
+                        let io = connector.oneshot(dst).await?;
+                        Ok(ProviderStream::nested(io))
+                    } else {
+                        let io = proxy_https.oneshot(clean).await?;
+                        Ok(ProviderStream::single(io, true))
+                    }
+                }
+                Some(proxy) => {
+                    Err(format!("unsupported proxy protocol: {:?}", proxy.scheme_str()).into())
+                }
+            }
+        })
+    }
+}
+
 fn direct_client() -> Result<DirectHttpClient, String> {
     static CLIENT: std::sync::OnceLock<Result<DirectHttpClient, String>> =
         std::sync::OnceLock::new();
     CLIENT
         .get_or_init(|| {
-            let https = hyper_rustls::HttpsConnectorBuilder::new()
-                .with_native_roots()
-                .map_err(|e| format!("loading system TLS roots: {e}"))?
-                .https_or_http()
-                .enable_http1()
-                .build();
-            let mut connector = hyper_timeout::TimeoutConnector::new(https);
+            let mut connector = hyper_timeout::TimeoutConnector::new(ProxyConnector::new()?);
             connector
                 .set_connect_timeout(Some(std::time::Duration::from_secs(CONNECT_TIMEOUT_SECS)));
             connector.set_write_timeout(Some(std::time::Duration::from_secs(WRITE_TIMEOUT_SECS)));
@@ -1742,6 +1967,67 @@ fn direct_client() -> Result<DirectHttpClient, String> {
             )
         })
         .clone()
+}
+
+fn parse_direct_url(section: &str, raw: &str) -> Result<Option<String>, String> {
+    let url = raw.trim().trim_end_matches('/').to_string();
+    if url.is_empty() {
+        return Ok(None);
+    }
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err(format!(
+            "{section}: url must start with http:// or https:// (or be omitted for autodiscovery)"
+        ));
+    }
+    let uri = url
+        .parse::<http::Uri>()
+        .map_err(|_| format!("{section}: url is not a valid HTTP/HTTPS URL"))?;
+    let Some(authority) = uri.authority() else {
+        return Err(format!("{section}: url is missing a host"));
+    };
+    if authority.as_str().contains('@') {
+        return Err(format!(
+            "{section}: url must not contain credentials (userinfo); configure [{section}.headers] instead"
+        ));
+    }
+    if uri.host().is_none_or(str::is_empty) {
+        return Err(format!("{section}: url is missing a host"));
+    }
+    Ok(Some(url))
+}
+
+async fn send_direct_request(
+    mut req: hyper::Request<Full<Bytes>>,
+    url: &str,
+) -> Result<hyper::Response<hyper::body::Incoming>, String> {
+    if req
+        .uri()
+        .authority()
+        .is_some_and(|authority| authority.as_str().contains('@'))
+    {
+        return Err(
+            "provider URL must not contain credentials (userinfo); configure provider headers instead"
+                .into(),
+        );
+    }
+    let client = direct_client()?;
+    let proxy = crate::k8s::proxy::resolve_env(req.uri()).map_err(|e| format!("{url}: {e}"))?;
+    if req.uri().scheme() == Some(&http::uri::Scheme::HTTP)
+        && let Some(proxy) = proxy
+        && proxy
+            .scheme_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https"))
+        && let Some(auth) =
+            crate::k8s::proxy::basic_auth_header(&proxy).map_err(|e| format!("{url}: {e}"))?
+    {
+        req.headers_mut()
+            .entry(http::header::PROXY_AUTHORIZATION)
+            .or_insert(auth);
+    }
+    client
+        .request(req)
+        .await
+        .map_err(|e| format!("{url}: {:#}", anyhow::Error::from(e)))
 }
 
 async fn read_bounded_body<B>(mut body: B, limit: usize) -> Result<Vec<u8>, String>
@@ -2472,27 +2758,25 @@ pub fn compile_metrics(
         }
     }
 
-    let url = cfg.url.trim().trim_end_matches('/').to_string();
-    if !url.is_empty() && !(url.starts_with("http://") || url.starts_with("https://")) {
-        warnings.push(format!(
-            "providers.metrics: url {:?} must start with http:// or https:// (or be omitted for autodiscovery)",
-            cfg.url
-        ));
-        return (None, warnings);
-    }
+    let url = match parse_direct_url("providers.metrics", &cfg.url) {
+        Ok(url) => url,
+        Err(warning) => {
+            warnings.push(warning);
+            return (None, warnings);
+        }
+    };
     let Some(auth) = compile_auth(
         "providers.metrics",
         cfg.auth.as_deref(),
-        &url,
+        url.as_deref().unwrap_or(""),
         &cfg.headers,
         &mut warnings,
     ) else {
         return (None, warnings);
     };
-    let transport = if url.is_empty() {
-        Transport::Auto
-    } else {
-        Transport::Direct { url, auth }
+    let transport = match url {
+        None => Transport::Auto,
+        Some(url) => Transport::Direct { url, auth },
     };
 
     let window = cfg
@@ -2694,7 +2978,6 @@ impl MetricsProvider {
                         Some(header)
                     }
                 };
-                let http_client = direct_client()?;
                 let (full, req) = build_direct_post_request_with_auth(
                     url,
                     &self.headers,
@@ -2703,10 +2986,7 @@ impl MetricsProvider {
                     auth_header,
                 )
                 .map_err(FetchError::into_message)?;
-                let resp = http_client
-                    .request(req)
-                    .await
-                    .map_err(|e| format!("{full}: {e}"))?;
+                let resp = send_direct_request(req, &full).await?;
                 let status = resp.status();
                 if !status.is_success() {
                     let body = read_error_body(resp.into_body(), MAX_ERROR_BODY_BYTES).await;
@@ -4340,6 +4620,74 @@ mod tests {
             .unwrap()
             .expect("tail closed immediately");
         assert!(!entry.msg.is_empty());
+    }
+
+    #[test]
+    fn explicit_provider_urls_reject_userinfo_without_echoing_credentials() {
+        for raw_url in [
+            "http://alice:supersecret@loki.example.com",
+            "https://token123@loki.example.com:3100",
+            "http://:secret@loki.example.com",
+            "http://alice:pa%40ss@loki.example.com/prefix",
+        ] {
+            let (log_provider, log_warnings) =
+                compile(Some(&cfg(&format!("type = \"loki\"\nurl = \"{raw_url}\""))));
+            assert!(log_provider.is_none(), "{raw_url}");
+            assert_eq!(log_warnings.len(), 1, "{raw_url}: {log_warnings:?}");
+            assert!(
+                log_warnings[0].contains("[providers.logs.headers]"),
+                "{log_warnings:?}"
+            );
+            for leaked in ["alice", "supersecret", "token123", "secret", "pa%40ss"] {
+                assert!(
+                    !log_warnings[0].contains(leaked),
+                    "warning leaked {leaked:?}: {log_warnings:?}"
+                );
+            }
+
+            let mcfg: crate::config::MetricsProviderConfig =
+                toml::from_str(&format!("type = \"prometheus\"\nurl = \"{raw_url}\"")).unwrap();
+            let (metrics_provider, metrics_warnings) = compile_metrics(Some(&mcfg));
+            assert!(metrics_provider.is_none(), "{raw_url}");
+            assert_eq!(metrics_warnings.len(), 1, "{raw_url}: {metrics_warnings:?}");
+            assert!(
+                metrics_warnings[0].contains("[providers.metrics.headers]"),
+                "{metrics_warnings:?}"
+            );
+            for leaked in ["alice", "supersecret", "token123", "secret", "pa%40ss"] {
+                assert!(
+                    !metrics_warnings[0].contains(leaked),
+                    "warning leaked {leaked:?}: {metrics_warnings:?}"
+                );
+            }
+        }
+
+        let (at_in_path, warnings) = compile(Some(&cfg(
+            "type = \"loki\"\nurl = \"https://loki.example.com/tenant@1\"",
+        )));
+        assert!(at_in_path.is_some());
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        let (ipv6, warnings) = compile(Some(&cfg("type = \"loki\"\nurl = \"http://[::1]:3100\"")));
+        assert!(ipv6.is_some());
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[tokio::test]
+    async fn send_direct_request_rejects_userinfo_without_echoing_url() {
+        let req =
+            hyper::Request::get("http://alice:supersecret@loki.example.invalid/loki/api/v1/labels")
+                .body(Full::new(Bytes::new()))
+                .unwrap();
+        let err = send_direct_request(
+            req,
+            "http://alice:supersecret@loki.example.invalid/loki/api/v1/labels",
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("credentials (userinfo)"), "{err}");
+        assert!(!err.contains("alice"), "{err}");
+        assert!(!err.contains("supersecret"), "{err}");
     }
 
     #[test]

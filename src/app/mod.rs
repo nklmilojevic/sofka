@@ -1348,7 +1348,6 @@ impl MetricsBackendState {
         }
     }
 }
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogLookback {
     Tail,
