@@ -301,8 +301,8 @@ impl App {
         } else {
             None
         };
-        if remote.is_some() && !matches!(res.as_str(), "pods" | "services") {
-            self.flash_warn("plugin port-forward requires a pod or service");
+        if remote.is_some() && !self.action_applies(Action::PortForward) {
+            self.flash_warn("plugin port-forward requires a pod, service, or workload");
             return;
         }
         let jobs: Vec<crate::plugins::Job> = targets
@@ -374,10 +374,15 @@ impl App {
                     }
                     request
                 });
-                let forward = remote.map(|remote| {
-                    let target = format!("{}/{name}", if res == "pods" { "pod" } else { "svc" });
+                let forward = remote.and_then(|remote| {
+                    let expected =
+                        crate::k8s::portforward::ForwardTarget::from_kind_plural(&res, name)?;
+                    let target = expected.display_label();
                     let local = self.port_forwards.iter().find_map(|pf| {
-                        let same = pf.target == target || (res == "pods" && pf.target == *name);
+                        let same = crate::k8s::portforward::ForwardTarget::parse(&pf.target)
+                            .ok()
+                            .as_ref()
+                            == Some(&expected);
                         if pf.context != self.cluster.context
                             || pf.cluster_url != self.cluster.cluster_url
                             || pf.ns != *ns
@@ -404,7 +409,7 @@ impl App {
                     } else {
                         ns.clone()
                     };
-                    crate::plugins::Forward {
+                    Some(crate::plugins::Forward {
                         backend: std::sync::Arc::new(
                             crate::k8s::portforward::KubeBackend::from_watch(
                                 self.pf_client.subscribe(),
@@ -414,7 +419,7 @@ impl App {
                         target,
                         remote,
                         local,
-                    }
+                    })
                 });
                 crate::plugins::Job {
                     label: name.clone(),

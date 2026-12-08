@@ -458,7 +458,7 @@ pub(super) fn header_hints(app: &App) -> Vec<Line<'static>> {
         return Vec::new();
     }
     let mut lines = match app.kind_plural.as_str() {
-        "pods" => vec![
+        "pods" if app.action_applies(Action::PortForward) => vec![
             hint_line(
                 app,
                 &[
@@ -500,7 +500,7 @@ pub(super) fn header_hints(app: &App) -> Vec<Line<'static>> {
                 ],
             ),
         ],
-        "deployments" => vec![
+        "deployments" if app.action_applies(Action::PortForward) => vec![
             hint_line(
                 app,
                 &[
@@ -538,7 +538,7 @@ pub(super) fn header_hints(app: &App) -> Vec<Line<'static>> {
                 &[(Action::RolloutPause, "pause"), (Action::Delete, "delete")],
             ),
         ],
-        "statefulsets" => vec![
+        "statefulsets" if app.action_applies(Action::PortForward) => vec![
             hint_line(
                 app,
                 &[
@@ -573,7 +573,7 @@ pub(super) fn header_hints(app: &App) -> Vec<Line<'static>> {
             ),
             hint_line(app, &[(Action::Delete, "delete")]),
         ],
-        "daemonsets" => vec![
+        "daemonsets" if app.action_applies(Action::PortForward) => vec![
             hint_line(
                 app,
                 &[
@@ -599,10 +599,41 @@ pub(super) fn header_hints(app: &App) -> Vec<Line<'static>> {
             ),
             hint_line(
                 app,
-                &[(Action::Explain, "explain"), (Action::Delete, "delete")],
+                &[
+                    (Action::Explain, "explain"),
+                    (Action::PortForward, "port-fwd"),
+                    (Action::Delete, "delete"),
+                ],
             ),
         ],
-        "replicasets" | "jobs" => vec![
+        "replicasets" if app.action_applies(Action::PortForward) => vec![
+            hint_line(
+                app,
+                &[
+                    (Action::Open, "pods"),
+                    (Action::Logs, "logs"),
+                    (Action::Events, "events"),
+                ],
+            ),
+            hint_line(
+                app,
+                &[
+                    (Action::Yaml, "yaml"),
+                    (Action::Describe, "describe"),
+                    (Action::Edit, "edit"),
+                ],
+            ),
+            hint_line(
+                app,
+                &[
+                    (Action::Explain, "explain"),
+                    (Action::Owner, "owner"),
+                    (Action::PortForward, "port-fwd"),
+                ],
+            ),
+            hint_line(app, &[(Action::Delete, "delete")]),
+        ],
+        "jobs" => vec![
             hint_line(
                 app,
                 &[
@@ -628,7 +659,7 @@ pub(super) fn header_hints(app: &App) -> Vec<Line<'static>> {
                 ],
             ),
         ],
-        "services" => vec![
+        "services" if app.action_applies(Action::PortForward) => vec![
             hint_line(
                 app,
                 &[(Action::Open, "pods"), (Action::PortForward, "port-fwd")],

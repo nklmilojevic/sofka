@@ -42,6 +42,38 @@ pub enum ForwardTarget {
 }
 
 impl ForwardTarget {
+    pub const SUPPORTED_PLURALS: &[&str] = &[
+        "pods",
+        "services",
+        "deployments",
+        "statefulsets",
+        "daemonsets",
+        "replicasets",
+    ];
+
+    pub fn from_kind_plural(kind_plural: &str, name: impl Into<String>) -> Option<Self> {
+        let name = name.into();
+        match kind_plural {
+            "pods" => Some(Self::Pod(name)),
+            "services" => Some(Self::Service(name)),
+            "deployments" => Some(Self::Deployment(name)),
+            "statefulsets" => Some(Self::StatefulSet(name)),
+            "daemonsets" => Some(Self::DaemonSet(name)),
+            "replicasets" => Some(Self::ReplicaSet(name)),
+            _ => None,
+        }
+    }
+
+    pub fn matches_group_and_plural(group: &str, kind_plural: &str) -> bool {
+        match kind_plural {
+            "pods" | "services" => group.is_empty(),
+            "deployments" | "statefulsets" | "daemonsets" | "replicasets" => {
+                matches!(group, "apps" | "extensions")
+            }
+            _ => false,
+        }
+    }
+
     pub fn parse(raw: &str) -> Result<Self, String> {
         let trimmed = raw.trim();
         if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
@@ -2989,5 +3021,89 @@ mod tests {
         handle.stop();
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok());
+    }
+
+    #[test]
+    fn supported_plurals_roundtrip_through_display_and_parse() {
+        assert_eq!(
+            ForwardTarget::SUPPORTED_PLURALS,
+            &[
+                "pods",
+                "services",
+                "deployments",
+                "statefulsets",
+                "daemonsets",
+                "replicasets",
+            ]
+        );
+        for &plural in ForwardTarget::SUPPORTED_PLURALS {
+            let target = ForwardTarget::from_kind_plural(plural, "web")
+                .unwrap_or_else(|| panic!("expected ForwardTarget for {plural}"));
+            let label = target.display_label();
+            assert_eq!(
+                ForwardTarget::parse(&label),
+                Ok(target),
+                "round-trip failed for {plural} ({label})"
+            );
+        }
+        assert_eq!(
+            ForwardTarget::from_kind_plural("pods", "web"),
+            Some(ForwardTarget::Pod("web".into()))
+        );
+        assert_eq!(
+            ForwardTarget::from_kind_plural("services", "web"),
+            Some(ForwardTarget::Service("web".into()))
+        );
+        assert_eq!(
+            ForwardTarget::from_kind_plural("deployments", "web"),
+            Some(ForwardTarget::Deployment("web".into()))
+        );
+        assert_eq!(
+            ForwardTarget::from_kind_plural("statefulsets", "web"),
+            Some(ForwardTarget::StatefulSet("web".into()))
+        );
+        assert_eq!(
+            ForwardTarget::from_kind_plural("daemonsets", "web"),
+            Some(ForwardTarget::DaemonSet("web".into()))
+        );
+        assert_eq!(
+            ForwardTarget::from_kind_plural("replicasets", "web"),
+            Some(ForwardTarget::ReplicaSet("web".into()))
+        );
+        for unsupported in ["jobs", "cronjobs", "configmaps", "workloads", ""] {
+            assert_eq!(
+                ForwardTarget::from_kind_plural(unsupported, "web"),
+                None,
+                "unexpected ForwardTarget for {unsupported}"
+            );
+        }
+    }
+
+    #[test]
+    fn matches_group_and_plural_checks_builtin_api_groups() {
+        assert!(ForwardTarget::matches_group_and_plural("", "pods"));
+        assert!(ForwardTarget::matches_group_and_plural("", "services"));
+        assert!(!ForwardTarget::matches_group_and_plural("apps", "pods"));
+        assert!(!ForwardTarget::matches_group_and_plural(
+            "serving.knative.dev",
+            "services"
+        ));
+        for plural in ["deployments", "statefulsets", "daemonsets", "replicasets"] {
+            assert!(ForwardTarget::matches_group_and_plural("apps", plural));
+            assert!(ForwardTarget::matches_group_and_plural(
+                "extensions",
+                plural
+            ));
+            assert!(!ForwardTarget::matches_group_and_plural("", plural));
+            assert!(!ForwardTarget::matches_group_and_plural(
+                "example.com",
+                plural
+            ));
+        }
+        assert!(!ForwardTarget::matches_group_and_plural("batch", "jobs"));
+        assert!(!ForwardTarget::matches_group_and_plural(
+            "batch", "cronjobs"
+        ));
+        assert!(!ForwardTarget::matches_group_and_plural("", "workloads"));
     }
 }

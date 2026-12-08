@@ -75,7 +75,7 @@ impl App {
         }
     }
 
-    pub(super) fn watched_plural<'a>(&'a self, key: &'a str) -> &'a str {
+    pub(crate) fn watched_plural<'a>(&'a self, key: &'a str) -> &'a str {
         if self.workloads.is_some() {
             key.split_once('/').map_or(key, |(plural, _)| plural)
         } else {

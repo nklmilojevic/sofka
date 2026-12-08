@@ -3324,6 +3324,459 @@ async fn port_forward_marker_renders_in_table() {
     );
 }
 
+#[tokio::test]
+async fn workload_port_forward_picker_and_start_for_all_workload_kinds() {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    for (plural, kind, prefix) in [
+        ("deployments", "Deployment", "deploy"),
+        ("statefulsets", "StatefulSet", "sts"),
+        ("daemonsets", "DaemonSet", "ds"),
+        ("replicasets", "ReplicaSet", "rs"),
+    ] {
+        let (mut app, _rx) = test_app();
+        app.cluster.register_kind("apps", kind, plural, true);
+        app.switch_kind(plural);
+        apply(
+            &mut app,
+            json!({
+                "apiVersion": "apps/v1", "kind": kind,
+                "metadata": {"name": "alpha", "namespace": "default", "resourceVersion": "1"},
+                "spec": {
+                    "template": {
+                        "spec": {
+                            "containers": [{
+                                "name": "app",
+                                "ports": [
+                                    {"containerPort": 8080, "name": "http"},
+                                    {"containerPort": 53, "protocol": "UDP", "name": "dns"}
+                                ]
+                            }],
+                            "initContainers": [
+                                {
+                                    "name": "envoy",
+                                    "restartPolicy": "Always",
+                                    "ports": [{"containerPort": 15000, "name": "admin"}]
+                                },
+                                {
+                                    "name": "migrate",
+                                    "ports": [{"containerPort": 9999, "name": "oneshot"}]
+                                }
+                            ]
+                        }
+                    }
+                }
+            }),
+        );
+        apply(
+            &mut app,
+            json!({
+                "apiVersion": "apps/v1", "kind": kind,
+                "metadata": {"name": "beta", "namespace": "default", "resourceVersion": "1"},
+                "spec": {"template": {"spec": {"containers": [{"name": "app"}]}}}
+            }),
+        );
+        app.table_state.select(Some(0));
+
+        app.handle_key(press(KeyCode::Char('f'))).unwrap();
+        assert_eq!(app.mode, Mode::PortForwardPicker, "{plural}");
+        assert_eq!(
+            app.pf_picker_items.len(),
+            3,
+            "{plural}: {:?}",
+            app.pf_picker_items
+        );
+        assert!(app.pf_picker_items[0].contains("8080:8080"), "{plural}");
+        assert!(app.pf_picker_items[0].contains("app/http"), "{plural}");
+        assert!(app.pf_picker_items[1].contains("15000:15000"), "{plural}");
+        assert!(app.pf_picker_items[1].contains("envoy/admin"), "{plural}");
+        assert_eq!(app.pf_picker_items[2], "Custom…", "{plural}");
+        assert!(
+            !app.pf_picker_items
+                .iter()
+                .any(|item| item.contains("53") || item.contains("9999")),
+            "{plural}: {:?}",
+            app.pf_picker_items
+        );
+
+        app.handle_key(press(KeyCode::Enter)).unwrap();
+        assert_eq!(app.mode, Mode::Table, "{plural}");
+        assert_eq!(app.port_forwards.len(), 1, "{plural}");
+        assert_eq!(
+            app.port_forwards[0].target,
+            format!("{prefix}/alpha"),
+            "{plural}"
+        );
+        assert_eq!(app.port_forwards[0].ports, "8080:8080", "{plural}");
+
+        let mut term = Terminal::new(TestBackend::new(120, 32)).unwrap();
+        term.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+        let buffer = term.backend().buffer().clone();
+        let screen: String = (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let alpha_line = screen
+            .lines()
+            .find(|l| l.contains("alpha"))
+            .unwrap_or_else(|| panic!("alpha row missing for {plural}"));
+        assert!(alpha_line.contains("●"), "{plural}: {alpha_line}");
+        let beta_line = screen
+            .lines()
+            .find(|l| l.contains("beta"))
+            .unwrap_or_else(|| panic!("beta row missing for {plural}"));
+        assert!(!beta_line.contains("●"), "{plural}: {beta_line}");
+    }
+}
+
+#[tokio::test]
+async fn workload_port_forward_edit_local_port_and_custom_prompt() {
+    let (mut app, _rx) = test_app();
+    app.switch_kind("deployments");
+    apply(
+        &mut app,
+        json!({
+            "apiVersion": "apps/v1", "kind": "Deployment",
+            "metadata": {"name": "api", "namespace": "default", "resourceVersion": "1"},
+            "spec": {
+                "template": {
+                    "spec": {
+                        "containers": [{
+                            "name": "app",
+                            "ports": [{"containerPort": 8080, "name": "http"}]
+                        }]
+                    }
+                }
+            }
+        }),
+    );
+    app.table_state.select(Some(0));
+
+    app.handle_key(press(KeyCode::Char('f'))).unwrap();
+    assert_eq!(app.mode, Mode::PortForwardPicker);
+    app.handle_key(press(KeyCode::Char('e'))).unwrap();
+    assert_eq!(app.mode, Mode::Prompt);
+    assert_eq!(app.prompt_input, "8080");
+    app.handle_key(ctrl(KeyCode::Char('u'))).unwrap();
+    for ch in "18080".chars() {
+        app.handle_key(press(KeyCode::Char(ch))).unwrap();
+    }
+    app.handle_key(press(KeyCode::Enter)).unwrap();
+    assert_eq!(app.mode, Mode::Table);
+    assert_eq!(app.port_forwards.len(), 1);
+    assert_eq!(app.port_forwards[0].target, "deploy/api");
+    assert_eq!(app.port_forwards[0].ports, "18080:8080");
+
+    app.handle_key(press(KeyCode::Char('f'))).unwrap();
+    app.handle_key(press(KeyCode::Char('j'))).unwrap();
+    app.handle_key(press(KeyCode::Enter)).unwrap();
+    assert_eq!(app.mode, Mode::Prompt);
+    assert_eq!(app.prompt_label, "Remote port for api:");
+    for ch in "http".chars() {
+        app.handle_key(press(KeyCode::Char(ch))).unwrap();
+    }
+    app.handle_key(press(KeyCode::Enter)).unwrap();
+    assert_eq!(app.mode, Mode::Prompt);
+    assert_eq!(app.prompt_label, "Local port for api, remote http:");
+    for ch in "19090".chars() {
+        app.handle_key(press(KeyCode::Char(ch))).unwrap();
+    }
+    app.handle_key(press(KeyCode::Enter)).unwrap();
+    assert_eq!(app.mode, Mode::Table);
+    assert_eq!(app.port_forwards.len(), 2);
+    assert_eq!(app.port_forwards[1].target, "deploy/api");
+    assert_eq!(app.port_forwards[1].ports, "19090:http");
+}
+
+#[tokio::test]
+async fn has_port_forward_matches_saved_workload_target_spellings() {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    for (saved_target, plural, kind) in [
+        ("deployment/web", "deployments", "Deployment"),
+        ("deployments/web", "deployments", "Deployment"),
+        ("deploy/web", "deployments", "Deployment"),
+        ("statefulset/web", "statefulsets", "StatefulSet"),
+        ("statefulsets/web", "statefulsets", "StatefulSet"),
+        ("daemonset/web", "daemonsets", "DaemonSet"),
+        ("replicaset/web", "replicasets", "ReplicaSet"),
+    ] {
+        let (mut app, _rx) = test_app();
+        app.cluster.register_kind("apps", kind, plural, true);
+        app.switch_kind(plural);
+        apply(
+            &mut app,
+            json!({
+                "apiVersion": "apps/v1", "kind": kind,
+                "metadata": {"name": "web", "namespace": "default", "resourceVersion": "1"}
+            }),
+        );
+        app.port_forwards.push(mock_port_forward(
+            &app.cluster.context,
+            &app.cluster.cluster_url,
+            Some("saved".into()),
+            "default",
+            saved_target,
+            "8080:8080",
+            crate::k8s::portforward::ForwardState::Active {
+                pod: "web-0".into(),
+                remote_port: 8080,
+            },
+        ));
+        assert!(
+            app.has_port_forward("default", "web", plural),
+            "{saved_target}"
+        );
+        assert!(
+            !app.has_port_forward("default", "web", "pods"),
+            "{saved_target}"
+        );
+
+        let mut term = Terminal::new(TestBackend::new(120, 32)).unwrap();
+        term.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+        let buffer = term.backend().buffer().clone();
+        let screen: String = (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let row = screen
+            .lines()
+            .find(|l| l.contains("web"))
+            .unwrap_or_else(|| panic!("web row missing for {saved_target}"));
+        assert!(row.contains("●"), "{saved_target}: {row}");
+    }
+}
+
+#[tokio::test]
+async fn workloads_view_port_forward_starts_marks_and_rejects_jobs() {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    let (mut app, _rx) = test_app();
+    app.cluster
+        .register_kind("apps", "StatefulSet", "statefulsets", true);
+    app.cluster
+        .register_kind("apps", "DaemonSet", "daemonsets", true);
+    app.namespace = "default".into();
+    palette(&mut app, "wk");
+    assert!(app.workloads_active());
+
+    let push_workload = |app: &mut App, value: Value| {
+        let o = obj(value);
+        let partition = crate::app::workloads::group_plural(&o)
+            .unwrap()
+            .1
+            .to_string();
+        let key = crate::app::workloads::key(&o);
+        app.handle_msg(Msg::NamespaceWatch {
+            generation: app.generation,
+            namespace: partition,
+            event: Box::new(Msg::Applied {
+                generation: app.generation,
+                key,
+                obj: Box::new(o),
+            }),
+        });
+    };
+
+    push_workload(
+        &mut app,
+        json!({
+            "apiVersion": "apps/v1", "kind": "Deployment",
+            "metadata": {"name": "web-deploy", "namespace": "default"},
+            "spec": {"template": {"spec": {"containers": [{"name": "app", "ports": [{"containerPort": 8080}]}]}}}
+        }),
+    );
+    push_workload(
+        &mut app,
+        json!({
+            "apiVersion": "apps/v1", "kind": "StatefulSet",
+            "metadata": {"name": "db-sts", "namespace": "default"},
+            "spec": {"template": {"spec": {"containers": [{"name": "db", "ports": [{"containerPort": 5432}]}]}}}
+        }),
+    );
+    push_workload(
+        &mut app,
+        json!({
+            "apiVersion": "apps/v1", "kind": "DaemonSet",
+            "metadata": {"name": "agent-ds", "namespace": "default"},
+            "spec": {"template": {"spec": {"containers": [{"name": "agent", "ports": [{"containerPort": 9100}]}]}}}
+        }),
+    );
+    push_workload(
+        &mut app,
+        json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": "solo-pod", "namespace": "default"},
+            "spec": {"containers": [{"name": "app", "ports": [{"containerPort": 8000}]}]}
+        }),
+    );
+    push_workload(
+        &mut app,
+        json!({
+            "apiVersion": "batch/v1", "kind": "Job",
+            "metadata": {"name": "batch-job", "namespace": "default"}
+        }),
+    );
+    push_workload(
+        &mut app,
+        json!({
+            "apiVersion": "batch/v1", "kind": "CronJob",
+            "metadata": {"name": "nightly-cj", "namespace": "default"}
+        }),
+    );
+
+    let select_row = |app: &mut App, name: &str| {
+        let idx = app
+            .rows()
+            .iter()
+            .position(|o| o.metadata.name.as_deref() == Some(name))
+            .unwrap_or_else(|| panic!("row {name} not found"));
+        app.table_state.select(Some(idx));
+    };
+
+    for (name, expected_target, expected_ports) in [
+        ("web-deploy", "deploy/web-deploy", "8080:8080"),
+        ("db-sts", "sts/db-sts", "5432:5432"),
+        ("agent-ds", "ds/agent-ds", "9100:9100"),
+        ("solo-pod", "pod/solo-pod", "8000:8000"),
+    ] {
+        select_row(&mut app, name);
+        app.handle_key(press(KeyCode::Char('f'))).unwrap();
+        assert_eq!(app.mode, Mode::PortForwardPicker, "{name}");
+        app.handle_key(press(KeyCode::Enter)).unwrap();
+        assert_eq!(app.mode, Mode::Table, "{name}");
+        let last = app.port_forwards.last().expect("started forward");
+        assert_eq!(last.target, expected_target, "{name}");
+        assert_eq!(last.ports, expected_ports, "{name}");
+    }
+
+    for rejected in ["batch-job", "nightly-cj"] {
+        select_row(&mut app, rejected);
+        app.handle_key(press(KeyCode::Char('f'))).unwrap();
+        assert_eq!(app.mode, Mode::Table, "{rejected}");
+        assert!(
+            app.flash
+                .contains("port-forward applies to pods, services, and workloads"),
+            "{rejected}: {}",
+            app.flash
+        );
+    }
+
+    let mut term = Terminal::new(TestBackend::new(140, 32)).unwrap();
+    term.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+    let buffer = term.backend().buffer().clone();
+    let screen: String = (0..buffer.area.height)
+        .map(|y| {
+            (0..buffer.area.width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    for forwarded in ["web-deploy", "db-sts", "agent-ds", "solo-pod"] {
+        let line = screen
+            .lines()
+            .find(|l| l.contains(forwarded))
+            .unwrap_or_else(|| panic!("{forwarded} row missing in :workloads"));
+        assert!(line.contains("●"), "{forwarded}: {line}");
+    }
+    for unforwarded in ["batch-job", "nightly-cj"] {
+        let line = screen
+            .lines()
+            .find(|l| l.contains(unforwarded))
+            .unwrap_or_else(|| panic!("{unforwarded} row missing in :workloads"));
+        assert!(!line.contains("●"), "{unforwarded}: {line}");
+    }
+}
+
+#[tokio::test]
+async fn custom_crd_with_colliding_plural_does_not_trigger_port_forward_or_marker() {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    for (group, kind, plural, builtin_target) in [
+        ("example.com", "Deployment", "deployments", "deploy/web"),
+        ("serving.knative.dev", "Service", "services", "svc/web"),
+    ] {
+        let (mut app, _rx) = test_app();
+        app.cluster.register_kind(group, kind, plural, true);
+        app.switch_kind(&format!("{plural}.{group}"));
+        apply(
+            &mut app,
+            json!({
+                "apiVersion": format!("{group}/v1"), "kind": kind,
+                "metadata": {"name": "web", "namespace": "default", "resourceVersion": "1"}
+            }),
+        );
+        app.table_state.select(Some(0));
+        app.port_forwards.push(mock_port_forward(
+            &app.cluster.context,
+            &app.cluster.cluster_url,
+            None,
+            "default",
+            builtin_target,
+            "8080:8080",
+            crate::k8s::portforward::ForwardState::Active {
+                pod: "web-0".into(),
+                remote_port: 8080,
+            },
+        ));
+
+        let mut term = Terminal::new(TestBackend::new(120, 32)).unwrap();
+        term.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+        let buffer = term.backend().buffer().clone();
+        let screen: String = (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let row = screen
+            .lines()
+            .find(|l| l.contains("web"))
+            .unwrap_or_else(|| panic!("web row missing for {plural}.{group}"));
+        assert!(!row.contains("●"), "{plural}.{group}: {row}");
+
+        app.handle_key(press(KeyCode::Char('f'))).unwrap();
+        assert_eq!(app.mode, Mode::Table, "{plural}.{group}");
+        assert!(
+            app.flash
+                .contains("port-forward applies to pods, services, and workloads"),
+            "{plural}.{group}: {}",
+            app.flash
+        );
+
+        app.plugins = vec![crate::config::Plugin {
+            name: "crd-action".into(),
+            key: "f".into(),
+            command: "true".into(),
+            scopes: vec![plural.into()],
+            mutating: Some(false),
+            ..Default::default()
+        }];
+        app.handle_key(press(KeyCode::Char('f'))).unwrap();
+        assert_eq!(app.mode, Mode::Table, "{plural}.{group}");
+        assert!(
+            matches!(app.pending, Some(Suspend::Shell(_))),
+            "{plural}.{group}: expected plugin binding to run, flash={}",
+            app.flash
+        );
+    }
+}
+
 #[test]
 fn forward_context_matching_and_validation() {
     let f = crate::config::Forward {
@@ -25674,6 +26127,87 @@ async fn plugin_forward_uses_selected_target_and_requires_valid_port_before_laun
 }
 
 #[tokio::test]
+async fn plugin_port_forward_supports_workloads_and_reuses_active_forward() {
+    let (mut app, _rx) = test_app();
+    app.switch_kind("deployments");
+    apply(
+        &mut app,
+        json!({
+            "apiVersion": "apps/v1", "kind": "Deployment",
+            "metadata": {"name": "api", "namespace": "default", "resourceVersion": "1"}
+        }),
+    );
+    app.table_state.select(Some(0));
+
+    let mut plugin = named_plugin("cat", &[]);
+    plugin.output = Some("report".into());
+    plugin.package_dir = Some(std::env::temp_dir());
+    plugin.port_forward = Some("8080".into());
+    plugin.confirm = true;
+    app.plugins = vec![plugin];
+
+    plugin_command(&mut app, "example-plugin");
+    assert_eq!(app.mode, Mode::Confirm);
+    let Some(ConfirmAction::Plugin { jobs, .. }) = &app.confirm_action else {
+        panic!("missing preview");
+    };
+    let forward = jobs[0].forward.as_ref().unwrap();
+    assert_eq!(forward.target, "deploy/api");
+    assert_eq!(forward.remote, 8080);
+    assert_eq!(forward.local, None);
+    assert!(
+        app.confirm_label
+            .contains("port-forward=deployments/api:8080")
+    );
+    app.handle_key(press(KeyCode::Char('n'))).unwrap();
+
+    for active_target in ["deployment/api", "deploy/api"] {
+        app.port_forwards.clear();
+        app.port_forwards.push(mock_port_forward(
+            &app.cluster.context,
+            &app.cluster.cluster_url,
+            None,
+            "default",
+            active_target,
+            "18080:8080",
+            crate::k8s::portforward::ForwardState::Active {
+                pod: "api-0".into(),
+                remote_port: 8080,
+            },
+        ));
+        plugin_command(&mut app, "example-plugin");
+        assert_eq!(app.mode, Mode::Confirm, "{active_target}");
+        let Some(ConfirmAction::Plugin { jobs, .. }) = &app.confirm_action else {
+            panic!("missing preview for {active_target}");
+        };
+        let forward = jobs[0].forward.as_ref().unwrap();
+        assert_eq!(forward.target, "deploy/api", "{active_target}");
+        assert_eq!(forward.local, Some(18080), "{active_target}");
+        app.handle_key(press(KeyCode::Char('n'))).unwrap();
+    }
+
+    app.cluster
+        .register_kind("example.com", "Deployment", "deployments", true);
+    app.switch_kind("deployments.example.com");
+    apply(
+        &mut app,
+        json!({
+            "apiVersion": "example.com/v1", "kind": "Deployment",
+            "metadata": {"name": "api", "namespace": "default", "resourceVersion": "1"}
+        }),
+    );
+    app.table_state.select(Some(0));
+    plugin_command(&mut app, "example-plugin");
+    assert_eq!(app.mode, Mode::Table);
+    assert!(
+        app.flash
+            .contains("plugin port-forward requires a pod, service, or workload"),
+        "{}",
+        app.flash
+    );
+}
+
+#[tokio::test]
 async fn context_plugin_cannot_bypass_namespace_guardrails_in_all_namespaces_mode() {
     let (mut app, _rx) = test_app();
     let mut plugin = named_plugin("echo", &[]);
@@ -39721,21 +40255,38 @@ async fn port_forward_keys_follow_resource_scope() {
             "[keys.table]\nport_forward = ['ctrl-y']",
         ),
     ] {
-        for (resource, kind, builtin) in [
-            ("persistentvolumes", "PersistentVolume", false),
-            ("persistentvolumeclaims", "PersistentVolumeClaim", false),
-            ("pods", "Pod", true),
-            ("services", "Service", true),
+        for (group, resource, kind, builtin) in [
+            ("", "persistentvolumes", "PersistentVolume", false),
+            ("", "persistentvolumeclaims", "PersistentVolumeClaim", false),
+            ("batch", "jobs", "Job", false),
+            ("", "pods", "Pod", true),
+            ("", "services", "Service", true),
+            ("apps", "deployments", "Deployment", true),
+            ("apps", "statefulsets", "StatefulSet", true),
+            ("apps", "daemonsets", "DaemonSet", true),
+            ("apps", "replicasets", "ReplicaSet", true),
+            ("example.com", "deployments", "Deployment", false),
+            ("serving.knative.dev", "services", "Service", false),
         ] {
             let (mut app, _rx) = test_app();
             app.cluster
-                .register_kind("", kind, resource, resource != "persistentvolumes");
-            app.switch_kind(resource);
+                .register_kind(group, kind, resource, resource != "persistentvolumes");
+            let switch_target = if group.is_empty() {
+                resource.to_string()
+            } else {
+                format!("{resource}.{group}")
+            };
+            app.switch_kind(&switch_target);
             assert_eq!(app.kind_plural, resource);
+            let api_version = if group.is_empty() {
+                "v1".to_string()
+            } else {
+                format!("{group}/v1")
+            };
             apply(
                 &mut app,
                 json!({
-                    "apiVersion": "v1", "kind": kind,
+                    "apiVersion": api_version, "kind": kind,
                     "metadata": {"name": "test", "namespace": "default", "resourceVersion": "1"}
                 }),
             );
@@ -39798,7 +40349,10 @@ async fn port_forward_key_opens_bookmarks_and_workspaces_on_other_kinds() {
 async fn port_forward_key_warns_when_no_user_binding_matches() {
     let (mut app, _rx) = app_with_pvc("Bound");
     app.handle_key(press(KeyCode::Char('f'))).unwrap();
-    assert!(app.flash.contains("port-forward applies to pods/services"));
+    assert!(
+        app.flash
+            .contains("port-forward applies to pods, services, and workloads")
+    );
     assert_eq!(app.mode, Mode::Table);
     assert!(app.pending.is_none());
 }
@@ -39807,8 +40361,13 @@ async fn port_forward_key_warns_when_no_user_binding_matches() {
 async fn port_forward_key_warnings_follow_plugin_scopes() {
     for (scopes, expected) in [
         (vec!["persistentvolumes", "persistentvolumeclaims"], 0),
+        (vec!["jobs"], 0),
         (vec!["pods"], 1),
         (vec!["services"], 1),
+        (vec!["deployments"], 1),
+        (vec!["statefulsets"], 1),
+        (vec!["daemonsets"], 1),
+        (vec!["replicasets"], 1),
         (vec!["persistentvolumeclaims", "pods"], 1),
         (vec![], 1),
     ] {
