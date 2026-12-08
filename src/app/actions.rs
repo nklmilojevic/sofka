@@ -1355,7 +1355,10 @@ impl App {
             return;
         };
         if !self.action_applies(Action::PortForward) {
-            self.flash_warn("port-forward applies to pods, services, and workloads");
+            self.flash_warn(&format!(
+                "port-forward applies to {}",
+                crate::k8s::portforward::ForwardTarget::SUPPORTED_PLURALS.join(", ")
+            ));
             return;
         }
         let name = obj.metadata.name.clone().unwrap_or_default();
@@ -1429,11 +1432,13 @@ impl App {
         match (self.pf_spawner)(req) {
             Ok(handle) => {
                 let last_state = handle.state();
+                let parsed_target = crate::k8s::portforward::ForwardTarget::parse(&target).ok();
                 let pf = PortForward {
                     context: self.cluster.context.clone(),
                     cluster_url: self.cluster.cluster_url.clone(),
                     ns,
                     target,
+                    parsed_target,
                     ports,
                     config_name,
                     handle,
@@ -1483,21 +1488,19 @@ impl App {
     }
 
     pub fn has_port_forward(&self, ns: &str, name: &str, kind_plural: &str) -> bool {
-        let Some(expected) =
-            crate::k8s::portforward::ForwardTarget::from_kind_plural(kind_plural, name)
-        else {
+        if self.port_forwards.is_empty() {
             return false;
-        };
+        }
         let ctx = &self.cluster.context;
         let url = &self.cluster.cluster_url;
         self.port_forwards.iter().any(|pf| {
             pf.context == *ctx
                 && pf.cluster_url == *url
                 && pf.ns == ns
-                && crate::k8s::portforward::ForwardTarget::parse(&pf.target)
-                    .ok()
+                && pf
+                    .parsed_target
                     .as_ref()
-                    == Some(&expected)
+                    .is_some_and(|target| target.matches_kind_and_name(kind_plural, name))
                 && !pf.state().is_error()
         })
     }

@@ -3666,8 +3666,9 @@ async fn workloads_view_port_forward_starts_marks_and_rejects_jobs() {
         app.handle_key(press(KeyCode::Char('f'))).unwrap();
         assert_eq!(app.mode, Mode::Table, "{rejected}");
         assert!(
-            app.flash
-                .contains("port-forward applies to pods, services, and workloads"),
+            app.flash.contains(
+                "port-forward applies to pods, services, deployments, statefulsets, daemonsets, replicasets"
+            ),
             "{rejected}: {}",
             app.flash
         );
@@ -3753,8 +3754,9 @@ async fn custom_crd_with_colliding_plural_does_not_trigger_port_forward_or_marke
         app.handle_key(press(KeyCode::Char('f'))).unwrap();
         assert_eq!(app.mode, Mode::Table, "{plural}.{group}");
         assert!(
-            app.flash
-                .contains("port-forward applies to pods, services, and workloads"),
+            app.flash.contains(
+                "port-forward applies to pods, services, deployments, statefulsets, daemonsets, replicasets"
+            ),
             "{plural}.{group}: {}",
             app.flash
         );
@@ -10959,6 +10961,7 @@ fn mock_port_forward(
         config_name,
         ns: ns.into(),
         target: target.into(),
+        parsed_target: crate::k8s::portforward::ForwardTarget::parse(target).ok(),
         ports: ports.into(),
         handle,
         last_state: state,
@@ -10988,6 +10991,7 @@ async fn stopping_a_forward_kills_only_that_one() {
         config_name: None,
         ns: "default".into(),
         target: "pod/a".into(),
+        parsed_target: crate::k8s::portforward::ForwardTarget::parse("pod/a").ok(),
         ports: "8080:80".into(),
         last_state: h1.state(),
         handle: h1,
@@ -10998,6 +11002,7 @@ async fn stopping_a_forward_kills_only_that_one() {
         config_name: None,
         ns: "default".into(),
         target: "pod/b".into(),
+        parsed_target: crate::k8s::portforward::ForwardTarget::parse("pod/b").ok(),
         ports: "8081:81".into(),
         last_state: h2.state(),
         handle: h2,
@@ -11035,6 +11040,7 @@ async fn reap_drops_exited_forwards_and_flashes() {
         config_name: None,
         ns: "default".into(),
         target: "pod/a".into(),
+        parsed_target: crate::k8s::portforward::ForwardTarget::parse("pod/a").ok(),
         ports: "8080:80".into(),
         last_state: handle.state(),
         handle,
@@ -11064,6 +11070,7 @@ async fn port_forward_state_transitions_render_in_pf_view_and_status_bar() {
         config_name: Some("api".into()),
         ns: "prod".into(),
         target: "svc/api".into(),
+        parsed_target: crate::k8s::portforward::ForwardTarget::parse("svc/api").ok(),
         ports: "8080:http".into(),
         last_state: handle.state(),
         handle,
@@ -11154,6 +11161,7 @@ async fn port_forward_tears_down_on_context_switch_and_handles_suspend_resume() 
         config_name: None,
         ns: "default".into(),
         target: "pod/web-0".into(),
+        parsed_target: crate::k8s::portforward::ForwardTarget::parse("pod/web-0").ok(),
         ports: "8080:80".into(),
         last_state: handle.state(),
         handle,
@@ -26186,6 +26194,59 @@ async fn plugin_port_forward_supports_workloads_and_reuses_active_forward() {
         app.handle_key(press(KeyCode::Char('n'))).unwrap();
     }
 
+    for non_ready_state in [
+        crate::k8s::portforward::ForwardState::Connecting,
+        crate::k8s::portforward::ForwardState::Reconnecting {
+            attempt: 1,
+            reason: "waiting for pod".into(),
+        },
+    ] {
+        app.port_forwards.clear();
+        app.port_forwards.push(mock_port_forward(
+            &app.cluster.context,
+            &app.cluster.cluster_url,
+            None,
+            "default",
+            "deploy/api",
+            "18080:8080",
+            non_ready_state,
+        ));
+        plugin_command(&mut app, "example-plugin");
+        assert_eq!(app.mode, Mode::Confirm);
+        let Some(ConfirmAction::Plugin { jobs, .. }) = &app.confirm_action else {
+            panic!("missing preview for non-ready forward");
+        };
+        let forward = jobs[0].forward.as_ref().unwrap();
+        assert_eq!(forward.target, "deploy/api");
+        assert_eq!(forward.local, None);
+        app.handle_key(press(KeyCode::Char('n'))).unwrap();
+    }
+
+    app.port_forwards.clear();
+    let mut ipv6_only = mock_port_forward(
+        &app.cluster.context,
+        &app.cluster.cluster_url,
+        None,
+        "default",
+        "deploy/api",
+        "18080:8080",
+        crate::k8s::portforward::ForwardState::Active {
+            pod: "api-0".into(),
+            remote_port: 8080,
+        },
+    );
+    ipv6_only.handle = ipv6_only.handle.with_binds_ipv4(false);
+    app.port_forwards.push(ipv6_only);
+    plugin_command(&mut app, "example-plugin");
+    assert_eq!(app.mode, Mode::Confirm);
+    let Some(ConfirmAction::Plugin { jobs, .. }) = &app.confirm_action else {
+        panic!("missing preview for ipv6-only forward");
+    };
+    let forward = jobs[0].forward.as_ref().unwrap();
+    assert_eq!(forward.target, "deploy/api");
+    assert_eq!(forward.local, None);
+    app.handle_key(press(KeyCode::Char('n'))).unwrap();
+
     app.cluster
         .register_kind("example.com", "Deployment", "deployments", true);
     app.switch_kind("deployments.example.com");
@@ -26200,8 +26261,9 @@ async fn plugin_port_forward_supports_workloads_and_reuses_active_forward() {
     plugin_command(&mut app, "example-plugin");
     assert_eq!(app.mode, Mode::Table);
     assert!(
-        app.flash
-            .contains("plugin port-forward requires a pod, service, or workload"),
+        app.flash.contains(
+            "plugin port-forward applies to pods, services, deployments, statefulsets, daemonsets, replicasets"
+        ),
         "{}",
         app.flash
     );
@@ -40265,6 +40327,7 @@ async fn port_forward_keys_follow_resource_scope() {
             ("apps", "statefulsets", "StatefulSet", true),
             ("apps", "daemonsets", "DaemonSet", true),
             ("apps", "replicasets", "ReplicaSet", true),
+            ("extensions", "deployments", "Deployment", false),
             ("example.com", "deployments", "Deployment", false),
             ("serving.knative.dev", "services", "Service", false),
         ] {
@@ -40349,10 +40412,9 @@ async fn port_forward_key_opens_bookmarks_and_workspaces_on_other_kinds() {
 async fn port_forward_key_warns_when_no_user_binding_matches() {
     let (mut app, _rx) = app_with_pvc("Bound");
     app.handle_key(press(KeyCode::Char('f'))).unwrap();
-    assert!(
-        app.flash
-            .contains("port-forward applies to pods, services, and workloads")
-    );
+    assert!(app.flash.contains(
+        "port-forward applies to pods, services, deployments, statefulsets, daemonsets, replicasets"
+    ));
     assert_eq!(app.mode, Mode::Table);
     assert!(app.pending.is_none());
 }

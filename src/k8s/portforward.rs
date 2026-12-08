@@ -67,9 +67,19 @@ impl ForwardTarget {
     pub fn matches_group_and_plural(group: &str, kind_plural: &str) -> bool {
         match kind_plural {
             "pods" | "services" => group.is_empty(),
-            "deployments" | "statefulsets" | "daemonsets" | "replicasets" => {
-                matches!(group, "apps" | "extensions")
-            }
+            "deployments" | "statefulsets" | "daemonsets" | "replicasets" => group == "apps",
+            _ => false,
+        }
+    }
+
+    pub fn matches_kind_and_name(&self, kind_plural: &str, name: &str) -> bool {
+        match (self, kind_plural) {
+            (Self::Pod(n), "pods")
+            | (Self::Service(n), "services")
+            | (Self::Deployment(n), "deployments")
+            | (Self::StatefulSet(n), "statefulsets")
+            | (Self::DaemonSet(n), "daemonsets")
+            | (Self::ReplicaSet(n), "replicasets") => n == name,
             _ => false,
         }
     }
@@ -1055,6 +1065,7 @@ pub enum ControlMsg {
 
 pub struct PortForwardHandle {
     local_port: u16,
+    binds_ipv4: bool,
     state: watch::Receiver<ForwardState>,
     shutdown: watch::Sender<bool>,
     control: mpsc::UnboundedSender<ControlMsg>,
@@ -1064,6 +1075,10 @@ pub struct PortForwardHandle {
 impl PortForwardHandle {
     pub fn local_port(&self) -> u16 {
         self.local_port
+    }
+
+    pub fn binds_ipv4(&self) -> bool {
+        self.binds_ipv4
     }
 
     pub fn state(&self) -> ForwardState {
@@ -1144,12 +1159,19 @@ impl PortForwardHandle {
         let (control_tx, control_rx) = mpsc::unbounded_channel();
         let handle = Self {
             local_port,
+            binds_ipv4: true,
             state: state_rx,
             shutdown: shutdown_tx,
             control: control_tx,
             task: None,
         };
         (handle, state_tx, shutdown_rx, control_rx)
+    }
+
+    #[cfg(test)]
+    pub fn with_binds_ipv4(mut self, binds_ipv4: bool) -> Self {
+        self.binds_ipv4 = binds_ipv4;
+        self
     }
 
     #[cfg(test)]
@@ -1165,6 +1187,7 @@ impl PortForwardHandle {
         }
         Self {
             local_port,
+            binds_ipv4: true,
             state: state_rx,
             shutdown: shutdown_tx,
             control: control_tx,
@@ -1191,6 +1214,9 @@ pub fn start(
     on_state_change: Option<StateNotify>,
 ) -> std::io::Result<PortForwardHandle> {
     let (actual_port, std_listeners) = bind_listeners(ports.local_port, bind_mode)?;
+    let binds_ipv4 = std_listeners
+        .iter()
+        .any(|listener| listener.local_addr().is_ok_and(|addr| addr.is_ipv4()));
     let mut listeners = Vec::with_capacity(std_listeners.len());
     for l in std_listeners {
         listeners.push(TcpListener::from_std(l)?);
@@ -1215,6 +1241,7 @@ pub fn start(
 
     Ok(PortForwardHandle {
         local_port: actual_port,
+        binds_ipv4,
         state: state_rx,
         shutdown: shutdown_tx,
         control: control_tx,
@@ -3090,7 +3117,7 @@ mod tests {
         ));
         for plural in ["deployments", "statefulsets", "daemonsets", "replicasets"] {
             assert!(ForwardTarget::matches_group_and_plural("apps", plural));
-            assert!(ForwardTarget::matches_group_and_plural(
+            assert!(!ForwardTarget::matches_group_and_plural(
                 "extensions",
                 plural
             ));
@@ -3105,5 +3132,69 @@ mod tests {
             "batch", "cronjobs"
         ));
         assert!(!ForwardTarget::matches_group_and_plural("", "workloads"));
+    }
+
+    #[test]
+    fn matches_kind_and_name_avoids_mismatched_kinds() {
+        for &plural in ForwardTarget::SUPPORTED_PLURALS {
+            let target = ForwardTarget::from_kind_plural(plural, "web").unwrap();
+            assert!(target.matches_kind_and_name(plural, "web"));
+            assert!(!target.matches_kind_and_name(plural, "other"));
+            for &other in ForwardTarget::SUPPORTED_PLURALS {
+                if other != plural {
+                    assert!(!target.matches_kind_and_name(other, "web"));
+                }
+            }
+            assert!(!target.matches_kind_and_name("jobs", "web"));
+        }
+    }
+
+    #[tokio::test]
+    async fn handle_tracks_ipv4_loopback_ownership_at_bind_time() {
+        let v4_blocker = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let blocked_port = v4_blocker.local_addr().unwrap().port();
+        let backend = MockBackend::new(Ok(ResolvedEndpoint {
+            pod_name: "web-0".into(),
+            pod_uid: Some("uid-1".into()),
+            container_port: 8080,
+        }));
+
+        let ipv4_handle = start(
+            Arc::clone(&backend) as Arc<dyn PortForwardBackend>,
+            "default".into(),
+            ForwardTarget::Deployment("web".into()),
+            PortSpec {
+                local_port: 0,
+                remote_port: RemotePort::Number(8080),
+            },
+            BindMode::Loopback,
+            fast_timing(),
+            None,
+        )
+        .unwrap();
+        assert!(ipv4_handle.binds_ipv4());
+        drop(ipv4_handle);
+
+        if std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, blocked_port))
+            .map(drop)
+            .is_ok()
+        {
+            let v6_only = start(
+                backend,
+                "default".into(),
+                ForwardTarget::Deployment("web".into()),
+                PortSpec {
+                    local_port: blocked_port,
+                    remote_port: RemotePort::Number(8080),
+                },
+                BindMode::Loopback,
+                fast_timing(),
+                None,
+            )
+            .unwrap();
+            assert!(!v6_only.binds_ipv4());
+            drop(v6_only);
+        }
+        drop(v4_blocker);
     }
 }

@@ -757,6 +757,7 @@ async fn port_forward_header_hints_cover_pods_services_and_workloads() {
         ("apps", "DaemonSet", "daemonsets", true),
         ("apps", "ReplicaSet", "replicasets", true),
         ("batch", "Job", "jobs", false),
+        ("extensions", "Deployment", "deployments", false),
         ("example.com", "Deployment", "deployments", false),
         ("serving.knative.dev", "Service", "services", false),
     ] {
