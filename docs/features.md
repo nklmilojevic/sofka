@@ -1009,10 +1009,11 @@ include those conditions. Row filters can search the route paths.
 - **Native background port-forwards** (`f`/`F` to start, `:pf` to manage) plus **saved
   forwards** that show up in `:pf` even while stopped, with optional autostart.
   Forwards run natively over the Kubernetes WebSocket API without spawning
-  `kubectl`. Pressing `f` on a pod or service opens a picker listing the
-  manifest's declared ports. Press `enter` to start the selected mapping, or `e`
-  to edit only its local port. The edit prompt contains the current local port;
-  `esc` returns to the same picker row. Mappings whose local port is already
+  `kubectl`. Pressing `f` on a pod, service, or workload (`deployments`,
+  `statefulsets`, `daemonsets`, `replicasets`) opens a picker listing the
+  manifest's declared TCP ports. Press `enter` to start the selected mapping, or
+  `e` to edit only its local port. The edit prompt contains the current local
+  port; `esc` returns to the same picker row. Mappings whose local port is already
   bound show `in use`. Choose "Custom…" to enter a remote port and then a local
   port, which starts as the remote port. If the local port cannot bind to either
   loopback address when you start the forward, the input stays open and shows an
@@ -1468,7 +1469,7 @@ read-only mode and recorded in `:journal`.
   sofka reconnects, including when the context name stays the same.
 - **Safety controls** apply read-only mode, confirmation, and guardrails to plugins.
   Load-test plugins require a network-load declaration.
-- **Managed port-forwards** supply a local endpoint for a selected pod or service.
+- **Managed port-forwards** supply a local endpoint for a selected pod, service, or workload.
 - **Local checks** validate package manifests and reports without a cluster.
 
 See [Create a plugin package](plugin-authoring.md).

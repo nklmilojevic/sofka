@@ -214,26 +214,26 @@ means `true`. Sofka refuses a package if these values differ from the catalog.
 
 ### `[[commands]]`
 
-| Field          | Function                                                                                   |
-| -------------- | ------------------------------------------------------------------------------------------ |
-| `name`         | Required display name.                                                                     |
-| `palette`      | Optional command name, without `:`. Use lowercase letters, digits, or hyphens.             |
-| `key`          | Optional key chord. Supply `key`, `palette`, or both.                                      |
-| `command`      | Required executable name or path.                                                          |
-| `args`         | Command arguments. Each item is one argument.                                              |
-| `requires`     | Executables that must be available. sofka also checks `command`.                           |
-| `install`      | Instructions that appear when an executable is absent.                                     |
-| `scopes`       | Resource plurals where the plugin can run. An empty list permits all resource kinds.       |
-| `target`       | `selection` by default. Use `context` to run once without a selected object.               |
-| `output`       | Required package output mode: `popup`, `background`, or `report`.                          |
-| `timeout`      | Maximum time for each target. Default: `30s`.                                              |
-| `mutating`     | `true` by default. Use `false` only when the plugin does not change cluster resources.     |
-| `network_load` | Set to `true` when the plugin generates test traffic. Default: `false`.                    |
-| `confirm`      | Require confirmation before execution. Default: `false`.                                   |
-| `dangerous`    | Require confirmation and identify the action as dangerous. Default: `false`.               |
-| `port_forward` | Optional remote port for the selected pod or service. See [Port-forwards](#port-forwards). |
-| `inputs`       | Input definitions. See [Inputs](#inputs).                                                  |
-| `prompt`       | When the input form opens: `missing` (default) or `always`. See [Inputs](#inputs).         |
+| Field          | Function                                                                                              |
+| -------------- | ----------------------------------------------------------------------------------------------------- |
+| `name`         | Required display name.                                                                                |
+| `palette`      | Optional command name, without `:`. Use lowercase letters, digits, or hyphens.                        |
+| `key`          | Optional key chord. Supply `key`, `palette`, or both.                                                 |
+| `command`      | Required executable name or path.                                                                     |
+| `args`         | Command arguments. Each item is one argument.                                                         |
+| `requires`     | Executables that must be available. sofka also checks `command`.                                      |
+| `install`      | Instructions that appear when an executable is absent.                                                |
+| `scopes`       | Resource plurals where the plugin can run. An empty list permits all resource kinds.                  |
+| `target`       | `selection` by default. Use `context` to run once without a selected object.                          |
+| `output`       | Required package output mode: `popup`, `background`, or `report`.                                     |
+| `timeout`      | Maximum time for each target. Default: `30s`.                                                         |
+| `mutating`     | `true` by default. Use `false` only when the plugin does not change cluster resources.                |
+| `network_load` | Set to `true` when the plugin generates test traffic. Default: `false`.                               |
+| `confirm`      | Require confirmation before execution. Default: `false`.                                              |
+| `dangerous`    | Require confirmation and identify the action as dangerous. Default: `false`.                          |
+| `port_forward` | Optional remote port for the selected pod, service, or workload. See [Port-forwards](#port-forwards). |
+| `inputs`       | Input definitions. See [Inputs](#inputs).                                                             |
+| `prompt`       | When the input form opens: `missing` (default) or `always`. See [Inputs](#inputs).                    |
 
 The adapter's working directory is the package directory.
 Use `command = "./adapter"` for an executable in that directory.
@@ -495,7 +495,7 @@ The author is responsible for an accurate `mutating` and `network_load` declarat
 
 ## Port-forwards
 
-A plugin can request a managed forward for a selected pod or service.
+A plugin can request a managed forward for a selected pod, service, or workload (`deployments`, `statefulsets`, `daemonsets`, `replicasets`).
 The remote port must be explicit.
 sofka does not select the HTTP port or test the application protocol.
 

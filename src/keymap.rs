@@ -196,7 +196,7 @@ impl Action {
                 "applicationsets",
                 "events",
             ]),
-            Self::PortForward => Some(&["pods", "services"]),
+            Self::PortForward => Some(crate::k8s::portforward::ForwardTarget::SUPPORTED_PLURALS),
             Self::Inspect => Some(&["secrets", "persistentvolumeclaims"]),
             Self::Cordon | Self::Uncordon | Self::Drain | Self::Taint => Some(&["nodes"]),
             Self::RolloutPause => Some(&["deployments"]),

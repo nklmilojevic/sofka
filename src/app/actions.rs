@@ -1354,16 +1354,30 @@ impl App {
         let Some(obj) = self.selected_ref() else {
             return;
         };
-        if !matches!(self.kind_plural.as_str(), "pods" | "services") {
-            self.flash_warn("port-forward applies to pods/services");
+        if !self.action_applies(Action::PortForward) {
+            self.flash_warn(&format!(
+                "port-forward applies to {}",
+                crate::k8s::portforward::ForwardTarget::SUPPORTED_PLURALS.join(", ")
+            ));
             return;
         }
         let name = obj.metadata.name.clone().unwrap_or_default();
         let ns = obj.metadata.namespace.clone().unwrap_or_default();
+        let Some(target) =
+            crate::k8s::portforward::ForwardTarget::from_kind_plural(&self.kind_plural, &name)
+        else {
+            return;
+        };
 
-        let mut items = match self.kind_plural.as_str() {
-            "services" => service_port_labels(&obj.data),
-            _ => pod_port_labels(&obj.data),
+        let mut items = match target {
+            crate::k8s::portforward::ForwardTarget::Service(_) => service_port_labels(&obj.data),
+            crate::k8s::portforward::ForwardTarget::Pod(_) => pod_port_labels(&obj.data),
+            crate::k8s::portforward::ForwardTarget::Deployment(_)
+            | crate::k8s::portforward::ForwardTarget::StatefulSet(_)
+            | crate::k8s::portforward::ForwardTarget::DaemonSet(_)
+            | crate::k8s::portforward::ForwardTarget::ReplicaSet(_) => {
+                workload_port_labels(&obj.data)
+            }
         };
         items.dedup();
         self.pf_picker_in_use = items
@@ -1418,11 +1432,13 @@ impl App {
         match (self.pf_spawner)(req) {
             Ok(handle) => {
                 let last_state = handle.state();
+                let parsed_target = crate::k8s::portforward::ForwardTarget::parse(&target).ok();
                 let pf = PortForward {
                     context: self.cluster.context.clone(),
                     cluster_url: self.cluster.cluster_url.clone(),
                     ns,
                     target,
+                    parsed_target,
                     ports,
                     config_name,
                     handle,
@@ -1472,14 +1488,19 @@ impl App {
     }
 
     pub fn has_port_forward(&self, ns: &str, name: &str, kind_plural: &str) -> bool {
+        if self.port_forwards.is_empty() {
+            return false;
+        }
         let ctx = &self.cluster.context;
         let url = &self.cluster.cluster_url;
-        let target = forward_target(kind_plural, name);
         self.port_forwards.iter().any(|pf| {
             pf.context == *ctx
                 && pf.cluster_url == *url
                 && pf.ns == ns
-                && pf.target == target
+                && pf
+                    .parsed_target
+                    .as_ref()
+                    .is_some_and(|target| target.matches_kind_and_name(kind_plural, name))
                 && !pf.state().is_error()
         })
     }
@@ -3331,12 +3352,9 @@ fn node_debug_container_name() -> String {
 }
 
 pub(super) fn forward_target(kind_plural: &str, name: &str) -> String {
-    let prefix = match kind_plural {
-        "pods" => "pod",
-        "services" => "svc",
-        other => other.trim_end_matches('s'),
-    };
-    format!("{prefix}/{name}")
+    crate::k8s::portforward::ForwardTarget::from_kind_plural(kind_plural, name)
+        .map(|target| target.display_label())
+        .unwrap_or_else(|| format!("{}/{name}", kind_plural.trim_end_matches('s')))
 }
 
 enum LocalPort {
@@ -3412,22 +3430,52 @@ fn pod_port_labels(data: &Value) -> Vec<String> {
             {
                 continue;
             }
-            let Some(ports) = c.pointer("/ports").and_then(Value::as_array) else {
-                continue;
-            };
-            for p in ports {
-                if !is_tcp(p, "protocol") {
-                    continue;
-                }
-                let Some(port) = p.get("containerPort").and_then(Value::as_i64) else {
-                    continue;
-                };
-                let pname = p.get("name").and_then(Value::as_str).unwrap_or("");
-                out.push(port_label(port, &[(cname, pname)]));
-            }
+            push_container_port_labels(c, cname, &mut out);
         }
     }
     out
+}
+
+fn workload_port_labels(data: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(containers) = data
+        .pointer("/spec/template/spec/containers")
+        .and_then(Value::as_array)
+    {
+        for c in containers {
+            let cname = c.get("name").and_then(Value::as_str).unwrap_or("");
+            push_container_port_labels(c, cname, &mut out);
+        }
+    }
+    if let Some(inits) = data
+        .pointer("/spec/template/spec/initContainers")
+        .and_then(Value::as_array)
+    {
+        for c in inits {
+            if c.get("restartPolicy").and_then(Value::as_str) != Some("Always") {
+                continue;
+            }
+            let cname = c.get("name").and_then(Value::as_str).unwrap_or("");
+            push_container_port_labels(c, cname, &mut out);
+        }
+    }
+    out
+}
+
+fn push_container_port_labels(container: &Value, cname: &str, out: &mut Vec<String>) {
+    let Some(ports) = container.pointer("/ports").and_then(Value::as_array) else {
+        return;
+    };
+    for p in ports {
+        if !is_tcp(p, "protocol") {
+            continue;
+        }
+        let Some(port) = p.get("containerPort").and_then(Value::as_i64) else {
+            continue;
+        };
+        let pname = p.get("name").and_then(Value::as_str).unwrap_or("");
+        out.push(port_label(port, &[(cname, pname)]));
+    }
 }
 
 // Whether a port entry is TCP. Absent protocol defaults to TCP (the API

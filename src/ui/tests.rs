@@ -748,6 +748,36 @@ async fn csr_rows_hint_both_approve_and_deny() {
 }
 
 #[tokio::test]
+async fn port_forward_header_hints_cover_pods_services_and_workloads() {
+    for (group, kind, plural, expected) in [
+        ("", "Pod", "pods", true),
+        ("", "Service", "services", true),
+        ("apps", "Deployment", "deployments", true),
+        ("apps", "StatefulSet", "statefulsets", true),
+        ("apps", "DaemonSet", "daemonsets", true),
+        ("apps", "ReplicaSet", "replicasets", true),
+        ("batch", "Job", "jobs", false),
+        ("extensions", "Deployment", "deployments", false),
+        ("example.com", "Deployment", "deployments", false),
+        ("serving.knative.dev", "Service", "services", false),
+    ] {
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        let mut app = App::new(crate::k8s::Cluster::fake(), tx);
+        app.cluster.register_kind(group, kind, plural, true);
+        let target = if group.is_empty() {
+            plural.to_string()
+        } else {
+            format!("{plural}.{group}")
+        };
+        app.switch_kind(&target);
+        let text: Vec<String> = header_hints(&app).iter().map(line_text).collect();
+        let text = text.join("\n");
+        assert_eq!(text.contains("f port-fwd"), expected, "{target}: {text}");
+        assert!(text.contains("delete"), "{target}: {text}");
+    }
+}
+
+#[tokio::test]
 async fn flux_operator_owner_rows_hint_enter_as_the_gitops_view() {
     for (group, gitops) in [("fluxcd.controlplane.io", true), ("example.com", false)] {
         for (kind, plural) in [

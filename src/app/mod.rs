@@ -243,6 +243,7 @@ pub struct PortForward {
     pub(super) cluster_url: String,
     pub(super) ns: String,
     pub(super) target: String,
+    pub(super) parsed_target: Option<crate::k8s::portforward::ForwardTarget>,
     pub(super) ports: String,
     pub(super) config_name: Option<String>,
     pub(super) handle: crate::k8s::portforward::PortForwardHandle,
@@ -260,6 +261,10 @@ impl PortForward {
 
     pub fn local_port(&self) -> u16 {
         self.handle.local_port()
+    }
+
+    pub fn binds_ipv4(&self) -> bool {
+        self.handle.binds_ipv4()
     }
 
     pub fn stop(&mut self) {
