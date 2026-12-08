@@ -15,6 +15,7 @@ pub(crate) struct LoadedConfig {
     pub cli_context: Option<String>,
     pub cluster_name: String,
     pub context_namespace: Option<String>,
+    pub in_cluster: bool,
 }
 
 // Build a [`Config`] directly from an in-memory [`Kubeconfig`] with proxy
@@ -75,6 +76,7 @@ where
             cli_context: None,
             cluster_name: String::new(),
             context_namespace: None,
+            in_cluster: true,
         });
     }
 
@@ -188,6 +190,7 @@ fn build_from_kubeconfig(
         cli_context: Some(context_name),
         cluster_name: cluster_name.to_owned(),
         context_namespace,
+        in_cluster: false,
     })
 }
 
@@ -367,6 +370,7 @@ contexts:
         assert_eq!(loaded.context, "default");
         assert_eq!(loaded.cli_context, None);
         assert_eq!(loaded.context_namespace, None);
+        assert!(loaded.in_cluster);
         assert_eq!(loaded.config.default_namespace, "service-account-ns");
         assert_ne!(
             loaded

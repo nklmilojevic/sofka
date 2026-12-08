@@ -543,6 +543,14 @@ Each of these is documented where the feature itself is:
 | `[providers.logs]`    | VictoriaLogs, Loki, or log UI link for `L`  | [Providers](providers.md#log-provider-victorialogs-and-loki) |
 | `[fleet]`             | contexts in the cross-cluster dashboard     | [Providers](providers.md#fleet-dashboard)                    |
 
+Both `[providers.logs]` and `[providers.metrics]` accept an `auth` setting. It
+defaults to `"none"`. Set `auth = "kubeconfig"` with an explicit `https://` URL
+to attach the active kubeconfig context's bearer token to provider requests.
+Place `url` and `auth = "kubeconfig"` in a per-cluster or per-context override,
+such as `clusters/<cluster>/config.toml` or
+`clusters/<cluster>/<context>/config.toml`, instead of global `config.toml`. See
+[Kubeconfig bearer token auth](providers.md#kubeconfig-bearer-token-auth).
+
 ## Live preview split pane
 
 Show a live preview pane alongside the resource table on wide terminals. It is

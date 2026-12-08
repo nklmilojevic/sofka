@@ -34,12 +34,25 @@ it through the API-server proxy.
 [providers.metrics]
 type = "prometheus" # or "victoriametrics" (same query API)
 url = "https://prom.example.com" # omit to autodiscover in-cluster
+auth = "none" # "none" (default) or "kubeconfig" for HTTPS endpoints
 window = "7d" # lookback for the P50/P95/P99 quantiles
 step = "5m" # subquery resolution for the CPU rate()
 headroom = 15 # percent added over P95 for the suggestion
 
 [providers.metrics.headers] # optional
 Authorization = "Bearer <token>"
+```
+
+For an HTTPS endpoint that accepts the active Kubernetes context's bearer token
+(such as OpenShift's Thanos Querier route), set `auth = "kubeconfig"` and omit
+any static `Authorization` header:
+
+```toml
+# clusters/<cluster>/config.toml
+[providers.metrics]
+type = "prometheus"
+url = "https://thanos-querier-openshift-monitoring.apps.cluster.example.com"
+auth = "kubeconfig"
 ```
 
 It uses the standard cAdvisor metric names
@@ -68,6 +81,7 @@ one namespace, autodiscovery fails closed and asks you to set `url` explicitly.
 [providers.logs]
 type = "victorialogs" # or "loki"
 url = "https://vlogs.example.com" # omit to autodiscover in-cluster
+auth = "none" # "none" (default) or "kubeconfig" for HTTPS endpoints
 lookback = "1h" # initial query window (s/m/h/d/w, compound like 1h30m)
 limit = 300 # lines fetched by the initial query
 
@@ -107,6 +121,44 @@ namespace = "namespace"
 pod = "pod"
 container = "container"
 ```
+
+For an HTTPS log route that accepts your Kubernetes bearer token (such as an
+OpenShift LokiStack gateway), set `auth = "kubeconfig"`:
+
+```toml
+# clusters/<cluster>/config.toml
+[providers.logs]
+type = "loki"
+url = "https://logging-loki-openshift-logging.apps.cluster.example.com/api/logs/v1/application"
+auth = "kubeconfig"
+```
+
+### Kubeconfig bearer token auth
+
+Setting `auth = "kubeconfig"` on `[providers.logs]` (`type = "victorialogs"` or
+`"loki"`) or `[providers.metrics]` (`type = "prometheus"` or
+`"victoriametrics"`) attaches the active kubeconfig context's bearer token as an
+`Authorization: Bearer …` header on each request. It is off by default
+(`auth = "none"`).
+
+- Requires an explicit `https://` `url`. Plain `http://`, omitted `url`
+  (autodiscovery), `type = "gcp"` or `"link"`, and combining `auth = "kubeconfig"`
+  with a static `Authorization` header are rejected as invalid provider config.
+- Supports these kubeconfig bearer-token sources: static `token`, `tokenFile`,
+  `auth-provider` with `name = "oidc"`, and `exec` plugins that return
+  `status.token`. Exec token plugins reuse the active Kubernetes client's cached
+  token and refresh cycle. Contexts that use client certificates, basic auth,
+  other `auth-provider` types, Kubernetes impersonation, in-cluster service
+  account credentials, or no bearer token fail closed with an error, even if a
+  token is also configured.
+- Direct provider requests verify TLS against system roots (never inheriting
+  cluster `insecure-skip-tls-verify`) and do not follow HTTP redirects.
+- Put `url` and `auth = "kubeconfig"` in a per-cluster or per-context override
+  file (`clusters/<cluster>/config.toml` or
+  `clusters/<cluster>/<context>/config.toml`, via `:config edit cluster` or
+  `:config edit context`) rather than global `config.toml`, so switching
+  contexts cannot send another cluster's token to that route. If inherited from
+  a base file, set `auth = "none"` in a context override to opt out.
 
 Loki lookback queries use `/loki/api/v1/query_range` with LogQL stream
 selectors, and live following polls `/loki/api/v1/query_range` incrementally
