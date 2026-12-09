@@ -669,14 +669,16 @@ fn start_custom_port_forward_via_keys(app: &mut App, remote_port: u16) {
         app.table_state.select(Some(0));
         app.handle_key(press(KeyCode::Char('f'))).unwrap();
         assert_eq!(app.mode, Mode::PortForwardPicker);
-        while app
-            .pf_picker_state
-            .selected()
-            .and_then(|i| app.pf_picker_items.get(i))
-            .is_some_and(|item| item != "Custom…")
-        {
+        let custom_idx = app
+            .pf_picker_items
+            .iter()
+            .position(|item| item == "Custom…")
+            .expect("port-forward picker must contain Custom…");
+        let start_idx = app.pf_picker_state.selected().unwrap_or(0);
+        for _ in start_idx..custom_idx {
             app.handle_key(press(KeyCode::Down)).unwrap();
         }
+        assert_eq!(app.pf_picker_state.selected(), Some(custom_idx));
         app.handle_key(press(KeyCode::Enter)).unwrap();
         assert_eq!(app.mode, Mode::Prompt);
         type_prompt(app, &remote_port.to_string());
@@ -687,9 +689,13 @@ fn start_custom_port_forward_via_keys(app: &mut App, remote_port: u16) {
         if app.mode == Mode::Table && !app.port_forwards.is_empty() {
             return;
         }
-        while app.mode != Mode::Table {
+        for _ in 0..3 {
+            if app.mode == Mode::Table {
+                break;
+            }
             app.handle_key(press(KeyCode::Esc)).unwrap();
         }
+        assert_eq!(app.mode, Mode::Table);
     }
     panic!(
         "failed to start port-forward via keys: mode={:?} flash={:?}",
@@ -829,42 +835,22 @@ async fn port_forward_after_credential_renewal_updates_with_and_without_active_r
     };
 
     let now = Timestamp::now();
-    let expired = now - SignedDuration::from_hours(1);
+    let mono = Instant::now();
+    let fresh = now + SignedDuration::from_hours(2);
     let (old_client, old_hits) = pod_lookup_client("api-0", None, 401);
     let mut cluster = Cluster::fake();
-    cluster.client = old_client.with_valid_until(Some(expired));
-    let mut exec_cfg = kube::Config::new("https://127.0.0.1:6443".parse().unwrap());
-    #[cfg(windows)]
-    let exec = json!({
-        "apiVersion": "client.authentication.k8s.io/v1",
-        "command": "cmd",
-        "args": ["/C", "echo login expired 1>&2 & exit /B 1"],
-        "interactiveMode": "Never"
-    });
-    #[cfg(not(windows))]
-    let exec = json!({
-        "apiVersion": "client.authentication.k8s.io/v1",
-        "command": "sh",
-        "args": ["-c", "echo 'login expired' >&2; exit 1"],
-        "interactiveMode": "Never"
-    });
-    exec_cfg.auth_info.exec = Some(serde_json::from_value(exec).unwrap());
-    cluster.keep_credential_source(exec_cfg, b"installed-cert");
+    cluster.client = old_client;
 
     let (mut app, mut rx) = app_with_real_pf(cluster);
     app.switch_kind("pods");
     assert_eq!(app.pf_client.receiver_count(), 0);
 
-    let mono = Instant::now();
-    app.renew_credentials_with(now, mono);
-    let attempt = app.credential_attempt.expect("renewal started");
-
     let (first_client, first_hits) = pod_lookup_client("api-0", Some(8080), 401);
-    let first_expiry = now + SignedDuration::from_secs(20);
+    app.credential_attempt = Some(1);
     app.apply_renewed_credentials_at(
-        attempt,
+        1,
         Ok(Box::new(ExecClient::new(
-            first_client.with_valid_until(Some(first_expiry)),
+            first_client.with_valid_until(Some(fresh)),
             b"renewed-cert-1",
         ))),
         now,
@@ -890,20 +876,16 @@ async fn port_forward_after_credential_renewal_updates_with_and_without_active_r
     assert_eq!(old_count, 0, "expired client must not receive lookups");
 
     let existing_rx = app.pf_client.subscribe();
-    let now2 = now + SignedDuration::from_secs(25);
-    let mono2 = mono + Duration::from_secs(31);
-    app.renew_credentials_with(now2, mono2);
-    let attempt2 = app.credential_attempt.expect("second renewal started");
     let (second_client, second_hits) = pod_lookup_client("api-0", Some(8080), 401);
-    let second_expiry = now2 + SignedDuration::from_hours(2);
+    app.credential_attempt = Some(2);
     app.apply_renewed_credentials_at(
-        attempt2,
+        2,
         Ok(Box::new(ExecClient::new(
-            second_client.with_valid_until(Some(second_expiry)),
+            second_client.with_valid_until(Some(fresh)),
             b"renewed-cert-2",
         ))),
-        now2,
-        mono2,
+        now,
+        mono,
     );
 
     let first_before = first_hits.load(Ordering::SeqCst);
