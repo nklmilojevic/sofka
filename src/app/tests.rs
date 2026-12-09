@@ -48640,3 +48640,38 @@ async fn filter_edit_restores_anchor_after_transient_empty_match() {
     app.handle_key(press(KeyCode::Esc)).unwrap();
     assert_eq!(selected_name(&app).as_deref(), Some("gamma"));
 }
+
+#[tokio::test]
+async fn filter_edit_keeps_current_selection_while_original_anchor_is_hidden() {
+    let (mut app, _rx) = test_app();
+    palette(&mut app, "deployments");
+    for name in ["bar", "beta", "gamma"] {
+        apply(
+            &mut app,
+            json!({
+                "apiVersion": "apps/v1", "kind": "Deployment",
+                "metadata": {"name": name, "namespace": "default"},
+                "spec": {"replicas": 1},
+                "status": {"readyReplicas": 1, "updatedReplicas": 1, "availableReplicas": 1}
+            }),
+        );
+    }
+    app.handle_msg(Msg::Synced {
+        generation: app.generation,
+    });
+    app.handle_key(press(KeyCode::End)).unwrap();
+    assert_eq!(selected_name(&app).as_deref(), Some("gamma"));
+
+    app.handle_key(press(KeyCode::Char('/'))).unwrap();
+    type_text(&mut app, "be");
+    assert_eq!(row_names(&app), ["beta"]);
+    assert_eq!(selected_name(&app).as_deref(), Some("beta"));
+
+    app.handle_key(press(KeyCode::Backspace)).unwrap();
+    assert_eq!(row_names(&app), ["bar", "beta"]);
+    assert_eq!(selected_name(&app).as_deref(), Some("beta"));
+
+    app.handle_key(press(KeyCode::Backspace)).unwrap();
+    assert_eq!(row_names(&app), ["bar", "beta", "gamma"]);
+    assert_eq!(selected_name(&app).as_deref(), Some("gamma"));
+}
