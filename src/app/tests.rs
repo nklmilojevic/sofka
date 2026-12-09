@@ -47845,11 +47845,11 @@ columns = [{ name = "NAME", builtin = "NAME" }]
 }
 
 #[tokio::test]
-async fn a_bookmark_reports_a_view_that_fails_to_open() {
+async fn a_bookmark_with_namespace_pattern_waits_to_open_view_and_keeps_layout_warning() {
     let (mut app, _rx) = test_app();
     install_views(&mut app, LAYOUT_VIEWS);
     assert!(app.kind.is_none());
-    app.bookmarks = vec![crate::config::Bookmark {
+    let bm = crate::config::Bookmark {
         key: Some("ctrl-y".into()),
         name: "prod xray".into(),
         resource: "pods".into(),
@@ -47857,14 +47857,25 @@ async fn a_bookmark_reports_a_view_that_fails_to_open() {
         layout: Some("nope".into()),
         view: Some("xray".into()),
         ..Default::default()
-    }];
+    };
+    app.bookmarks = vec![bm.clone()];
     app.handle_key(ctrl(KeyCode::Char('y'))).unwrap();
+    assert_eq!(app.mode, Mode::Table);
+    assert!(app.kind.is_none());
+    assert!(!app.flash_err, "{}", app.flash);
+
+    app.handle_msg(Msg::NamespacePattern {
+        generation: app.generation,
+        request: app.namespace_request,
+        pattern: "prod-*".into(),
+        action: super::namespace_patterns::NamespacePatternAction::Bookmark(Box::new(bm)),
+        result: Ok(vec!["prod-a".into()]),
+    });
+    assert_eq!(app.mode, Mode::Xray);
+    assert_eq!(app.kind_plural, "pods");
+    assert_eq!(app.namespace, "prod-*");
     assert!(app.flash_err);
-    assert!(
-        app.flash.contains("select a resource first"),
-        "{}",
-        app.flash
-    );
+    assert!(app.flash.contains("no layout 'nope'"), "{}", app.flash);
 }
 
 fn highlighted_runs(buf: &ratatui::buffer::Buffer) -> Vec<String> {
@@ -48419,4 +48430,165 @@ async fn context_picker_and_disconnected_launch_filter_and_bookmark_apply_once_a
         assert!(app.filter.is_empty());
         assert!(app.applied_filter_labels.is_none());
     }
+}
+
+#[tokio::test]
+async fn api_resources_rejects_server_selectors_on_launch_and_interactive_filter() {
+    for expr in ["-l app=api", "-f spec.nodeName=node-1", "-l app=api pods"] {
+        let (mut app, _rx) = test_app();
+        app.start_launch(
+            LaunchTarget::Resource {
+                resource: Some("api-resources".into()),
+                namespace: None,
+                filter: Some(expr.into()),
+            },
+            None,
+        );
+        assert!(!app.api_resources_active(), "{expr}");
+        assert!(app.kind.is_none(), "{expr}");
+        assert!(app.flash_err, "{expr}");
+        assert_eq!(app.flash, super::API_RESOURCES_SELECTOR_WARNING, "{expr}");
+    }
+
+    let (mut app, _rx) = test_app();
+    app.start_launch(
+        LaunchTarget::Resource {
+            resource: Some("api-resources".into()),
+            namespace: None,
+            filter: Some("pods".into()),
+        },
+        None,
+    );
+    assert!(app.api_resources_active());
+    assert!(!app.flash_err, "{}", app.flash);
+    app.handle_key(press(KeyCode::Char('/'))).unwrap();
+    app.handle_key(ctrl(KeyCode::Char('u'))).unwrap();
+    for ch in "-l app=api".chars() {
+        app.handle_key(press(KeyCode::Char(ch))).unwrap();
+    }
+    app.handle_key(press(KeyCode::Enter)).unwrap();
+    assert_eq!(app.mode, Mode::Filter);
+    assert!(app.flash_err);
+    assert!(
+        app.flash.contains(super::API_RESOURCES_SELECTOR_WARNING),
+        "{}",
+        app.flash
+    );
+}
+
+#[tokio::test]
+async fn start_launch_ns_resources_records_server_selectors_for_counting() {
+    let (mut app, _rx) = test_app();
+    app.start_launch(
+        LaunchTarget::Resource {
+            resource: Some("ns-resources".into()),
+            namespace: None,
+            filter: Some("-l app=api -f metadata.name=web".into()),
+        },
+        None,
+    );
+    assert!(app.ns_resources_active());
+    assert_eq!(app.applied_filter_labels.as_deref(), Some("app=api"));
+    assert_eq!(
+        app.applied_filter_fields.as_deref(),
+        Some("metadata.name=web")
+    );
+}
+
+#[tokio::test]
+async fn start_launch_bookmark_with_namespace_pattern_applies_sort_and_pulse_after_resolution() {
+    let (mut app, _rx) = test_app();
+    app.start_launch(
+        LaunchTarget::Bookmark(Box::new(crate::config::Bookmark {
+            name: "team-pulse".into(),
+            resource: "pods".into(),
+            namespace: Some("team-*".into()),
+            filter: Some("-l app=api".into()),
+            sort: Some("NAME:desc".into()),
+            view: Some("pulse".into()),
+            ..Default::default()
+        })),
+        None,
+    );
+    assert_eq!(app.mode, Mode::Table);
+    assert!(app.kind.is_none());
+    let generation = app.generation;
+    let request = app.namespace_request;
+    app.handle_msg(Msg::NamespacePattern {
+        generation,
+        request,
+        pattern: "team-*".into(),
+        action: super::namespace_patterns::NamespacePatternAction::Bookmark(Box::new(
+            crate::config::Bookmark {
+                name: "team-pulse".into(),
+                resource: "pods".into(),
+                namespace: Some("team-*".into()),
+                filter: Some("-l app=api".into()),
+                sort: Some("NAME:desc".into()),
+                view: Some("pulse".into()),
+                ..Default::default()
+            },
+        )),
+        result: Ok(vec!["team-b".into(), "team-a".into()]),
+    });
+    assert_eq!(app.kind_plural, "pods");
+    assert_eq!(app.namespace, "team-*");
+    assert_eq!(app.filter, "-l app=api");
+    assert_eq!(app.applied_filter_labels.as_deref(), Some("app=api"));
+    assert!(app.sort_column.is_some());
+    assert!(app.sort_desc);
+    assert_eq!(app.mode, Mode::Pulse);
+    assert_eq!(app.flash, "bookmark: team-pulse");
+    assert!(!app.flash_err);
+}
+
+#[tokio::test]
+async fn context_picker_filtered_launch_honors_synthetic_and_layout_default_resources() {
+    let dir = std::env::temp_dir().join(format!(
+        "sofka-picker-default-grammar-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    for (ctx_name, default_resource, expected_plural, expected_layout) in [
+        ("wk-ctx", "workloads", super::workloads::VIEW, None),
+        ("layout-ctx", "pods:images", "pods", Some("images")),
+        ("missing-ctx", "doesnotexist", "pods", None),
+    ] {
+        let ctx_dir = dir.join("clusters").join("test").join(ctx_name);
+        std::fs::create_dir_all(&ctx_dir).unwrap();
+        std::fs::write(
+            ctx_dir.join("config.toml"),
+            format!("default_resource = \"{default_resource}\"\n{LAYOUT_VIEWS}"),
+        )
+        .unwrap();
+
+        let (mut app, _rx) = test_app();
+        app.config = crate::config::ConfigLoader::from_dir(Some(dir.clone()));
+        app.cluster.connected = false;
+        app.start_context_picker(LaunchTarget::Resource {
+            resource: None,
+            namespace: None,
+            filter: Some("!running".into()),
+        });
+        app.handle_msg(Msg::Contexts {
+            generation: app.generation,
+            list: vec![ctx_name.into()],
+        });
+        app.handle_key(press(KeyCode::Enter)).unwrap();
+        let mut cluster = Cluster::fake();
+        cluster.context = ctx_name.into();
+        cluster.cluster_name = "test".into();
+        app.handle_msg(Msg::ContextSwitched {
+            generation: app.generation,
+            name: ctx_name.into(),
+            result: Ok(Box::new(cluster)),
+        });
+        assert_eq!(app.kind_plural, expected_plural, "{ctx_name}");
+        assert_eq!(app.active_layout(), expected_layout, "{ctx_name}");
+        assert_eq!(app.filter, "!running", "{ctx_name}");
+        assert!(!app.flash_err, "{ctx_name}: {}", app.flash);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

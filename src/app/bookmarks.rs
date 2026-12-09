@@ -43,22 +43,40 @@ impl App {
             self.flash_warn("bookmark has no resource");
             return false;
         }
-        if self.cluster.resolve(bm.resource.trim()).is_none() {
+        let Some(kind) = self.cluster.resolve(bm.resource.trim()) else {
             self.flash_warn(&format!("No resource matches '{}'", bm.resource));
             return false;
-        }
+        };
         if let Some(error) = crate::filter::parse(bm.filter.as_deref().unwrap_or("")).error() {
             self.flash_warn(&format!("filter: {error}"));
             return false;
         }
         self.flash_err = false;
-        self.apply_resource_query(crate::filter::ResourceQuery {
-            resource: bm.resource.clone(),
-            namespace: bm.namespace.clone(),
-            context: None,
-            layout: bm.layout.clone(),
-            filter: bm.filter.clone().unwrap_or_default(),
-        });
+        if let Some(ns) = &bm.namespace
+            && namespace_patterns::is_pattern(&normalize_ns(ns))
+        {
+            self.resolve_namespace_pattern(
+                normalize_ns(ns),
+                NamespacePatternAction::Bookmark(Box::new(bm)),
+            );
+            return true;
+        }
+        self.finish_bookmark_local(bm, kind);
+        true
+    }
+
+    pub(super) fn finish_bookmark_local(&mut self, bm: crate::config::Bookmark, kind: Kind) {
+        self.flash_err = false;
+        self.apply_resolved_resource_query(
+            crate::filter::ResourceQuery {
+                resource: bm.resource.clone(),
+                namespace: bm.namespace.clone(),
+                context: None,
+                layout: bm.layout.clone(),
+                filter: bm.filter.clone().unwrap_or_default(),
+            },
+            kind,
+        );
         if let Some(sort) = &bm.sort {
             self.apply_sort_spec(sort);
         }
@@ -80,7 +98,6 @@ impl App {
                 self.flash_err = false;
             }
         }
-        true
     }
 
     fn apply_sort_spec(&mut self, spec: &str) {

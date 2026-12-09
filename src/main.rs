@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
-use clap::Parser;
+use clap::{CommandFactory as _, Parser};
 use crossterm::event::{Event, KeyEventKind};
 use futures_util::StreamExt;
 use tokio::sync::mpsc;
@@ -61,6 +61,7 @@ struct Args {
         long,
         value_name = "EXPR",
         allow_hyphen_values = true,
+        value_parser = parse_cli_filter,
         conflicts_with = "check"
     )]
     filter: Option<String>,
@@ -276,6 +277,34 @@ struct StartupPlan {
     target: app::LaunchTarget,
 }
 
+fn is_cli_option_token(token: &str) -> bool {
+    if !token.starts_with('-') || token.chars().any(char::is_whitespace) {
+        return false;
+    }
+    if matches!(token, "--" | "-h" | "--help" | "-V" | "--version") {
+        return true;
+    }
+    let cmd = Args::command();
+    if let Some(long) = token.strip_prefix("--") {
+        let name = long.split_once('=').map_or(long, |(name, _)| name);
+        return cmd.get_arguments().any(|arg| arg.get_long() == Some(name));
+    }
+    token
+        .strip_prefix('-')
+        .and_then(|short| short.chars().next())
+        .is_some_and(|ch| cmd.get_arguments().any(|arg| arg.get_short() == Some(ch)))
+}
+
+fn parse_cli_filter(raw: &str) -> std::result::Result<String, String> {
+    let trimmed = raw.trim();
+    if is_cli_option_token(trimmed) {
+        return Err(format!(
+            "missing --filter expression before CLI option '{trimmed}' (quote it as '\"{trimmed}\"' to match literally)"
+        ));
+    }
+    Ok(raw.to_string())
+}
+
 fn normalize_filter(expr: &str) -> Option<String> {
     let trimmed = expr.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_string())
@@ -333,6 +362,14 @@ fn resolve_startup_plan(
     } else {
         args.resource().map(str::to_string)
     };
+    if let Some(expr) = cli_filter.as_deref()
+        && resource.as_deref().is_some_and(app::is_api_resources_alias)
+    {
+        let parsed = sofka::filter::parse(expr);
+        if parsed.labels().is_some() || parsed.fields().is_some() {
+            anyhow::bail!("{}", app::API_RESOURCES_SELECTOR_WARNING);
+        }
+    }
     Ok(StartupPlan {
         connect_context: args.context.clone(),
         context_picker,
@@ -2283,6 +2320,60 @@ namespace = "web"
             }
         );
 
+        let args =
+            Args::try_parse_from(["sofka", "api-resources", "--filter", "-l app=api"]).unwrap();
+        let err = resolve_startup_plan(&args, &loader, None)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, app::API_RESOURCES_SELECTOR_WARNING);
+
+        let args = Args::try_parse_from(["sofka", "aliases", "--filter", "-f metadata.name=pods"])
+            .unwrap();
+        let err = resolve_startup_plan(&args, &loader, None)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, app::API_RESOURCES_SELECTOR_WARNING);
+
+        let args = Args::try_parse_from(["sofka", "api-resources", "--filter", "pods"]).unwrap();
+        assert!(resolve_startup_plan(&args, &loader, None).is_ok());
+
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_filter_rejects_consumed_cli_option_flags_including_readonly() {
+        for argv in [
+            vec!["sofka", "pods", "--filter", "--readonly"],
+            vec!["sofka", "pods", "--filter", "--write"],
+            vec!["sofka", "pods", "--filter", "-A"],
+            vec!["sofka", "pods", "--filter", "-n"],
+            vec!["sofka", "pods", "--filter", "--context=prod"],
+            vec!["sofka", "pods", "--filter", "--help"],
+        ] {
+            assert!(
+                Args::try_parse_from(argv.clone()).is_err(),
+                "expected missing --filter error for {argv:?}"
+            );
+        }
+
+        let args = Args::try_parse_from(["sofka", "pods", "--filter", "-l app=api", "--readonly"])
+            .unwrap();
+        assert!(args.readonly);
+        assert_eq!(args.filter.as_deref(), Some("-l app=api"));
+
+        let args = Args::try_parse_from([
+            "sofka",
+            "pods",
+            "--filter",
+            "-f spec.nodeName=node-1",
+            "--readonly",
+        ])
+        .unwrap();
+        assert!(args.readonly);
+        assert_eq!(args.filter.as_deref(), Some("-f spec.nodeName=node-1"));
+
+        let args = Args::try_parse_from(["sofka", "pods", "--filter", "\"--readonly\""]).unwrap();
+        assert!(!args.readonly);
+        assert_eq!(args.filter.as_deref(), Some("\"--readonly\""));
     }
 }

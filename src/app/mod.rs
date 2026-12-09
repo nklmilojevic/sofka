@@ -31,6 +31,9 @@ use crate::store::{
 };
 
 pub use actions::{AppliedConfig, ConfigApplyMode};
+pub use api_resources::{
+    SELECTOR_WARNING as API_RESOURCES_SELECTOR_WARNING, is_alias as is_api_resources_alias,
+};
 pub(crate) use guardrails::ConfirmLevel;
 pub use pvcexplore::{Pane, PvcExplore, PvcIntent};
 #[cfg(test)]

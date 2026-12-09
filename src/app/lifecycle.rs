@@ -78,6 +78,18 @@ impl App {
         }
     }
 
+    pub(super) fn can_open_startup_resource(&self, input: &str) -> bool {
+        let (resource, layout) = crate::views::split_layout(input);
+        if layout.is_some() {
+            return self.cluster.resolve(resource).is_some();
+        }
+        let lower = input.trim().to_lowercase();
+        self.cluster.resolve(input).is_some()
+            || workloads::NAMES.contains(&lower.as_str())
+            || ns_resources::NAMES.contains(&lower.as_str())
+            || api_resources::NAMES.contains(&lower.as_str())
+    }
+
     pub fn start_launch(&mut self, target: LaunchTarget, default_resource: Option<&str>) {
         match target {
             LaunchTarget::Resource {
@@ -591,7 +603,7 @@ impl App {
         if self.workloads.is_some() {
             self.start_workload_watches(watch_labels, watch_fields);
         } else if self.ns_resources_active() {
-            self.start_ns_resources();
+            self.start_ns_resources(watch_labels, watch_fields);
         } else if self.api_resources_active() {
             self.start_api_resources();
         } else {

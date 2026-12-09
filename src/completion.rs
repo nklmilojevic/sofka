@@ -586,6 +586,13 @@ resource = "pods"
 "#,
         )
         .unwrap();
+        let all = candidates(bookmark_values(&cfg), OsStr::new(""));
+        let all_values: Vec<_> = all
+            .iter()
+            .map(|c| c.get_value().to_str().unwrap())
+            .collect();
+        assert_eq!(all_values, ["dev-pods", "prod-api", "prod-db"]);
+
         let actual = candidates(bookmark_values(&cfg), OsStr::new("prod"));
         let values: Vec<_> = actual
             .iter()

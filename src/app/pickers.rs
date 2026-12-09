@@ -966,28 +966,47 @@ impl App {
                                 && kind.ar.plural == previous.ar.plural
                         })
                     });
-                    let fallback = retained.is_none();
-                    let default = default_resource.as_deref().unwrap_or("pods");
-                    let kind = retained
-                        .or_else(|| self.cluster.resolve(default))
-                        .or_else(|| self.cluster.resolve("pods"));
-                    if let Some(kind) = kind {
+                    if let Some(kind) = retained {
                         let title = kind.title();
                         self.set_root_view(kind);
                         self.filter = launch_filter;
                         self.record_history();
                         self.start_watch();
                         self.set_flash(format!("Viewing {title}"));
-                        if fallback && let Some(previous) = previous_kind {
+                    } else {
+                        let default = default_resource.as_deref().unwrap_or("pods");
+                        if self.can_open_startup_resource(default) {
+                            self.open_kind_with_filter(default, None, launch_filter);
+                            if let Some(previous) = previous_kind
+                                && !self.flash_err
+                            {
+                                let title = self
+                                    .kind
+                                    .as_ref()
+                                    .map_or_else(|| self.kind_plural.clone(), Kind::title);
+                                self.flash_warn(&format!(
+                                    "{} is unavailable in {name}; viewing {title}",
+                                    previous.title()
+                                ));
+                            }
+                        } else if let Some(kind) = self.cluster.resolve("pods") {
+                            let title = kind.title();
+                            self.set_root_view(kind);
+                            self.filter = launch_filter;
+                            self.record_history();
+                            self.start_watch();
+                            self.set_flash(format!("Viewing {title}"));
+                            if let Some(previous) = previous_kind {
+                                self.flash_warn(&format!(
+                                    "{} is unavailable in {name}; viewing {title}",
+                                    previous.title()
+                                ));
+                            }
+                        } else {
                             self.flash_warn(&format!(
-                                "{} is unavailable in {name}; viewing {title}",
-                                previous.title()
+                                "No resource matches '{default}' or 'pods' in {name}"
                             ));
                         }
-                    } else {
-                        self.flash_warn(&format!(
-                            "No resource matches '{default}' or 'pods' in {name}"
-                        ));
                     }
                 }
             },
