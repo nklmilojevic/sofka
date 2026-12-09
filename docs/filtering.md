@@ -124,3 +124,13 @@ Saved bookmark and workspace filters also scope their first API request.
 A valid local query, bookmark, or workspace replaces a pending context switch.
 The app ignores the old connection result. An invalid local query keeps the
 pending destination.
+
+To launch directly into a filtered view from the command line, pass `--filter`:
+
+```sh
+sofka pods -A --filter '!running'
+sofka pods -A --filter '-l app=api status!=Running'
+```
+
+Invalid `--filter` expressions fail before connecting to the cluster, and `-l`
+and `-f` selectors scope the first watch request.
