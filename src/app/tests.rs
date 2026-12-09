@@ -48477,6 +48477,96 @@ async fn api_resources_rejects_server_selectors_on_launch_and_interactive_filter
 }
 
 #[tokio::test]
+async fn api_resources_rejects_server_selectors_after_resolution_while_aliases_override_wins() {
+    let (mut app, _rx) = test_app();
+    let mut user_aliases = std::collections::HashMap::new();
+    user_aliases.insert("aliases".into(), "pods".into());
+    app.cluster.set_user_aliases(&user_aliases);
+    app.start_launch(
+        LaunchTarget::Resource {
+            resource: Some("aliases".into()),
+            namespace: None,
+            filter: Some("-l app=api".into()),
+        },
+        None,
+    );
+    assert_eq!(app.kind_plural, "pods");
+    assert!(!app.api_resources_active());
+    assert_eq!(app.applied_filter_labels.as_deref(), Some("app=api"));
+    assert!(!app.flash_err, "{}", app.flash);
+
+    let (mut app, _rx) = test_app();
+    app.start_launch(
+        LaunchTarget::Resource {
+            resource: Some("aliases".into()),
+            namespace: None,
+            filter: Some("-l app=api".into()),
+        },
+        None,
+    );
+    assert!(!app.api_resources_active());
+    assert!(app.kind.is_none());
+    assert!(app.flash_err);
+    assert_eq!(app.flash, super::API_RESOURCES_SELECTOR_WARNING);
+}
+
+#[tokio::test]
+async fn ns_resources_drill_preserves_selectors_and_restores_parent_filter_on_return() {
+    let (mut app, _rx) = test_app();
+    app.start_launch(
+        LaunchTarget::Resource {
+            resource: Some("ns-resources".into()),
+            namespace: None,
+            filter: Some("-l app=api -f metadata.name=web deployments".into()),
+        },
+        None,
+    );
+    assert!(app.ns_resources_active());
+    assert_eq!(app.applied_filter_labels.as_deref(), Some("app=api"));
+    assert_eq!(
+        app.applied_filter_fields.as_deref(),
+        Some("metadata.name=web")
+    );
+    let deploy = app.cluster.resolve("deployments").unwrap();
+    let row = super::ns_resources::row(
+        &deploy,
+        &super::ns_resources::Count::Objects {
+            n: 2,
+            truncated: false,
+        },
+    )
+    .unwrap();
+    apply(&mut app, serde_json::to_value(row).unwrap());
+    app.table_state.select(Some(0));
+
+    app.handle_key(press(KeyCode::Enter)).unwrap();
+    assert_eq!(app.kind_plural, "deployments");
+    assert_eq!(app.applied_filter_labels.as_deref(), Some("app=api"));
+    assert_eq!(
+        app.applied_filter_fields.as_deref(),
+        Some("metadata.name=web")
+    );
+    assert!(
+        !app.filter.contains("deployments"),
+        "expected local term cleared on drill, got {:?}",
+        app.filter
+    );
+
+    app.handle_key(press(KeyCode::Esc)).unwrap();
+    assert_eq!(app.kind_plural, "deployments");
+    assert!(app.filter.is_empty());
+
+    app.handle_key(press(KeyCode::Esc)).unwrap();
+    assert!(app.ns_resources_active());
+    assert_eq!(app.filter, "-l app=api -f metadata.name=web deployments");
+    assert_eq!(app.applied_filter_labels.as_deref(), Some("app=api"));
+    assert_eq!(
+        app.applied_filter_fields.as_deref(),
+        Some("metadata.name=web")
+    );
+}
+
+#[tokio::test]
 async fn start_launch_ns_resources_records_server_selectors_for_counting() {
     let (mut app, _rx) = test_app();
     app.start_launch(

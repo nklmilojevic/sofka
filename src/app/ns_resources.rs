@@ -410,7 +410,7 @@ impl App {
         self.fields = None;
         self.owner = None;
         self.scope_label = None;
-        self.filter.clear();
+        self.retain_filter_selectors();
         self.reset_sort();
         self.table_state.select(Some(0));
         self.set_flash(format!("↳ {plural} in {}", self.namespace_label()));

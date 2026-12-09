@@ -362,14 +362,6 @@ fn resolve_startup_plan(
     } else {
         args.resource().map(str::to_string)
     };
-    if let Some(expr) = cli_filter.as_deref()
-        && resource.as_deref().is_some_and(app::is_api_resources_alias)
-    {
-        let parsed = sofka::filter::parse(expr);
-        if parsed.labels().is_some() || parsed.fields().is_some() {
-            anyhow::bail!("{}", app::API_RESOURCES_SELECTOR_WARNING);
-        }
-    }
     Ok(StartupPlan {
         connect_context: args.context.clone(),
         context_picker,
@@ -2320,22 +2312,16 @@ namespace = "web"
             }
         );
 
-        let args =
-            Args::try_parse_from(["sofka", "api-resources", "--filter", "-l app=api"]).unwrap();
-        let err = resolve_startup_plan(&args, &loader, None)
-            .unwrap_err()
-            .to_string();
-        assert_eq!(err, app::API_RESOURCES_SELECTOR_WARNING);
-
-        let args = Args::try_parse_from(["sofka", "aliases", "--filter", "-f metadata.name=pods"])
-            .unwrap();
-        let err = resolve_startup_plan(&args, &loader, None)
-            .unwrap_err()
-            .to_string();
-        assert_eq!(err, app::API_RESOURCES_SELECTOR_WARNING);
-
-        let args = Args::try_parse_from(["sofka", "api-resources", "--filter", "pods"]).unwrap();
-        assert!(resolve_startup_plan(&args, &loader, None).is_ok());
+        let args = Args::try_parse_from(["sofka", "aliases", "--filter", "-l app=api"]).unwrap();
+        let plan = resolve_startup_plan(&args, &loader, None).unwrap();
+        assert_eq!(
+            plan.target,
+            app::LaunchTarget::Resource {
+                resource: Some("aliases".into()),
+                namespace: None,
+                filter: Some("-l app=api".into()),
+            }
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

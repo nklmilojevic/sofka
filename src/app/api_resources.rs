@@ -9,10 +9,6 @@ pub(super) const NAMES: &[&str] = &[VIEW, "aliases"];
 pub const SELECTOR_WARNING: &str =
     "api-resources lists discovered kinds and supports local filters only";
 
-pub fn is_alias(input: &str) -> bool {
-    NAMES.contains(&input.trim().to_lowercase().as_str())
-}
-
 const DISCOVERY_TIME: Duration = Duration::from_secs(30);
 
 const ALLOWED: &[Action] = &[
