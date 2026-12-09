@@ -11,6 +11,8 @@ CLI definitions. They also complete these values when you press Tab:
   selects a different file.
 - `-n`, `--namespace`: namespaces from the cluster selected by an earlier
   `--context` option, or the current kubeconfig context.
+- `--bookmark`: configured bookmark names resolved for the selected context and
+  cluster.
 - The resource argument and `--resource`: built-in aliases, configured aliases,
   and resource types from API discovery, including custom resources, short names,
   and names with an API group suffix. `ctx` and `contexts` are also available.

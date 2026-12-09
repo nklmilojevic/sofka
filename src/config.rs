@@ -831,7 +831,7 @@ pub struct Plugin {
     pub timeout: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct Bookmark {
     pub key: Option<String>,
     pub name: String,
@@ -1140,12 +1140,10 @@ impl ConfigLoader {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn from_dir(dir: Option<PathBuf>) -> Self {
+    pub fn from_dir(dir: Option<PathBuf>) -> Self {
         Self::from_dirs(dir, Vec::new(), Vec::new())
     }
 
-    #[cfg(test)]
     pub(crate) fn from_dirs(
         dir: Option<PathBuf>,
         xdg_config_dirs: Vec<PathBuf>,

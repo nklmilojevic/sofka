@@ -4,6 +4,7 @@ pub enum NamespacePatternAction {
     Select,
     Resource(String),
     Query(crate::filter::ResourceQuery),
+    Bookmark(Box<crate::config::Bookmark>),
     Resume,
 }
 
@@ -166,6 +167,13 @@ impl App {
                 if let Some(kind) = self.cluster.resolve(&query.resource) {
                     self.apply_resolved_resource_query(query, kind);
                 }
+            }
+            NamespacePatternAction::Bookmark(mut bm) => {
+                bm.namespace = Some(pattern);
+                if let Some(kind) = self.cluster.resolve(bm.resource.trim()) {
+                    self.finish_bookmark_local(*bm, kind);
+                }
+                return;
             }
             NamespacePatternAction::Resume => self.start_watch(),
             NamespacePatternAction::Select => self.apply_namespace_selection(pattern),

@@ -441,7 +441,14 @@ impl App {
     }
 
     pub fn filter_error(&self) -> Option<String> {
-        self.parsed_filter().error().map(str::to_string)
+        let parsed = self.parsed_filter();
+        if let Some(error) = parsed.error() {
+            return Some(error.to_string());
+        }
+        if self.api_resources_active() && (parsed.labels().is_some() || parsed.fields().is_some()) {
+            return Some(api_resources::SELECTOR_WARNING.to_string());
+        }
+        None
     }
 
     pub fn filter_selectors_pending(&self) -> bool {

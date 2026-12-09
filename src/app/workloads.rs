@@ -94,6 +94,10 @@ impl App {
     }
 
     pub(super) fn open_workloads(&mut self, ns: Option<&str>) {
+        self.open_workloads_with_filter(ns, String::new());
+    }
+
+    pub(super) fn open_workloads_with_filter(&mut self, ns: Option<&str>, filter: String) {
         self.save_history_filter();
         if let Some(ns) = ns {
             self.namespace = normalize_ns(ns);
@@ -101,6 +105,7 @@ impl App {
             self.remember_namespace();
         }
         self.set_workloads_root(WorkloadsView::default());
+        self.filter = filter;
         self.flash = if ns.is_some() {
             format!("Viewing workloads in {}", self.namespace_label())
         } else {

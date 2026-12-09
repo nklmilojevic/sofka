@@ -31,6 +31,7 @@ use crate::store::{
 };
 
 pub use actions::{AppliedConfig, ConfigApplyMode};
+pub use api_resources::SELECTOR_WARNING as API_RESOURCES_SELECTOR_WARNING;
 pub(crate) use guardrails::ConfirmLevel;
 pub use pvcexplore::{Pane, PvcExplore, PvcIntent};
 #[cfg(test)]
@@ -389,6 +390,43 @@ impl TransferDirection {
 pub enum TransferPromptStep {
     Source,
     Dest { src: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LaunchTarget {
+    Resource {
+        resource: Option<String>,
+        namespace: Option<String>,
+        filter: Option<String>,
+    },
+    Bookmark(Box<crate::config::Bookmark>),
+}
+
+impl Default for LaunchTarget {
+    fn default() -> Self {
+        Self::Resource {
+            resource: None,
+            namespace: None,
+            filter: None,
+        }
+    }
+}
+
+impl LaunchTarget {
+    pub(super) fn resolved_namespace(&self) -> Option<String> {
+        match self {
+            Self::Resource { namespace, .. } => namespace.clone(),
+            Self::Bookmark(bm) => bm.namespace.as_deref().map(normalize_ns),
+        }
+    }
+
+    pub fn from_namespace(namespace: Option<String>) -> Self {
+        Self::Resource {
+            resource: None,
+            namespace,
+            filter: None,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -2034,7 +2072,7 @@ pub struct App {
     credential_retry_at: Option<std::time::Instant>,
     credential_error: Option<String>,
     context_switch_target: Option<(u64, String)>,
-    launch_namespace: Option<String>,
+    pending_launch: Option<LaunchTarget>,
     pub tasks: Vec<JoinHandle<()>>,
     pub tx: Sender<Msg>,
     pub state_writer: Option<crate::state_writer::StateWriter>,
@@ -2416,7 +2454,7 @@ impl App {
             credential_retry_at: None,
             credential_error: None,
             context_switch_target: None,
-            launch_namespace: None,
+            pending_launch: None,
             tasks: Vec::new(),
             tx,
             state_writer: None,

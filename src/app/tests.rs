@@ -18992,7 +18992,7 @@ async fn context_picker_launch_connects_on_enter_and_opens_default_resource() {
             .unwrap();
         }
         app.config = crate::config::ConfigLoader::from_dir(Some(dir.clone()));
-        app.start_context_picker(None);
+        app.start_context_picker(LaunchTarget::default());
         assert_eq!(app.mode, Mode::Contexts);
         assert!(!app.flash_err);
         assert!(app.context_switch_target.is_none());
@@ -19029,10 +19029,13 @@ async fn context_picker_launch_namespace_survives_failure_and_applies_only_once(
         app.cluster.connected = false;
         app.namespace_memory.set("test", "remembered");
         if disconnected {
-            app.start_disconnected("connection refused", scope.map(str::to_owned));
+            app.start_disconnected(
+                "connection refused",
+                LaunchTarget::from_namespace(scope.map(str::to_owned)),
+            );
             assert!(app.flash_err);
         } else {
-            app.start_context_picker(scope.map(str::to_owned));
+            app.start_context_picker(LaunchTarget::from_namespace(scope.map(str::to_owned)));
         }
         app.handle_msg(Msg::Contexts {
             generation: app.generation,
@@ -19056,7 +19059,7 @@ async fn context_picker_launch_namespace_survives_failure_and_applies_only_once(
             result: Ok(Box::new(Cluster::fake())),
         });
         assert_eq!(app.namespace, scope.unwrap_or("remembered"));
-        assert!(app.launch_namespace.is_none());
+        assert!(app.pending_launch.is_none());
         app.namespace_memory.set("other", "other-scope");
         for ch in ":ctx".chars() {
             app.handle_key(press(KeyCode::Char(ch))).unwrap();
@@ -19085,7 +19088,10 @@ async fn disconnected_start_opens_context_picker() {
     cluster.connected = false;
     let mut app = App::new(cluster, tx);
 
-    app.start_disconnected("tcp connect error: Connection refused", None);
+    app.start_disconnected(
+        "tcp connect error: Connection refused",
+        LaunchTarget::default(),
+    );
     assert_eq!(app.mode, Mode::Contexts);
     assert!(app.flash_err);
     assert!(
@@ -19113,7 +19119,7 @@ async fn expired_sso_keeps_context_picker_usable() {
         .unwrap();
     let (mut app, _rx) = test_app();
     app.cluster.connected = false;
-    app.start_disconnected(&error.to_string(), None);
+    app.start_disconnected(&error.to_string(), LaunchTarget::default());
     assert_eq!(app.mode, Mode::Contexts);
     assert!(app.flash_err);
     assert!(app.flash.contains("aws sso login"), "{}", app.flash);
@@ -46379,7 +46385,7 @@ async fn context_namespace_policy_preserves_bookmarks_workspaces_and_launch_scop
                     app.handle_key(ctrl(KeyCode::Char('w'))).unwrap();
                 }
                 _ => {
-                    app.launch_namespace = Some(namespace.into());
+                    app.pending_launch = Some(LaunchTarget::from_namespace(Some(namespace.into())));
                     type_resource_query(&mut app, "pods @west");
                 }
             }
@@ -47839,11 +47845,11 @@ columns = [{ name = "NAME", builtin = "NAME" }]
 }
 
 #[tokio::test]
-async fn a_bookmark_reports_a_view_that_fails_to_open() {
+async fn a_bookmark_with_namespace_pattern_waits_to_open_view_and_keeps_layout_warning() {
     let (mut app, _rx) = test_app();
     install_views(&mut app, LAYOUT_VIEWS);
     assert!(app.kind.is_none());
-    app.bookmarks = vec![crate::config::Bookmark {
+    let bm = crate::config::Bookmark {
         key: Some("ctrl-y".into()),
         name: "prod xray".into(),
         resource: "pods".into(),
@@ -47851,14 +47857,25 @@ async fn a_bookmark_reports_a_view_that_fails_to_open() {
         layout: Some("nope".into()),
         view: Some("xray".into()),
         ..Default::default()
-    }];
+    };
+    app.bookmarks = vec![bm.clone()];
     app.handle_key(ctrl(KeyCode::Char('y'))).unwrap();
+    assert_eq!(app.mode, Mode::Table);
+    assert!(app.kind.is_none());
+    assert!(!app.flash_err, "{}", app.flash);
+
+    app.handle_msg(Msg::NamespacePattern {
+        generation: app.generation,
+        request: app.namespace_request,
+        pattern: "prod-*".into(),
+        action: super::namespace_patterns::NamespacePatternAction::Bookmark(Box::new(bm)),
+        result: Ok(vec!["prod-a".into()]),
+    });
+    assert_eq!(app.mode, Mode::Xray);
+    assert_eq!(app.kind_plural, "pods");
+    assert_eq!(app.namespace, "prod-*");
     assert!(app.flash_err);
-    assert!(
-        app.flash.contains("select a resource first"),
-        "{}",
-        app.flash
-    );
+    assert!(app.flash.contains("no layout 'nope'"), "{}", app.flash);
 }
 
 fn highlighted_runs(buf: &ratatui::buffer::Buffer) -> Vec<String> {
@@ -48674,4 +48691,529 @@ async fn filter_edit_keeps_current_selection_while_original_anchor_is_hidden() {
     app.handle_key(press(KeyCode::Backspace)).unwrap();
     assert_eq!(row_names(&app), ["bar", "beta", "gamma"]);
     assert_eq!(selected_name(&app).as_deref(), Some("gamma"));
+}
+
+#[tokio::test]
+async fn start_launch_resource_filter_filters_rows_records_history_and_scopes_watch() {
+    let (mut app, _rx) = test_app();
+    app.start_launch(
+        LaunchTarget::Resource {
+            resource: Some("pods".into()),
+            namespace: None,
+            filter: Some("!running".into()),
+        },
+        None,
+    );
+    assert_eq!(app.kind_plural, "pods");
+    assert_eq!(app.filter, "!running");
+    apply(
+        &mut app,
+        json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "ok-pod", "namespace": "default" },
+            "status": { "phase": "Running" }
+        }),
+    );
+    apply(
+        &mut app,
+        json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "bad-pod", "namespace": "default" },
+            "status": {
+                "phase": "Running",
+                "containerStatuses": [{
+                    "name": "app",
+                    "ready": false,
+                    "state": { "waiting": { "reason": "CrashLoopBackOff" } }
+                }]
+            }
+        }),
+    );
+    let names: Vec<_> = app
+        .rows()
+        .iter()
+        .filter_map(|o| o.metadata.name.clone())
+        .collect();
+    assert_eq!(names, ["bad-pod"]);
+
+    palette(&mut app, "deployments");
+    assert_eq!(app.kind_plural, "deployments");
+    assert!(app.filter.is_empty());
+    app.handle_key(press(KeyCode::Char('['))).unwrap();
+    assert_eq!(app.kind_plural, "pods");
+    assert_eq!(app.filter, "!running");
+
+    let (mut app, _rx) = test_app();
+    app.start_launch(
+        LaunchTarget::Resource {
+            resource: Some("pods".into()),
+            namespace: None,
+            filter: Some("-l app=api status!=Running".into()),
+        },
+        None,
+    );
+    assert_eq!(app.applied_filter_labels.as_deref(), Some("app=api"));
+    assert_eq!(app.filter, "-l app=api status!=Running");
+}
+
+#[tokio::test]
+async fn start_launch_layout_and_synthetic_views_retain_initial_filter() {
+    let (mut app, _rx) = test_app();
+    install_views(&mut app, LAYOUT_VIEWS);
+    app.start_launch(
+        LaunchTarget::Resource {
+            resource: Some("pods:images".into()),
+            namespace: None,
+            filter: Some("!running".into()),
+        },
+        None,
+    );
+    assert_eq!(app.kind_plural, "pods");
+    assert_eq!(app.active_layout(), Some("images"));
+    assert_eq!(app.filter, "!running");
+    assert!(!app.flash_err, "{}", app.flash);
+
+    for (resource, expected_plural) in [
+        ("workloads", super::workloads::VIEW),
+        ("ns-resources", super::ns_resources::VIEW),
+        ("api-resources", super::api_resources::VIEW),
+    ] {
+        let (mut app, _rx) = test_app();
+        app.start_launch(
+            LaunchTarget::Resource {
+                resource: Some(resource.into()),
+                namespace: None,
+                filter: Some("pods".into()),
+            },
+            None,
+        );
+        assert_eq!(app.kind_plural, expected_plural, "{resource}");
+        assert_eq!(app.filter, "pods", "{resource}");
+        if resource == "api-resources" {
+            let names: Vec<_> = app
+                .rows()
+                .iter()
+                .filter_map(|o| o.metadata.name.clone())
+                .collect();
+            assert!(!names.is_empty());
+            assert!(
+                names.iter().all(|n| n.contains("pods")),
+                "expected api-resources filtered by 'pods', got {names:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn start_launch_bookmark_applies_resource_namespace_filter_sort_layout_and_view() {
+    for (view, expected_mode) in [
+        (None, Mode::Table),
+        (Some("xray"), Mode::Xray),
+        (Some("pulse"), Mode::Pulse),
+    ] {
+        let (mut app, _rx) = test_app();
+        install_views(&mut app, LAYOUT_VIEWS);
+        app.start_launch(
+            LaunchTarget::Bookmark(Box::new(crate::config::Bookmark {
+                name: "prod-api".into(),
+                resource: "pods".into(),
+                context: Some("other-context".into()),
+                namespace: Some("checkout".into()),
+                filter: Some("-l app=api status!=Running".into()),
+                sort: Some("NAME:desc".into()),
+                view: view.map(str::to_string),
+                layout: Some("images".into()),
+                ..Default::default()
+            })),
+            None,
+        );
+        assert_eq!(app.kind_plural, "pods");
+        assert_eq!(app.namespace, "checkout");
+        assert_eq!(app.filter, "-l app=api status!=Running");
+        assert_eq!(app.applied_filter_labels.as_deref(), Some("app=api"));
+        assert_eq!(app.active_layout(), Some("images"));
+        assert!(app.sort_column.is_some());
+        assert!(app.sort_desc);
+        assert_eq!(app.mode, expected_mode, "{view:?}");
+        assert!(!app.flash_err, "{view:?}: {}", app.flash);
+    }
+}
+
+#[tokio::test]
+async fn context_picker_and_disconnected_launch_filter_and_bookmark_apply_once_after_failure() {
+    for disconnected in [false, true] {
+        let (mut app, _rx) = test_app();
+        app.cluster.connected = false;
+        let target = LaunchTarget::Resource {
+            resource: None,
+            namespace: Some("payments".into()),
+            filter: Some("-l app=api !running".into()),
+        };
+        if disconnected {
+            app.start_disconnected("connection refused", target);
+        } else {
+            app.start_context_picker(target);
+        }
+        app.handle_msg(Msg::Contexts {
+            generation: app.generation,
+            list: vec!["test".into()],
+        });
+        app.handle_key(press(KeyCode::Enter)).unwrap();
+        app.handle_msg(Msg::ContextSwitched {
+            generation: app.generation,
+            name: "test".into(),
+            result: Err("connection refused".into()),
+        });
+        assert_eq!(app.mode, Mode::Contexts);
+
+        app.handle_msg(Msg::Contexts {
+            generation: app.generation,
+            list: vec!["test".into()],
+        });
+        app.handle_key(press(KeyCode::Enter)).unwrap();
+        app.handle_msg(Msg::ContextSwitched {
+            generation: app.generation,
+            name: "test".into(),
+            result: Ok(Box::new(Cluster::fake())),
+        });
+        assert_eq!(app.mode, Mode::Table);
+        assert_eq!(app.namespace, "payments");
+        assert_eq!(app.filter, "-l app=api !running");
+        assert_eq!(app.applied_filter_labels.as_deref(), Some("app=api"));
+        assert!(app.pending_launch.is_none());
+
+        app.namespace_memory.set("other", "other-ns");
+        palette(&mut app, "ctx");
+        app.handle_msg(Msg::Contexts {
+            generation: app.generation,
+            list: vec!["other".into()],
+        });
+        app.handle_key(press(KeyCode::Enter)).unwrap();
+        let mut cluster = Cluster::fake();
+        cluster.context = "other".into();
+        app.handle_msg(Msg::ContextSwitched {
+            generation: app.generation,
+            name: "other".into(),
+            result: Ok(Box::new(cluster)),
+        });
+        assert_eq!(app.namespace, "other-ns");
+        assert!(app.filter.is_empty());
+        assert!(app.applied_filter_labels.is_none());
+    }
+
+    for disconnected in [false, true] {
+        let (mut app, _rx) = test_app();
+        app.cluster.connected = false;
+        let target = LaunchTarget::Bookmark(Box::new(crate::config::Bookmark {
+            name: "api-deploys".into(),
+            resource: "deployments".into(),
+            namespace: Some("checkout".into()),
+            filter: Some("-l tier=api".into()),
+            ..Default::default()
+        }));
+        if disconnected {
+            app.start_disconnected("connection refused", target);
+        } else {
+            app.start_context_picker(target);
+        }
+        app.handle_msg(Msg::Contexts {
+            generation: app.generation,
+            list: vec!["test".into()],
+        });
+        app.handle_key(press(KeyCode::Enter)).unwrap();
+        app.handle_msg(Msg::ContextSwitched {
+            generation: app.generation,
+            name: "test".into(),
+            result: Err("connection refused".into()),
+        });
+        assert_eq!(app.mode, Mode::Contexts);
+
+        app.handle_msg(Msg::Contexts {
+            generation: app.generation,
+            list: vec!["test".into()],
+        });
+        app.handle_key(press(KeyCode::Enter)).unwrap();
+        app.handle_msg(Msg::ContextSwitched {
+            generation: app.generation,
+            name: "test".into(),
+            result: Ok(Box::new(Cluster::fake())),
+        });
+        assert_eq!(app.mode, Mode::Table);
+        assert_eq!(app.kind_plural, "deployments");
+        assert_eq!(app.namespace, "checkout");
+        assert_eq!(app.filter, "-l tier=api");
+        assert_eq!(app.applied_filter_labels.as_deref(), Some("tier=api"));
+        assert!(app.pending_launch.is_none());
+
+        app.namespace_memory.set("other", "other-ns");
+        palette(&mut app, "ctx");
+        app.handle_msg(Msg::Contexts {
+            generation: app.generation,
+            list: vec!["other".into()],
+        });
+        app.handle_key(press(KeyCode::Enter)).unwrap();
+        let mut cluster = Cluster::fake();
+        cluster.context = "other".into();
+        app.handle_msg(Msg::ContextSwitched {
+            generation: app.generation,
+            name: "other".into(),
+            result: Ok(Box::new(cluster)),
+        });
+        assert_eq!(app.namespace, "other-ns");
+        assert!(app.filter.is_empty());
+        assert!(app.applied_filter_labels.is_none());
+    }
+}
+
+#[tokio::test]
+async fn api_resources_rejects_server_selectors_on_launch_and_interactive_filter() {
+    for expr in ["-l app=api", "-f spec.nodeName=node-1", "-l app=api pods"] {
+        let (mut app, _rx) = test_app();
+        app.start_launch(
+            LaunchTarget::Resource {
+                resource: Some("api-resources".into()),
+                namespace: None,
+                filter: Some(expr.into()),
+            },
+            None,
+        );
+        assert!(!app.api_resources_active(), "{expr}");
+        assert!(app.kind.is_none(), "{expr}");
+        assert!(app.flash_err, "{expr}");
+        assert_eq!(app.flash, super::API_RESOURCES_SELECTOR_WARNING, "{expr}");
+    }
+
+    let (mut app, _rx) = test_app();
+    app.start_launch(
+        LaunchTarget::Resource {
+            resource: Some("api-resources".into()),
+            namespace: None,
+            filter: Some("pods".into()),
+        },
+        None,
+    );
+    assert!(app.api_resources_active());
+    assert!(!app.flash_err, "{}", app.flash);
+    app.handle_key(press(KeyCode::Char('/'))).unwrap();
+    app.handle_key(ctrl(KeyCode::Char('u'))).unwrap();
+    for ch in "-l app=api".chars() {
+        app.handle_key(press(KeyCode::Char(ch))).unwrap();
+    }
+    app.handle_key(press(KeyCode::Enter)).unwrap();
+    assert_eq!(app.mode, Mode::Filter);
+    assert!(app.flash_err);
+    assert!(
+        app.flash.contains(super::API_RESOURCES_SELECTOR_WARNING),
+        "{}",
+        app.flash
+    );
+}
+
+#[tokio::test]
+async fn api_resources_rejects_server_selectors_after_resolution_while_aliases_override_wins() {
+    let (mut app, _rx) = test_app();
+    let mut user_aliases = std::collections::HashMap::new();
+    user_aliases.insert("aliases".into(), "pods".into());
+    app.cluster.set_user_aliases(&user_aliases);
+    app.start_launch(
+        LaunchTarget::Resource {
+            resource: Some("aliases".into()),
+            namespace: None,
+            filter: Some("-l app=api".into()),
+        },
+        None,
+    );
+    assert_eq!(app.kind_plural, "pods");
+    assert!(!app.api_resources_active());
+    assert_eq!(app.applied_filter_labels.as_deref(), Some("app=api"));
+    assert!(!app.flash_err, "{}", app.flash);
+
+    let (mut app, _rx) = test_app();
+    app.start_launch(
+        LaunchTarget::Resource {
+            resource: Some("aliases".into()),
+            namespace: None,
+            filter: Some("-l app=api".into()),
+        },
+        None,
+    );
+    assert!(!app.api_resources_active());
+    assert!(app.kind.is_none());
+    assert!(app.flash_err);
+    assert_eq!(app.flash, super::API_RESOURCES_SELECTOR_WARNING);
+}
+
+#[tokio::test]
+async fn ns_resources_drill_preserves_selectors_and_restores_parent_filter_on_return() {
+    let (mut app, _rx) = test_app();
+    app.start_launch(
+        LaunchTarget::Resource {
+            resource: Some("ns-resources".into()),
+            namespace: None,
+            filter: Some("-l app=api -f metadata.name=web deployments".into()),
+        },
+        None,
+    );
+    assert!(app.ns_resources_active());
+    assert_eq!(app.applied_filter_labels.as_deref(), Some("app=api"));
+    assert_eq!(
+        app.applied_filter_fields.as_deref(),
+        Some("metadata.name=web")
+    );
+    let deploy = app.cluster.resolve("deployments").unwrap();
+    let row = super::ns_resources::row(
+        &deploy,
+        &super::ns_resources::Count::Objects {
+            n: 2,
+            truncated: false,
+        },
+    )
+    .unwrap();
+    apply(&mut app, serde_json::to_value(row).unwrap());
+    app.table_state.select(Some(0));
+
+    app.handle_key(press(KeyCode::Enter)).unwrap();
+    assert_eq!(app.kind_plural, "deployments");
+    assert_eq!(app.applied_filter_labels.as_deref(), Some("app=api"));
+    assert_eq!(
+        app.applied_filter_fields.as_deref(),
+        Some("metadata.name=web")
+    );
+    assert!(
+        !app.filter.contains("deployments"),
+        "expected local term cleared on drill, got {:?}",
+        app.filter
+    );
+
+    app.handle_key(press(KeyCode::Esc)).unwrap();
+    assert_eq!(app.kind_plural, "deployments");
+    assert!(app.filter.is_empty());
+
+    app.handle_key(press(KeyCode::Esc)).unwrap();
+    assert!(app.ns_resources_active());
+    assert_eq!(app.filter, "-l app=api -f metadata.name=web deployments");
+    assert_eq!(app.applied_filter_labels.as_deref(), Some("app=api"));
+    assert_eq!(
+        app.applied_filter_fields.as_deref(),
+        Some("metadata.name=web")
+    );
+}
+
+#[tokio::test]
+async fn start_launch_ns_resources_records_server_selectors_for_counting() {
+    let (mut app, _rx) = test_app();
+    app.start_launch(
+        LaunchTarget::Resource {
+            resource: Some("ns-resources".into()),
+            namespace: None,
+            filter: Some("-l app=api -f metadata.name=web".into()),
+        },
+        None,
+    );
+    assert!(app.ns_resources_active());
+    assert_eq!(app.applied_filter_labels.as_deref(), Some("app=api"));
+    assert_eq!(
+        app.applied_filter_fields.as_deref(),
+        Some("metadata.name=web")
+    );
+}
+
+#[tokio::test]
+async fn start_launch_bookmark_with_namespace_pattern_applies_sort_and_pulse_after_resolution() {
+    let (mut app, _rx) = test_app();
+    app.start_launch(
+        LaunchTarget::Bookmark(Box::new(crate::config::Bookmark {
+            name: "team-pulse".into(),
+            resource: "pods".into(),
+            namespace: Some("team-*".into()),
+            filter: Some("-l app=api".into()),
+            sort: Some("NAME:desc".into()),
+            view: Some("pulse".into()),
+            ..Default::default()
+        })),
+        None,
+    );
+    assert_eq!(app.mode, Mode::Table);
+    assert!(app.kind.is_none());
+    let generation = app.generation;
+    let request = app.namespace_request;
+    app.handle_msg(Msg::NamespacePattern {
+        generation,
+        request,
+        pattern: "team-*".into(),
+        action: super::namespace_patterns::NamespacePatternAction::Bookmark(Box::new(
+            crate::config::Bookmark {
+                name: "team-pulse".into(),
+                resource: "pods".into(),
+                namespace: Some("team-*".into()),
+                filter: Some("-l app=api".into()),
+                sort: Some("NAME:desc".into()),
+                view: Some("pulse".into()),
+                ..Default::default()
+            },
+        )),
+        result: Ok(vec!["team-b".into(), "team-a".into()]),
+    });
+    assert_eq!(app.kind_plural, "pods");
+    assert_eq!(app.namespace, "team-*");
+    assert_eq!(app.filter, "-l app=api");
+    assert_eq!(app.applied_filter_labels.as_deref(), Some("app=api"));
+    assert!(app.sort_column.is_some());
+    assert!(app.sort_desc);
+    assert_eq!(app.mode, Mode::Pulse);
+    assert_eq!(app.flash, "bookmark: team-pulse");
+    assert!(!app.flash_err);
+}
+
+#[tokio::test]
+async fn context_picker_filtered_launch_honors_synthetic_and_layout_default_resources() {
+    let dir = std::env::temp_dir().join(format!(
+        "sofka-picker-default-grammar-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    for (ctx_name, default_resource, expected_plural, expected_layout) in [
+        ("wk-ctx", "workloads", super::workloads::VIEW, None),
+        ("layout-ctx", "pods:images", "pods", Some("images")),
+        ("missing-ctx", "doesnotexist", "pods", None),
+    ] {
+        let ctx_dir = dir.join("clusters").join("test").join(ctx_name);
+        std::fs::create_dir_all(&ctx_dir).unwrap();
+        std::fs::write(
+            ctx_dir.join("config.toml"),
+            format!("default_resource = \"{default_resource}\"\n{LAYOUT_VIEWS}"),
+        )
+        .unwrap();
+
+        let (mut app, _rx) = test_app();
+        app.config = crate::config::ConfigLoader::from_dir(Some(dir.clone()));
+        app.cluster.connected = false;
+        app.start_context_picker(LaunchTarget::Resource {
+            resource: None,
+            namespace: None,
+            filter: Some("!running".into()),
+        });
+        app.handle_msg(Msg::Contexts {
+            generation: app.generation,
+            list: vec![ctx_name.into()],
+        });
+        app.handle_key(press(KeyCode::Enter)).unwrap();
+        let mut cluster = Cluster::fake();
+        cluster.context = ctx_name.into();
+        cluster.cluster_name = "test".into();
+        app.handle_msg(Msg::ContextSwitched {
+            generation: app.generation,
+            name: ctx_name.into(),
+            result: Ok(Box::new(cluster)),
+        });
+        assert_eq!(app.kind_plural, expected_plural, "{ctx_name}");
+        assert_eq!(app.active_layout(), expected_layout, "{ctx_name}");
+        assert_eq!(app.filter, "!running", "{ctx_name}");
+        assert!(!app.flash_err, "{ctx_name}: {}", app.flash);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

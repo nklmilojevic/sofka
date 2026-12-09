@@ -127,12 +127,29 @@ pub fn row(kind: &Kind, count: &Count) -> Option<DynamicObject> {
     })
 }
 
-pub(crate) async fn count(client: Client, kind: &Kind, namespace: &str) -> Count {
+#[derive(Clone, Default)]
+pub(crate) struct CountSelectors {
+    pub(crate) labels: Option<String>,
+    pub(crate) fields: Option<String>,
+}
+
+pub(crate) async fn count(
+    client: Client,
+    kind: &Kind,
+    namespace: &str,
+    selectors: &CountSelectors,
+) -> Count {
     let api = kind.api(client, namespace);
     let mut n = 0u64;
     let mut token: Option<String> = None;
     for _ in 0..MAX_PAGES {
         let mut params = ListParams::default().limit(if token.is_some() { PAGE_SIZE } else { 1 });
+        if let Some(labels) = selectors.labels.as_deref() {
+            params = params.labels(labels);
+        }
+        if let Some(fields) = selectors.fields.as_deref() {
+            params = params.fields(fields);
+        }
         if let Some(token) = &token {
             params = params.continue_token(token);
         }
@@ -169,6 +186,7 @@ async fn run(
     client: Client,
     known: Vec<Kind>,
     namespace: String,
+    selectors: CountSelectors,
     tx: Sender<Msg>,
     generation: u64,
     claim: StatusClaim,
@@ -184,8 +202,9 @@ async fn run(
         .map(|kind| {
             let client = client.clone();
             let namespace = namespace.clone();
+            let selectors = selectors.clone();
             async move {
-                let count = count(client, &kind, &namespace).await;
+                let count = count(client, &kind, &namespace, &selectors).await;
                 (kind, count)
             }
         })
@@ -234,6 +253,10 @@ impl App {
     }
 
     pub(super) fn open_ns_resources(&mut self, ns: Option<&str>) {
+        self.open_ns_resources_with_filter(ns, String::new());
+    }
+
+    pub(super) fn open_ns_resources_with_filter(&mut self, ns: Option<&str>, filter: String) {
         let namespace = ns.map_or_else(|| self.namespace.clone(), str::to_string);
         if self.ns_resources_refuses(&namespace) {
             return;
@@ -245,6 +268,7 @@ impl App {
             self.remember_namespace();
         }
         self.set_root_view(identity());
+        self.filter = filter;
         self.set_flash(format!("Viewing resources in {}", self.namespace_label()));
         self.record_history();
         self.start_watch();
@@ -275,7 +299,7 @@ impl App {
         self.set_root_view(identity());
     }
 
-    pub(super) fn start_ns_resources(&mut self) {
+    pub(super) fn start_ns_resources(&mut self, labels: Option<String>, fields: Option<String>) {
         if self.namespace_is_pattern() {
             self.store.finish_sync();
             self.flash_warn(PATTERN_WARNING);
@@ -290,6 +314,7 @@ impl App {
             self.cluster.client.clone(),
             self.cluster.child_kinds.clone(),
             self.namespace.clone(),
+            CountSelectors { labels, fields },
             self.tx.clone(),
             self.generation,
             claim,
@@ -385,7 +410,7 @@ impl App {
         self.fields = None;
         self.owner = None;
         self.scope_label = None;
-        self.filter.clear();
+        self.retain_filter_selectors();
         self.reset_sort();
         self.table_state.select(Some(0));
         self.set_flash(format!("↳ {plural} in {}", self.namespace_label()));
@@ -461,7 +486,7 @@ mod tests {
     async fn count_reads_remaining_item_count_from_one_object() {
         let (client, seen) = mock(vec![page(1, Some(41), "next")]);
         assert_eq!(
-            count(client, &kind(), "prod").await,
+            count(client, &kind(), "prod", &CountSelectors::default()).await,
             Count::Objects {
                 n: 42,
                 truncated: false
@@ -477,7 +502,7 @@ mod tests {
     async fn count_across_all_namespaces_lists_cluster_wide() {
         let (client, seen) = mock(vec![page(0, None, "")]);
         assert_eq!(
-            count(client, &kind(), "").await,
+            count(client, &kind(), "", &CountSelectors::default()).await,
             Count::Objects {
                 n: 0,
                 truncated: false
@@ -494,7 +519,7 @@ mod tests {
             page(2, None, ""),
         ]);
         assert_eq!(
-            count(client, &kind(), "prod").await,
+            count(client, &kind(), "prod", &CountSelectors::default()).await,
             Count::Objects {
                 n: 6,
                 truncated: false
@@ -507,11 +532,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn count_sends_label_and_field_selectors_on_every_page() {
+        let (client, seen) = mock(vec![page(1, None, "next"), page(2, None, "")]);
+        let selectors = CountSelectors {
+            labels: Some("app=api".into()),
+            fields: Some("metadata.name=web".into()),
+        };
+        assert_eq!(
+            count(client, &kind(), "prod", &selectors).await,
+            Count::Objects {
+                n: 3,
+                truncated: false
+            }
+        );
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        for query in seen.iter() {
+            assert!(query.contains("labelSelector=app%3Dapi"), "{query}");
+            assert!(
+                query.contains("fieldSelector=metadata.name%3Dweb"),
+                "{query}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn count_stops_paging_at_a_lower_bound() {
         let pages = (0..MAX_PAGES).map(|_| page(1, None, "more")).collect();
         let (client, _) = mock(pages);
         assert_eq!(
-            count(client, &kind(), "prod").await,
+            count(client, &kind(), "prod", &CountSelectors::default()).await,
             Count::Objects {
                 n: MAX_PAGES as u64,
                 truncated: true
@@ -529,10 +579,13 @@ mod tests {
             )
         };
         let (client, _) = mock(vec![status(403, "deployments is forbidden")]);
-        assert_eq!(count(client, &kind(), "prod").await, Count::NoAccess);
+        assert_eq!(
+            count(client, &kind(), "prod", &CountSelectors::default()).await,
+            Count::NoAccess
+        );
         let (client, _) = mock(vec![status(503, "the server is currently unable")]);
         assert_eq!(
-            count(client, &kind(), "prod").await,
+            count(client, &kind(), "prod", &CountSelectors::default()).await,
             Count::Failed("the server is currently unable".into())
         );
     }

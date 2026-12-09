@@ -13,7 +13,7 @@ async fn wrapped_kubeconfig_reaches_discovery_on_startup_and_context_selection()
         } else {
             let (mut app, mut rx) = test_app();
             app.cluster.connected = false;
-            app.start_context_picker(None);
+            app.start_context_picker(LaunchTarget::default());
             app.handle_msg(Msg::Contexts {
                 generation: app.generation,
                 list: vec!["target".into()],

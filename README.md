@@ -126,12 +126,14 @@ Run `sofka completion <shell>` and follow the
 [setup instructions](docs/shell-completion.md).
 
 ```
-sofka [RESOURCE] [-n NAMESPACE] [-A] [--context NAME] [--kubeconfig PATH] [--readonly | --write]
+sofka [RESOURCE] [-n NAMESPACE] [-A] [--context NAME] [--filter EXPR] [--bookmark NAME] [--kubeconfig PATH] [--readonly | --write]
 
   RESOURCE          resource to open (alias/plural/kind), default: pods
   -n, --namespace   namespace to start in
   -A, --all-namespaces
   --context         kubeconfig context to start in (default: current context)
+  --filter          initial table filter expression (same syntax as `/`)
+  --bookmark        configured bookmark to open on launch
   --kubeconfig      kubeconfig file to use (sets $KUBECONFIG for the session)
   --allow-v1-client-cert  allow X.509 v1 client certificates for this run
   --readonly        disable every mutating action for the session
@@ -139,10 +141,16 @@ sofka [RESOURCE] [-n NAMESPACE] [-A] [--context NAME] [--kubeconfig PATH] [--rea
   --experimental-describe  use deskribe for native resource descriptions
 ```
 
+Use `--filter EXPR` to open a resource with an active filter or API selector on
+launch, for example `sofka pods -A --filter '-l app=api status!=Running'`. Use
+`--bookmark NAME` to open a configured `[[bookmarks]]` entry. Passing
+`--context`, `-n`, `-A`, or `--filter` overrides the bookmark's matching fields
+for that launch, and `--filter ""` clears a saved filter.
+
 Use `sofka ctx` or `sofka contexts` to open the context picker before connecting.
 Select a context to connect and open its configured default resource, or pods.
 `--context NAME` selects the initial context in the picker. An unknown name
-returns an error. `-n` and `-A` apply to the first successful selection only. These launch commands
+returns an error. `-n`, `-A`, and `--filter` apply to the first successful selection only. These launch commands
 require interactive mode and cannot be used with `--check` or `--snapshot`.
 
 `--readonly` and `--write` set the mode for the whole session and win over the
@@ -205,15 +213,15 @@ optional - an empty config behaves like no config. `:reload` re-reads it live.
 
 ```toml
 default_namespace = "kube-system"
-default_resource  = "deployments"
-readonly          = false
+default_resource = "deployments"
+readonly = false
 favorite_namespaces = ["kube-system", "monitoring"]
 
 [aliases]
 dep = "deployments"
 
 [skin]
-name = "gruvbox-dark"   # omit to auto-detect dark/light
+name = "gruvbox-dark" # omit to auto-detect dark/light
 ```
 
 Any option can be overridden per cluster or per kubeconfig context, so prod can

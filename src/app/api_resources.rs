@@ -6,6 +6,9 @@ pub(crate) const VIEW: &str = "api-resources";
 
 pub(super) const NAMES: &[&str] = &[VIEW, "aliases"];
 
+pub const SELECTOR_WARNING: &str =
+    "api-resources lists discovered kinds and supports local filters only";
+
 const DISCOVERY_TIME: Duration = Duration::from_secs(30);
 
 const ALLOWED: &[Action] = &[
@@ -111,11 +114,21 @@ impl App {
     }
 
     pub(super) fn open_api_resources(&mut self) {
+        self.open_api_resources_with_filter(String::new());
+    }
+
+    pub(super) fn open_api_resources_with_filter(&mut self, filter: String) {
+        let parsed = crate::filter::parse(&filter);
+        if parsed.labels().is_some() || parsed.fields().is_some() {
+            self.flash_warn(SELECTOR_WARNING);
+            return;
+        }
         if self.api_resources_active() {
             return;
         }
         self.save_history_filter();
         self.set_root_view(identity());
+        self.filter = filter;
         self.record_history();
         self.start_watch();
     }

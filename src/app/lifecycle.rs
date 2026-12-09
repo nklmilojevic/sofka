@@ -78,18 +78,49 @@ impl App {
         }
     }
 
+    pub(super) fn can_open_startup_resource(&self, input: &str) -> bool {
+        let (resource, layout) = crate::views::split_layout(input);
+        if layout.is_some() {
+            return self.cluster.resolve(resource).is_some();
+        }
+        let lower = input.trim().to_lowercase();
+        self.cluster.resolve(input).is_some()
+            || workloads::NAMES.contains(&lower.as_str())
+            || ns_resources::NAMES.contains(&lower.as_str())
+            || api_resources::NAMES.contains(&lower.as_str())
+    }
+
+    pub fn start_launch(&mut self, target: LaunchTarget, default_resource: Option<&str>) {
+        match target {
+            LaunchTarget::Resource {
+                resource, filter, ..
+            } => {
+                let input = resource.as_deref().or(default_resource).unwrap_or("pods");
+                self.open_kind_with_filter(input, None, filter.unwrap_or_default());
+            }
+            LaunchTarget::Bookmark(mut bm) => {
+                bm.context = None;
+                self.apply_bookmark_local(*bm);
+            }
+        }
+    }
+
     pub fn switch_kind(&mut self, input: &str) {
         self.switch_kind_ns(input, None);
     }
 
     pub fn switch_kind_ns(&mut self, input: &str, ns: Option<&str>) {
+        self.open_kind_with_filter(input, ns, String::new());
+    }
+
+    pub(super) fn open_kind_with_filter(&mut self, input: &str, ns: Option<&str>, filter: String) {
         if let (resource, Some(layout)) = crate::views::split_layout(input) {
             self.apply_resource_query(crate::filter::ResourceQuery {
                 resource: resource.to_string(),
                 namespace: ns.map(str::to_string),
                 context: None,
                 layout: Some(layout.to_string()),
-                filter: String::new(),
+                filter,
             });
             return;
         }
@@ -134,6 +165,7 @@ impl App {
                 let title = kind.title();
                 self.set_root_view(kind);
                 self.reset_layout();
+                self.filter = filter;
                 self.flash = if ns.is_some() {
                     format!("Viewing {title} in {}", self.namespace_label())
                 } else {
@@ -144,18 +176,28 @@ impl App {
                 self.start_watch();
             }
             None if workloads::NAMES.contains(&input.trim().to_lowercase().as_str()) => {
-                self.open_workloads(ns);
+                self.open_workloads_with_filter(ns, filter);
             }
             None if ns_resources::NAMES.contains(&input.trim().to_lowercase().as_str()) => {
-                self.open_ns_resources(ns);
+                self.open_ns_resources_with_filter(ns, filter);
             }
             None if api_resources::NAMES.contains(&input.trim().to_lowercase().as_str()) => {
-                self.open_api_resources();
+                self.open_api_resources_with_filter(filter);
             }
             None => {
-                let retry = rediscovery::Retry::Kind {
-                    input: input.to_string(),
-                    ns: ns.map(str::to_string),
+                let retry = if filter.is_empty() {
+                    rediscovery::Retry::Kind {
+                        input: input.to_string(),
+                        ns: ns.map(str::to_string),
+                    }
+                } else {
+                    rediscovery::Retry::Query(crate::filter::ResourceQuery {
+                        resource: input.to_string(),
+                        namespace: ns.map(str::to_string),
+                        context: None,
+                        layout: None,
+                        filter,
+                    })
                 };
                 if !self.rediscover_on_miss(retry) {
                     self.flash = format!("No resource matches '{}'", input.trim());
@@ -561,7 +603,7 @@ impl App {
         if self.workloads.is_some() {
             self.start_workload_watches(watch_labels, watch_fields);
         } else if self.ns_resources_active() {
-            self.start_ns_resources();
+            self.start_ns_resources(watch_labels, watch_fields);
         } else if self.api_resources_active() {
             self.start_api_resources();
         } else {

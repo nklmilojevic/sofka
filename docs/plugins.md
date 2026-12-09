@@ -249,6 +249,10 @@ layout = "images" # optional: a named layout of the resource
 `layout` opens the resource in a [named layout](views.md#named-layouts). If the
 resource has no such layout, the status bar warns and the default layout stays.
 
+Launch a bookmark from the CLI with `sofka --bookmark "<name>"`. Passing
+`--context`, `-n`, `-A`, or `--filter` overrides the bookmark's matching fields
+for that launch. Pass `--filter ""` to clear a bookmark's saved filter.
+
 ## Workspaces
 
 Without an active workspace, `Tab` / `Shift-Tab` cycle pods → services →

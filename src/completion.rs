@@ -300,6 +300,23 @@ impl Selection {
         .ok()
     }
 
+    fn resolved_config(&self) -> sofka::config::Config {
+        let config = self.kubeconfig();
+        let context = self
+            .context
+            .as_deref()
+            .or_else(|| config.as_ref().and_then(|c| c.current_context.as_deref()))
+            .unwrap_or_default();
+        let cluster = config
+            .as_ref()
+            .and_then(|c| c.contexts.iter().find(|c| c.name == context))
+            .and_then(|c| c.context.as_ref())
+            .map(|c| c.cluster.as_str())
+            .unwrap_or_default();
+        let (loader, _) = sofka::config::ConfigLoader::load();
+        loader.resolve_read_only(context, cluster).config
+    }
+
     fn cluster_values(&self, namespaces: bool) -> Vec<String> {
         let Some(config) = self.kubeconfig() else {
             return vec![];
@@ -340,10 +357,19 @@ fn candidates(values: Vec<String>, current: &OsStr) -> Vec<CompletionCandidate> 
     values.into_iter().map(CompletionCandidate::new).collect()
 }
 
+fn bookmark_values(cfg: &sofka::config::Config) -> Vec<String> {
+    cfg.bookmarks
+        .iter()
+        .map(|b| b.name.clone())
+        .filter(|name| !name.trim().is_empty())
+        .collect()
+}
+
 fn command(selection: Selection) -> clap::Command {
     let catalog = selection.catalog.clone();
     let contexts = selection.clone();
     let namespaces = selection.clone();
+    let bookmarks = selection.clone();
     let resources = move |current: &OsStr| {
         if current.to_string_lossy().starts_with('-') {
             return Vec::new();
@@ -354,26 +380,7 @@ fn command(selection: Selection) -> clap::Command {
                 .iter()
                 .flat_map(|(alias, target)| [alias.to_string(), target.to_string()]),
         );
-        let config = selection.kubeconfig();
-        let context = selection
-            .context
-            .as_deref()
-            .or_else(|| config.as_ref().and_then(|c| c.current_context.as_deref()))
-            .unwrap_or_default();
-        let cluster = config
-            .as_ref()
-            .and_then(|c| c.contexts.iter().find(|c| c.name == context))
-            .and_then(|c| c.context.as_ref())
-            .map(|c| c.cluster.as_str())
-            .unwrap_or_default();
-        let (loader, _) = sofka::config::ConfigLoader::load();
-        values.extend(
-            loader
-                .resolve_read_only(context, cluster)
-                .config
-                .aliases
-                .into_keys(),
-        );
+        values.extend(selection.resolved_config().aliases.into_keys());
         values.extend(selection.cluster_values(false));
         candidates(values, current)
     };
@@ -392,6 +399,11 @@ fn command(selection: Selection) -> clap::Command {
         .mut_arg("namespace", |a| {
             a.add(ArgValueCompleter::new(move |current: &OsStr| {
                 candidates(namespaces.cluster_values(true), current)
+            }))
+        })
+        .mut_arg("bookmark", |a| {
+            a.add(ArgValueCompleter::new(move |current: &OsStr| {
+                candidates(bookmark_values(&bookmarks.resolved_config()), current)
             }))
         })
         .mut_arg("resource", |a| {
@@ -490,6 +502,20 @@ mod tests {
                 None,
             ),
             (
+                vec![
+                    "sofka",
+                    "--filter",
+                    "-l app=api",
+                    "--bookmark",
+                    "--context=wrong",
+                    "--context",
+                    "prod",
+                ],
+                Some("prod"),
+                None,
+            ),
+            (vec!["sofka", "--filter", "--context=wrong"], None, None),
+            (
                 vec!["sofka", "-Anprod", "--context=prod"],
                 Some("prod"),
                 None,
@@ -532,6 +558,47 @@ mod tests {
             .map(|c| c.get_value().to_str().unwrap())
             .collect();
         assert_eq!(values, ["prod one", "prod two"]);
+    }
+
+    #[test]
+    fn bookmark_completion_candidates_include_non_empty_configured_names() {
+        let cfg: sofka::config::Config = toml::from_str(
+            r#"
+[[bookmarks]]
+name = "prod-api"
+resource = "pods"
+
+[[bookmarks]]
+name = ""
+resource = "pods"
+
+[[bookmarks]]
+name = "   "
+resource = "pods"
+
+[[bookmarks]]
+name = "prod-db"
+resource = "statefulsets"
+
+[[bookmarks]]
+name = "dev-pods"
+resource = "pods"
+"#,
+        )
+        .unwrap();
+        let all = candidates(bookmark_values(&cfg), OsStr::new(""));
+        let all_values: Vec<_> = all
+            .iter()
+            .map(|c| c.get_value().to_str().unwrap())
+            .collect();
+        assert_eq!(all_values, ["dev-pods", "prod-api", "prod-db"]);
+
+        let actual = candidates(bookmark_values(&cfg), OsStr::new("prod"));
+        let values: Vec<_> = actual
+            .iter()
+            .map(|c| c.get_value().to_str().unwrap())
+            .collect();
+        assert_eq!(values, ["prod-api", "prod-db"]);
     }
 
     #[cfg(unix)]
