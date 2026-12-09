@@ -398,7 +398,10 @@ impl App {
                 self.toggle_workloads_owned();
             }
             (Some(Action::NsResources), _) => self.open_ns_resources_for_row(),
-            (Some(Action::Filter), _) => self.mode = Mode::Filter,
+            (Some(Action::Filter), _) => {
+                self.filter_edit_anchor = self.filter_anchor();
+                self.mode = Mode::Filter;
+            }
             (Some(Action::Exit), _) => self.should_quit = true,
             (Some(Action::Back), _) => {
                 if !self.marked.is_empty() {
@@ -1440,9 +1443,12 @@ impl App {
     }
 
     pub(super) fn key_filter(&mut self, key: KeyInput) {
-        let selected = self.filter_anchor();
+        let edit_anchor = self
+            .filter_edit_anchor
+            .clone()
+            .or_else(|| self.filter_anchor());
         if edit_action(key.action, &mut self.filter) {
-            self.reselect_after_filter(selected);
+            self.reselect_after_filter(edit_anchor);
             return;
         }
         match (key.action, key.code) {
@@ -1451,23 +1457,29 @@ impl App {
                 self.mode = Mode::Table;
                 self.sync_filter_selectors();
                 self.save_history_filter();
+                self.reselect_after_filter(edit_anchor);
             }
             (Some(Action::Accept), _) => {
                 if let Some(err) = self.filter_error() {
                     self.flash_warn(&format!("filter: {err}"));
                 } else {
+                    let selected = self.filter_anchor();
                     self.mode = Mode::Table;
                     self.sync_filter_selectors();
                     self.save_history_filter();
+                    self.reselect_after_filter(selected);
                 }
             }
             (Some(Action::Backspace), _) => {
                 self.filter.pop();
+                self.reselect_after_filter(edit_anchor);
             }
-            (None, KeyCode::Char(c)) if key.is_text() => self.filter.push(c),
+            (None, KeyCode::Char(c)) if key.is_text() => {
+                self.filter.push(c);
+                self.reselect_after_filter(edit_anchor);
+            }
             _ => {}
         }
-        self.reselect_after_filter(selected);
     }
 
     pub(super) fn key_scroll(&mut self, key: KeyInput, detail: bool) {

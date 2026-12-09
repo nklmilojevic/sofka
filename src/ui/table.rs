@@ -231,6 +231,12 @@ pub(super) fn draw_table(frame: &mut Frame, app: &mut App, area: Rect) {
                 .is_some_and(|si| app.view_spec().usage_at(si))
         })
         .collect();
+    let searchable_columns: Vec<bool> = (0..headers.len())
+        .map(|i| {
+            i.checked_sub(ns_off)
+                .is_none_or(|si| app.view_spec().is_text_searchable_at(si))
+        })
+        .collect();
 
     let count = app.row_count();
     let visible_rows = area.height.saturating_sub(3).max(1) as usize;
@@ -406,7 +412,13 @@ pub(super) fn draw_table(frame: &mut Frame, app: &mut App, area: Rect) {
                     let align = align_of(i);
                     if i == name_col && (marked_row || Some(i) != style_idx) {
                         let base = if marked_row { theme::mark() } else { row_color };
-                        let cell = render_name_cell(app, c.as_str(), base, forwarded);
+                        let cell = render_name_cell(
+                            app,
+                            c.as_str(),
+                            base,
+                            forwarded,
+                            highlight && searchable_columns[i],
+                        );
                         return if marked_row {
                             cell.style(
                                 Style::default()
@@ -460,7 +472,7 @@ pub(super) fn draw_table(frame: &mut Frame, app: &mut App, area: Rect) {
                     } else {
                         Style::default().fg(row_color)
                     };
-                    let matched = highlight
+                    let matched = (highlight && searchable_columns[i])
                         .then(|| app.filter_match_indices(c.as_str()))
                         .flatten()
                         .filter(|idx| !idx.is_empty());
@@ -829,13 +841,18 @@ pub(super) fn render_name_cell(
     name: &str,
     base: Color,
     forwarded: bool,
+    highlight: bool,
 ) -> RenderCell<'static> {
     let marker = if forwarded {
         vec![Span::styled("● ", Style::default().fg(theme::teal()))]
     } else {
         Vec::new()
     };
-    let Some(matched) = app.filter_match_indices(name).filter(|idx| !idx.is_empty()) else {
+    let Some(matched) = highlight
+        .then(|| app.filter_match_indices(name))
+        .flatten()
+        .filter(|idx| !idx.is_empty())
+    else {
         let mut spans = marker;
         spans.push(Span::styled(name.to_string(), Style::default().fg(base)));
         return RenderCell::from(Line::from(spans));

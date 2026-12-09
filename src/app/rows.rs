@@ -197,7 +197,12 @@ impl App {
             .cells
             .iter()
             .zip(&entry.cell_masks)
-            .any(|(c, &m)| m & pat_mask == pat_mask && self.pattern_matches(pat, c))
+            .enumerate()
+            .any(|(i, (c, &m))| {
+                self.spec.is_text_searchable_at(i)
+                    && m & pat_mask == pat_mask
+                    && self.pattern_matches(pat, c)
+            })
     }
 
     fn pattern_matches(&self, pat: &crate::filter::Pattern, text: &str) -> bool {
@@ -238,7 +243,17 @@ impl App {
         {
             *cell = crate::rollout::status(o, rollout_current).into();
         }
-        let cell_masks: Vec<u64> = rendered.iter().map(|c| subseq_mask(c)).collect();
+        let cell_masks: Vec<u64> = rendered
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                if self.spec.is_text_searchable_at(i) {
+                    subseq_mask(c)
+                } else {
+                    0
+                }
+            })
+            .collect();
         let row_mask = cell_masks.iter().fold(0u64, |a, m| a | m);
         let built = CellCacheEntry {
             plural: self.kind_plural.clone(),

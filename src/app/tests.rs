@@ -48140,3 +48140,503 @@ async fn config_view_and_reload_layer_xdg_search_dirs_before_user_config() {
 
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+#[tokio::test]
+async fn plain_text_search_skips_age_but_matches_name_and_static_columns() {
+    use k8s_openapi::jiff::Timestamp;
+
+    let now = Timestamp::now().as_second();
+    let ago = |secs: i64| Timestamp::from_second(now - secs).unwrap().to_string();
+    let age_12m = ago(12 * 60 + 10);
+    let age_12d = ago(12 * 86_400 + 3600);
+    let age_20d = ago(20 * 86_400 + 3600);
+
+    let (mut app, _rx) = test_app();
+    palette(&mut app, "deployments");
+    apply(
+        &mut app,
+        json!({
+            "apiVersion": "apps/v1", "kind": "Deployment",
+            "metadata": {"name": "api", "namespace": "default", "creationTimestamp": age_12m},
+            "spec": {"replicas": 1},
+            "status": {"readyReplicas": 1, "updatedReplicas": 1, "availableReplicas": 1}
+        }),
+    );
+    apply(
+        &mut app,
+        json!({
+            "apiVersion": "apps/v1", "kind": "Deployment",
+            "metadata": {"name": "api-12", "namespace": "default", "creationTimestamp": age_20d},
+            "spec": {"replicas": 1},
+            "status": {"readyReplicas": 1, "updatedReplicas": 1, "availableReplicas": 1}
+        }),
+    );
+
+    for query in ["12", "~12", "/12/"] {
+        retype_filter(&mut app, query);
+        assert_eq!(row_names(&app), ["api-12"], "deployments query={query}");
+    }
+    retype_filter(&mut app, "!12");
+    assert_eq!(row_names(&app), ["api"]);
+
+    let (mut app, _rx) = test_app();
+    palette(&mut app, "pods");
+    apply(
+        &mut app,
+        json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": "web", "namespace": "default", "creationTimestamp": age_12d},
+            "spec": {"nodeName": "worker-12", "containers": [{"name": "app"}]},
+            "status": {
+                "phase": "Running",
+                "containerStatuses": [{"name": "app", "ready": true, "restartCount": 0}]
+            }
+        }),
+    );
+    apply(
+        &mut app,
+        json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": "worker", "namespace": "default", "creationTimestamp": age_12m},
+            "spec": {"nodeName": "worker-a", "containers": [{"name": "app"}]},
+            "status": {
+                "phase": "Running",
+                "containerStatuses": [{
+                    "name": "app",
+                    "ready": false,
+                    "restartCount": 3,
+                    "state": {"waiting": {"reason": "CrashLoopBackOff"}}
+                }]
+            }
+        }),
+    );
+    apply(
+        &mut app,
+        json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": "job-12", "namespace": "default", "creationTimestamp": age_20d},
+            "spec": {"nodeName": "worker-b", "containers": [{"name": "app"}]},
+            "status": {
+                "phase": "Running",
+                "containerStatuses": [{"name": "app", "ready": true, "restartCount": 0}]
+            }
+        }),
+    );
+
+    for query in ["12", "~12", "/12/"] {
+        retype_filter(&mut app, query);
+        assert_eq!(row_names(&app), ["job-12"], "pods query={query}");
+    }
+    retype_filter(&mut app, "!12");
+    assert_eq!(row_names(&app), ["web", "worker"]);
+    retype_filter(&mut app, "crash");
+    assert_eq!(row_names(&app), ["worker"]);
+
+    app.handle_key(press(KeyCode::Char('w'))).unwrap();
+    retype_filter(&mut app, "12");
+    assert_eq!(row_names(&app), ["job-12", "web"]);
+
+    let (mut app, _rx) = test_app();
+    palette(&mut app, "services");
+    apply(
+        &mut app,
+        json!({
+            "apiVersion": "v1", "kind": "Service",
+            "metadata": {"name": "svc-plain", "namespace": "default", "creationTimestamp": age_12d},
+            "spec": {"type": "ClusterIP", "clusterIP": "10.0.0.5"}
+        }),
+    );
+    apply(
+        &mut app,
+        json!({
+            "apiVersion": "v1", "kind": "Service",
+            "metadata": {"name": "svc-ip", "namespace": "default", "creationTimestamp": age_20d},
+            "spec": {"type": "ClusterIP", "clusterIP": "10.12.0.5"}
+        }),
+    );
+    type_filter(&mut app, "12");
+    assert_eq!(row_names(&app), ["svc-ip"]);
+}
+
+#[tokio::test]
+async fn plain_text_search_skips_volatile_time_and_date_columns() {
+    use crate::server_table::{Table, Update};
+    use k8s_openapi::jiff::Timestamp;
+
+    let now = Timestamp::now().as_second();
+    let ago = |secs: i64| Timestamp::from_second(now - secs).unwrap().to_string();
+    let t_12d = ago(12 * 86_400 + 3600);
+    let t_12m = ago(12 * 60 + 10);
+    let t_20d = ago(20 * 86_400 + 3600);
+
+    let (mut app, _rx) = test_app();
+    palette(&mut app, "events");
+    apply(
+        &mut app,
+        json!({
+            "apiVersion": "v1", "kind": "Event",
+            "metadata": {"name": "evt-age", "namespace": "default", "creationTimestamp": t_20d},
+            "lastTimestamp": t_12d,
+            "type": "Normal",
+            "reason": "Started",
+            "message": "container started",
+            "count": 1
+        }),
+    );
+    apply(
+        &mut app,
+        json!({
+            "apiVersion": "v1", "kind": "Event",
+            "metadata": {"name": "evt-msg", "namespace": "default", "creationTimestamp": t_20d},
+            "lastTimestamp": t_20d,
+            "type": "Normal",
+            "reason": "Started",
+            "message": "port 12 ready",
+            "count": 1
+        }),
+    );
+    type_filter(&mut app, "12");
+    assert_eq!(row_names(&app), ["evt-msg"]);
+
+    let (mut app, _rx) = test_app();
+    palette(&mut app, "jobs");
+    apply(
+        &mut app,
+        json!({
+            "apiVersion": "batch/v1", "kind": "Job",
+            "metadata": {"name": "job-running", "namespace": "default", "creationTimestamp": t_20d},
+            "spec": {"completions": 1},
+            "status": {"active": 1, "startTime": t_12m}
+        }),
+    );
+    apply(
+        &mut app,
+        json!({
+            "apiVersion": "batch/v1", "kind": "Job",
+            "metadata": {"name": "job-done", "namespace": "default", "creationTimestamp": t_20d},
+            "spec": {"completions": 1},
+            "status": {
+                "succeeded": 1,
+                "startTime": "2026-01-01T00:00:00Z",
+                "completionTime": "2026-01-01T00:12:00Z"
+            }
+        }),
+    );
+    apply(
+        &mut app,
+        json!({
+            "apiVersion": "batch/v1", "kind": "Job",
+            "metadata": {"name": "job-12", "namespace": "default", "creationTimestamp": t_20d},
+            "spec": {"completions": 1},
+            "status": {"succeeded": 1}
+        }),
+    );
+    type_filter(&mut app, "12");
+    assert_eq!(row_names(&app), ["job-12"]);
+
+    let (mut app, _rx) = test_app();
+    palette(&mut app, "cronjobs");
+    apply(
+        &mut app,
+        json!({
+            "apiVersion": "batch/v1", "kind": "CronJob",
+            "metadata": {"name": "nightly", "namespace": "default", "creationTimestamp": t_20d},
+            "spec": {"schedule": "0 * * * *"},
+            "status": {"lastScheduleTime": t_12d}
+        }),
+    );
+    apply(
+        &mut app,
+        json!({
+            "apiVersion": "batch/v1", "kind": "CronJob",
+            "metadata": {"name": "cron-12", "namespace": "default", "creationTimestamp": t_20d},
+            "spec": {"schedule": "0 * * * *"},
+            "status": {"lastScheduleTime": t_20d}
+        }),
+    );
+    type_filter(&mut app, "12");
+    assert_eq!(row_names(&app), ["cron-12"]);
+
+    let (mut app, _rx) = test_app();
+    palette(&mut app, "helm");
+    apply(
+        &mut app,
+        helm_release_secret_deployed_at("alpha", "default", 1, "deployed", &t_12d),
+    );
+    apply(
+        &mut app,
+        helm_release_secret_deployed_at("rel-12", "default", 1, "deployed", &t_20d),
+    );
+    type_filter(&mut app, "12");
+    let helm_names: Vec<&str> = app
+        .rows()
+        .into_iter()
+        .map(|o| crate::helm::release_name(o).unwrap())
+        .collect();
+    assert_eq!(helm_names, ["rel-12"]);
+    retype_filter(&mut app, "mychart");
+    assert_eq!(app.rows().len(), 2);
+
+    let (mut app, _rx) = test_app();
+    install_views(
+        &mut app,
+        r#"
+        [views."v1/pods"]
+        replace = true
+        columns = [
+            { name = "NAME", builtin = "NAME" },
+            { name = "STARTED", path = "/status/startTime", type = "time" },
+            { name = "CREATED", builtin = "AGE" },
+        ]
+        "#,
+    );
+    palette(&mut app, "pods");
+    apply(
+        &mut app,
+        json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": "alpha", "namespace": "default", "creationTimestamp": t_20d},
+            "status": {"startTime": t_12d}
+        }),
+    );
+    apply(
+        &mut app,
+        json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": "beta", "namespace": "default", "creationTimestamp": t_12d},
+            "status": {"startTime": t_20d}
+        }),
+    );
+    apply(
+        &mut app,
+        json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": "gamma-12", "namespace": "default", "creationTimestamp": t_20d},
+            "status": {"startTime": t_20d}
+        }),
+    );
+    type_filter(&mut app, "12");
+    assert_eq!(row_names(&app), ["gamma-12"]);
+
+    let (mut app, _rx) = test_app();
+    app.cluster
+        .register_kind("example.com", "Widget", "widgets", true);
+    palette(&mut app, "widgets.example.com");
+    let alpha = json!({
+        "apiVersion": "example.com/v1", "kind": "Widget",
+        "metadata": {"name": "alpha", "namespace": "default", "uid": "u1", "resourceVersion": "1"}
+    });
+    let beta = json!({
+        "apiVersion": "example.com/v1", "kind": "Widget",
+        "metadata": {"name": "beta-12", "namespace": "default", "uid": "u2", "resourceVersion": "1"}
+    });
+    apply(&mut app, alpha.clone());
+    apply(&mut app, beta.clone());
+    let table_json = json!({
+        "kind": "Table", "apiVersion": "meta.k8s.io/v1",
+        "metadata": {"resourceVersion": "10"},
+        "columnDefinitions": [
+            {"name": "Name", "type": "string", "format": "name"},
+            {"name": "Synced", "type": "date"},
+            {"name": "Tier", "type": "string"}
+        ],
+        "rows": [
+            {"cells": ["alpha", "12d", "gold"], "object": {"metadata": alpha["metadata"]}},
+            {"cells": ["beta-12", "20d", "silver"], "object": {"metadata": beta["metadata"]}}
+        ]
+    });
+    let decoded = Table::decode(table_json, &app.server_table.columns).unwrap();
+    app.handle_msg(Msg::ServerTable {
+        generation: app.generation,
+        resource: app.kind.as_ref().unwrap().resource_key(),
+        update: Update::Replace(decoded),
+    });
+    type_filter(&mut app, "12");
+    assert_eq!(row_names(&app), ["beta-12"]);
+    retype_filter(&mut app, "gold");
+    assert_eq!(row_names(&app), ["alpha"]);
+}
+
+#[tokio::test]
+async fn plain_text_search_skips_live_metric_columns() {
+    let (mut app, _rx) = test_app();
+    palette(&mut app, "pods");
+    for name in ["web", "web-app"] {
+        apply(
+            &mut app,
+            json!({
+                "apiVersion": "v1", "kind": "Pod",
+                "metadata": {"name": name, "namespace": "default", "creationTimestamp": "2026-01-01T00:00:00Z"},
+                "spec": {"containers": [{"name": "app"}]},
+                "status": {
+                    "phase": "Running",
+                    "containerStatuses": [{"name": "app", "ready": true, "restartCount": 0}]
+                }
+            }),
+        );
+    }
+    type_filter(&mut app, "-");
+    assert_eq!(row_names(&app), ["web-app"]);
+}
+
+#[tokio::test]
+async fn structured_age_filters_still_work_when_age_is_excluded_from_text_search() {
+    use k8s_openapi::jiff::Timestamp;
+
+    let now = Timestamp::now().as_second();
+    let ago = |secs: i64| Timestamp::from_second(now - secs).unwrap().to_string();
+
+    let (mut app, _rx) = test_app();
+    palette(&mut app, "pods");
+    for (name, created) in [
+        ("fresh", ago(12 * 60 + 10)),
+        ("mid", ago(6 * 3600 + 60)),
+        ("ancient", ago(12 * 86_400 + 3600)),
+    ] {
+        apply(
+            &mut app,
+            json!({
+                "apiVersion": "v1", "kind": "Pod",
+                "metadata": {"name": name, "namespace": "default", "creationTimestamp": created}
+            }),
+        );
+    }
+
+    type_filter(&mut app, "age<2h");
+    assert_eq!(row_names(&app), ["fresh"]);
+
+    retype_filter(&mut app, "age>1d");
+    assert_eq!(row_names(&app), ["ancient"]);
+}
+
+#[tokio::test]
+async fn table_highlights_searchable_columns_and_skips_age_and_metrics() {
+    use crate::theme;
+    use k8s_openapi::jiff::Timestamp;
+    use ratatui::{Terminal, backend::TestBackend, style::Modifier};
+
+    let _theme = theme::test_guard();
+    let now = Timestamp::now().as_second();
+    let age_12d = Timestamp::from_second(now - (12 * 86_400 + 3600))
+        .unwrap()
+        .to_string();
+
+    let (mut app, _rx) = test_app();
+    palette(&mut app, "pods all");
+    app.handle_key(press(KeyCode::Char('w'))).unwrap();
+    for name in ["aaa-12", "web-12"] {
+        apply(
+            &mut app,
+            json!({
+                "apiVersion": "v1", "kind": "Pod",
+                "metadata": {"name": name, "namespace": "ns-12", "creationTimestamp": age_12d},
+                "spec": {"nodeName": "node-12", "containers": [{"name": "app"}]},
+                "status": {
+                    "phase": "Running",
+                    "podIP": "10.0.0.1",
+                    "containerStatuses": [{"name": "app", "ready": true, "restartCount": 0}]
+                }
+            }),
+        );
+    }
+    let mut metrics = HashMap::new();
+    metrics.insert(
+        "ns-12/web-12".to_string(),
+        ResourceUsage {
+            cpu_milli: 12,
+            mem_bytes: 12 * 1024 * 1024,
+        },
+    );
+    app.handle_msg(Msg::Metrics {
+        generation: app.generation,
+        data: metrics,
+        containers: HashMap::new(),
+    });
+
+    type_filter(&mut app, "12");
+    assert_eq!(row_names(&app), ["aaa-12", "web-12"]);
+
+    let mut terminal = Terminal::new(TestBackend::new(160, 24)).unwrap();
+    terminal
+        .draw(|frame| crate::ui::draw(frame, &mut app))
+        .unwrap();
+    let hit = app.table_hit.borrow().clone().unwrap();
+    let headers = app.display_headers();
+    let row_y = hit.rows_y + 1;
+    let col_range = |header: &str| {
+        let index = headers.iter().position(|h| h == header).unwrap();
+        hit.cols
+            .iter()
+            .find(|c| c.header_idx == index)
+            .map(|c| (c.start_x, c.end_x))
+            .unwrap()
+    };
+    let has_highlight = |term: &Terminal<TestBackend>, header: &str| {
+        let (start, end) = col_range(header);
+        let buf = term.backend().buffer();
+        (start..end).any(|x| {
+            let cell = &buf[(x, row_y)];
+            cell.fg == theme::yellow() && cell.modifier.contains(Modifier::BOLD)
+        })
+    };
+
+    assert!(has_highlight(&terminal, "NAMESPACE"));
+    assert!(has_highlight(&terminal, "NAME"));
+    assert!(has_highlight(&terminal, "NODE"));
+    assert!(!has_highlight(&terminal, "AGE"));
+    assert!(!has_highlight(&terminal, "CPU"));
+    assert!(!has_highlight(&terminal, "MEM"));
+
+    app.handle_msg(Msg::Metrics {
+        generation: app.generation,
+        data: HashMap::new(),
+        containers: HashMap::new(),
+    });
+    retype_filter(&mut app, "-");
+    terminal
+        .draw(|frame| crate::ui::draw(frame, &mut app))
+        .unwrap();
+    assert!(has_highlight(&terminal, "NAME"));
+    assert!(has_highlight(&terminal, "NAMESPACE"));
+    assert!(!has_highlight(&terminal, "CPU"));
+    assert!(!has_highlight(&terminal, "MEM"));
+}
+
+#[tokio::test]
+async fn filter_edit_restores_anchor_after_transient_empty_match() {
+    let (mut app, _rx) = test_app();
+    palette(&mut app, "deployments");
+    for name in ["alpha", "beta", "gamma"] {
+        apply(
+            &mut app,
+            json!({
+                "apiVersion": "apps/v1", "kind": "Deployment",
+                "metadata": {"name": name, "namespace": "default"},
+                "spec": {"replicas": 1},
+                "status": {"readyReplicas": 1, "updatedReplicas": 1, "availableReplicas": 1}
+            }),
+        );
+    }
+    app.handle_msg(Msg::Synced {
+        generation: app.generation,
+    });
+    app.handle_key(press(KeyCode::End)).unwrap();
+    assert_eq!(selected_name(&app).as_deref(), Some("gamma"));
+
+    app.handle_key(press(KeyCode::Char('/'))).unwrap();
+    type_text(&mut app, "-");
+    assert_eq!(app.row_count(), 0);
+    type_text(&mut app, "l");
+    assert_eq!(app.row_count(), 3);
+    assert_eq!(selected_name(&app).as_deref(), Some("gamma"));
+
+    app.handle_key(press(KeyCode::Backspace)).unwrap();
+    assert_eq!(app.row_count(), 0);
+    app.handle_key(press(KeyCode::Backspace)).unwrap();
+    assert_eq!(selected_name(&app).as_deref(), Some("gamma"));
+
+    type_text(&mut app, "beta");
+    assert_eq!(selected_name(&app).as_deref(), Some("beta"));
+    app.handle_key(press(KeyCode::Esc)).unwrap();
+    assert_eq!(selected_name(&app).as_deref(), Some("gamma"));
+}

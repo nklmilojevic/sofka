@@ -803,6 +803,27 @@ impl ViewSpec {
         Some(&self.columns.get(idx)?.original_header)
     }
 
+    pub fn is_text_searchable_at(&self, idx: usize) -> bool {
+        let Some(col) = self.columns.get(idx) else {
+            return false;
+        };
+        match &col.source {
+            SpecSource::Curated(_) => !matches!(
+                (self.plural.as_str(), col.original_header.as_str()),
+                (_, "AGE")
+                    | ("helm" | "helmhistory", "UPDATED")
+                    | ("events", "LAST-SEEN")
+                    | ("jobs", "DURATION")
+                    | ("cronjobs", "LAST-SCHEDULE")
+            ),
+            SpecSource::User(uc) => !matches!(
+                uc.kind,
+                crate::views::ColumnKind::Time | crate::views::ColumnKind::Metric(_)
+            ),
+            SpecSource::Server { column, .. } => column.kind != "date",
+        }
+    }
+
     pub fn is_time_sort(&self, header: &str, plural: &str) -> bool {
         let idx = match self.header_index(header) {
             Some(i) => i,
