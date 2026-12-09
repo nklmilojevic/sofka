@@ -14,11 +14,15 @@ in the meantime.
 
 Plain text is split into words, and every word must match. A word matches
 contiguous text, ignoring case, in the namespace, the name, or an individual
-displayed column: `istiod` finds `istiod-7c9f` but not `istio-cni-node`. A `|`
-inside a word lists alternatives, so `istiod|istio-cni-node` shows both.
-Kubernetes names and label values cannot contain `|`, so it always means "or".
-Prefix a word with `~` for the loose fuzzy match, where `~khc` finds
-`kube-httpcache-0`. Structured markers enable these terms:
+displayed column: `istiod` finds `istiod-7c9f` but not `istio-cni-node`.
+Plain-text terms skip built-in relative time columns (`AGE`, `UPDATED`,
+`LAST-SEEN`, `DURATION`, `LAST-SCHEDULE`), custom `time` columns, server-table
+`date` columns, and live metric columns. Use `age<2h` for object creation age,
+`cpu>500m` for CPU usage, or `memory>1Gi` for memory usage. A `|` inside a word
+lists alternatives, so `istiod|istio-cni-node` shows both. Kubernetes names and
+label values cannot contain `|`, so it always means "or". Prefix a word with
+`~` for the loose fuzzy match, where `~khc` finds `kube-httpcache-0`.
+Structured markers enable these terms:
 
 | Expression                         | Meaning                                            |
 | ---------------------------------- | -------------------------------------------------- |

@@ -2390,6 +2390,7 @@ pub struct App {
     return_mode: Mode,
     return_selection: Option<String>,
     filter_reselect: Option<FilterReselect>,
+    filter_edit_anchor: Option<String>,
     pub should_quit: bool,
     matcher: crate::fuzzy::Fuzzy,
     rows_cache: RefCell<RowsCache>,
@@ -2759,6 +2760,7 @@ impl App {
             return_mode: Mode::Table,
             return_selection: None,
             filter_reselect: None,
+            filter_edit_anchor: None,
             should_quit: false,
             matcher: crate::fuzzy::Fuzzy::new(),
             hay_buf: RefCell::new(String::new()),
@@ -2926,6 +2928,9 @@ impl App {
     }
 
     fn reconcile_overlays(&mut self) {
+        if self.mode != Mode::Filter {
+            self.filter_edit_anchor = None;
+        }
         if self.should_quit || self.mode != Mode::Adjacent {
             self.cancel_children();
         }
@@ -2970,6 +2975,7 @@ impl App {
     fn cancel_pending_modals(&mut self) {
         self.clear_confirm_state(true);
         self.clear_prompt_state(true);
+        self.filter_edit_anchor = None;
         let had_cross_diff = self.cross_diff_task.is_some();
         self.cancel_cross_diff();
         if let Some(task) = self.document_edit_task.take() {
