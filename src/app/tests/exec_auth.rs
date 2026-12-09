@@ -49,7 +49,7 @@ async fn other_switch_failures_do_not_offer_to_authenticate() {
 async fn declining_before_any_connection_returns_to_the_picker() {
     let (mut app, _rx) = test_app();
     app.cluster.connected = false;
-    app.start_context_picker(None);
+    app.start_context_picker(LaunchTarget::default());
     switch_failed(&mut app, "eks", needs_input());
     assert_eq!(app.mode, Mode::Confirm);
     app.handle_key(press(KeyCode::Char('n'))).unwrap();

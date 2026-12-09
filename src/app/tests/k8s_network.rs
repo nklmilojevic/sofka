@@ -323,7 +323,7 @@ async fn exec_auth_non_sso_error_preserves_sanitized_stderr_in_disconnected_pick
         .unwrap();
     let (mut app, _rx) = test_app();
     app.cluster.connected = false;
-    app.start_disconnected(&error.to_string(), None);
+    app.start_disconnected(&error.to_string(), LaunchTarget::default());
     assert_eq!(app.mode, Mode::Contexts);
     assert!(app.flash_err);
     assert!(!app.flash.contains("aws sso login"), "{}", app.flash);

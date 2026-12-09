@@ -234,6 +234,10 @@ impl App {
     }
 
     pub(super) fn open_ns_resources(&mut self, ns: Option<&str>) {
+        self.open_ns_resources_with_filter(ns, String::new());
+    }
+
+    pub(super) fn open_ns_resources_with_filter(&mut self, ns: Option<&str>, filter: String) {
         let namespace = ns.map_or_else(|| self.namespace.clone(), str::to_string);
         if self.ns_resources_refuses(&namespace) {
             return;
@@ -245,6 +249,7 @@ impl App {
             self.remember_namespace();
         }
         self.set_root_view(identity());
+        self.filter = filter;
         self.set_flash(format!("Viewing resources in {}", self.namespace_label()));
         self.record_history();
         self.start_watch();

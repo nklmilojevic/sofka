@@ -566,18 +566,18 @@ impl App {
         self.start_watch();
     }
 
-    pub fn start_disconnected(&mut self, error: &str, namespace: Option<String>) {
+    pub fn start_disconnected(&mut self, error: &str, target: LaunchTarget) {
         let label = if self.cluster.context.is_empty() {
             "cannot connect".to_string()
         } else {
             format!("cannot connect to '{}'", self.cluster.context)
         };
-        self.start_context_picker(namespace);
+        self.start_context_picker(target);
         self.flash_warn(&format!("{label}: {error} — pick another context"));
     }
 
-    pub fn start_context_picker(&mut self, namespace: Option<String>) {
-        self.launch_namespace = namespace;
+    pub fn start_context_picker(&mut self, target: LaunchTarget) {
+        self.pending_launch = Some(target);
         self.open_contexts();
     }
 
@@ -892,8 +892,12 @@ impl App {
         let default_namespace = resolved.config.default_namespace.clone();
         let default_resource = resolved.config.default_resource.clone();
 
+        let pending_launch = self.pending_launch.take();
+        let launch_namespace = pending_launch
+            .as_ref()
+            .and_then(LaunchTarget::resolved_namespace);
         self.namespace = crate::nsmem::resolve_namespace(
-            self.launch_namespace.take(),
+            launch_namespace,
             prefer_context_namespace,
             cluster.context_namespace.as_deref(),
             self.namespace_memory.get(&cluster.context),
@@ -939,35 +943,54 @@ impl App {
             Some(PendingSwitchDestination::Bookmark(bm)) => {
                 self.apply_bookmark_local(*bm);
             }
-            None => {
-                let retained = previous_kind.as_ref().and_then(|previous| {
-                    self.cluster.resolve(&previous.title()).filter(|kind| {
-                        kind.ar.group == previous.ar.group && kind.ar.plural == previous.ar.plural
-                    })
-                });
-                let fallback = retained.is_none();
-                let default = default_resource.as_deref().unwrap_or("pods");
-                let kind = retained
-                    .or_else(|| self.cluster.resolve(default))
-                    .or_else(|| self.cluster.resolve("pods"));
-                if let Some(kind) = kind {
-                    let title = kind.title();
-                    self.set_root_view(kind);
-                    self.record_history();
-                    self.start_watch();
-                    self.set_flash(format!("Viewing {title}"));
-                    if fallback && let Some(previous) = previous_kind {
+            None => match pending_launch {
+                Some(LaunchTarget::Bookmark(mut bm)) => {
+                    bm.context = None;
+                    self.apply_bookmark_local(*bm);
+                }
+                Some(LaunchTarget::Resource {
+                    resource: Some(resource),
+                    filter,
+                    ..
+                }) => {
+                    self.open_kind_with_filter(&resource, None, filter.unwrap_or_default());
+                }
+                pending => {
+                    let launch_filter = match pending {
+                        Some(LaunchTarget::Resource { filter, .. }) => filter.unwrap_or_default(),
+                        _ => String::new(),
+                    };
+                    let retained = previous_kind.as_ref().and_then(|previous| {
+                        self.cluster.resolve(&previous.title()).filter(|kind| {
+                            kind.ar.group == previous.ar.group
+                                && kind.ar.plural == previous.ar.plural
+                        })
+                    });
+                    let fallback = retained.is_none();
+                    let default = default_resource.as_deref().unwrap_or("pods");
+                    let kind = retained
+                        .or_else(|| self.cluster.resolve(default))
+                        .or_else(|| self.cluster.resolve("pods"));
+                    if let Some(kind) = kind {
+                        let title = kind.title();
+                        self.set_root_view(kind);
+                        self.filter = launch_filter;
+                        self.record_history();
+                        self.start_watch();
+                        self.set_flash(format!("Viewing {title}"));
+                        if fallback && let Some(previous) = previous_kind {
+                            self.flash_warn(&format!(
+                                "{} is unavailable in {name}; viewing {title}",
+                                previous.title()
+                            ));
+                        }
+                    } else {
                         self.flash_warn(&format!(
-                            "{} is unavailable in {name}; viewing {title}",
-                            previous.title()
+                            "No resource matches '{default}' or 'pods' in {name}"
                         ));
                     }
-                } else {
-                    self.flash_warn(&format!(
-                        "No resource matches '{default}' or 'pods' in {name}"
-                    ));
                 }
-            }
+            },
         }
         if let Some(w) = &first_warning {
             if self.flash_err {

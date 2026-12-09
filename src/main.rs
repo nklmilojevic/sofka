@@ -56,6 +56,23 @@ struct Args {
     #[arg(long)]
     context: Option<String>,
 
+    /// Initial table filter expression (same syntax as `/`).
+    #[arg(
+        long,
+        value_name = "EXPR",
+        allow_hyphen_values = true,
+        conflicts_with = "check"
+    )]
+    filter: Option<String>,
+
+    /// Configured bookmark to open on launch.
+    #[arg(
+        long,
+        value_name = "NAME",
+        conflicts_with_all = ["resource", "explicit_resource", "check"]
+    )]
+    bookmark: Option<String>,
+
     /// Path to the kubeconfig file (sets $KUBECONFIG for the whole session,
     /// including kubectl shell-outs).
     #[arg(long, value_name = "PATH")]
@@ -252,6 +269,81 @@ impl Args {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StartupPlan {
+    connect_context: Option<String>,
+    context_picker: bool,
+    target: app::LaunchTarget,
+}
+
+fn normalize_filter(expr: &str) -> Option<String> {
+    let trimmed = expr.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn resolve_startup_plan(
+    args: &Args,
+    loader: &config::ConfigLoader,
+    kubeconfig_target: Option<(&str, &str)>,
+) -> Result<StartupPlan> {
+    if let Some(expr) = &args.filter
+        && let Some(error) = sofka::filter::parse(expr).error()
+    {
+        anyhow::bail!("invalid --filter: {error}");
+    }
+    let cli_filter = args.filter.as_deref().and_then(normalize_filter);
+
+    if let Some(name) = &args.bookmark {
+        let (ctx, cluster) = match kubeconfig_target {
+            Some((ctx, cluster)) => (ctx, cluster),
+            None => (args.context.as_deref().unwrap_or(""), ""),
+        };
+        let cfg = loader.resolve_read_only(ctx, cluster).config;
+        let mut bm = cfg
+            .bookmarks
+            .into_iter()
+            .find(|b| b.name == *name)
+            .ok_or_else(|| anyhow::anyhow!("bookmark '{name}' not found"))?;
+        if bm.resource.trim().is_empty() {
+            anyhow::bail!("bookmark '{name}' has no resource");
+        }
+        let connect_context = args.context.clone().or_else(|| bm.context.clone());
+        bm.context = None;
+        if let Some(ns) = args.launch_namespace() {
+            bm.namespace = Some(ns);
+        }
+        if args.filter.is_some() {
+            bm.filter = cli_filter;
+        }
+        if let Some(expr) = bm.filter.as_deref()
+            && let Some(error) = sofka::filter::parse(expr).error()
+        {
+            anyhow::bail!("bookmark '{name}' has invalid filter: {error}");
+        }
+        return Ok(StartupPlan {
+            connect_context,
+            context_picker: false,
+            target: app::LaunchTarget::Bookmark(Box::new(bm)),
+        });
+    }
+
+    let context_picker = args.context_picker()?;
+    let resource = if context_picker {
+        None
+    } else {
+        args.resource().map(str::to_string)
+    };
+    Ok(StartupPlan {
+        connect_context: args.context.clone(),
+        context_picker,
+        target: app::LaunchTarget::Resource {
+            resource,
+            namespace: args.launch_namespace(),
+            filter: cli_filter,
+        },
+    })
+}
+
 async fn run_main(args: Args, proxy_warnings: Vec<String>) -> Result<()> {
     if let Some(name) = &args.plugin_adapter {
         return match name.as_str() {
@@ -318,17 +410,34 @@ async fn run_main(args: Args, proxy_warnings: Vec<String>) -> Result<()> {
         applog::shutdown();
         return Err(error);
     }
-    let mut context_picker = args.context_picker()?;
+    let kubeconfig_target = args.bookmark.as_ref().and_then(|_| {
+        k8s::context_info(args.context.as_deref()).map(|(ctx, cluster, _)| (ctx, cluster))
+    });
+    let plan = match resolve_startup_plan(
+        &args,
+        &loader,
+        kubeconfig_target
+            .as_ref()
+            .map(|(ctx, cluster)| (ctx.as_str(), cluster.as_str())),
+    ) {
+        Ok(plan) => plan,
+        Err(error) => {
+            applog::shutdown();
+            return Err(error);
+        }
+    };
+    let mut context_picker = plan.context_picker;
+    let connect_context = plan.connect_context.as_deref();
 
     let (mut cluster, connect_error) = if context_picker {
         if args.context.is_some() {
             args.validate_picker_context(&Cluster::list_contexts().map_err(anyhow::Error::msg)?)?;
         }
-        (Cluster::disconnected(args.context.as_deref()), None)
+        (Cluster::disconnected(connect_context), None)
     } else {
         eprintln!("Connecting to cluster…");
         let connect = || async {
-            match args.context.as_deref() {
+            match connect_context {
                 Some(name) => {
                     Cluster::connect_context(
                         name,
@@ -346,7 +455,7 @@ async fn run_main(args: Args, proxy_warnings: Vec<String>) -> Result<()> {
             && std::io::IsTerminal::is_terminal(&std::io::stdin())
         {
             eprintln!("The exec auth plugin needs input; running it on this terminal…");
-            match k8s::authenticate_interactively(args.context.as_deref()).await {
+            match k8s::authenticate_interactively(connect_context).await {
                 Ok(()) => connected = connect().await,
                 Err(auth) => eprintln!(
                     "\x1b[33mwarning:\x1b[0m authentication failed: {}",
@@ -374,7 +483,7 @@ async fn run_main(args: Args, proxy_warnings: Vec<String>) -> Result<()> {
                     diagnostics::printable(&format!("{e:#}"))
                 );
                 (
-                    Cluster::disconnected(args.context.as_deref()),
+                    Cluster::disconnected(connect_context),
                     Some(format!("{e:#}")),
                 )
             }
@@ -455,7 +564,9 @@ async fn run_main(args: Args, proxy_warnings: Vec<String>) -> Result<()> {
     app.load_cached_release(&sofka::update::cache_path());
     let namespace_memory_path = nsmem::NamespaceMemory::default_path();
     app.namespace_memory = nsmem::NamespaceMemory::load(&namespace_memory_path);
-    app.namespace_memory_path = Some(namespace_memory_path);
+    if !args.snapshot {
+        app.namespace_memory_path = Some(namespace_memory_path);
+    }
     match Cluster::list_contexts() {
         Ok(contexts) => app.all_contexts = contexts,
         Err(e) => {
@@ -482,21 +593,23 @@ async fn run_main(args: Args, proxy_warnings: Vec<String>) -> Result<()> {
     config_warnings.extend(applied.warnings);
     app.config_warnings = config_warnings;
 
-    let launch_namespace = args.launch_namespace();
+    let launch_namespace = match &plan.target {
+        app::LaunchTarget::Resource { namespace, .. } => namespace.clone(),
+        app::LaunchTarget::Bookmark(_) => None,
+    };
     app.namespace = nsmem::resolve_namespace(
-        launch_namespace.clone(),
+        launch_namespace,
         prefer_context_namespace,
         app.cluster.context_namespace.as_deref(),
         app.namespace_memory.get(&app.cluster.context),
         default_namespace.as_deref(),
         &app.cluster.default_namespace,
     );
-    let resource = args.launch_resource(default_resource.as_deref());
     match &connect_error {
-        Some(err) => app.start_disconnected(err, launch_namespace),
-        None if context_picker => app.start_context_picker(launch_namespace),
+        Some(err) => app.start_disconnected(err, plan.target),
+        None if context_picker => app.start_context_picker(plan.target),
         None => {
-            app.switch_kind(&resource);
+            app.start_launch(plan.target, default_resource.as_deref());
             app.start_autostart_forwards();
         }
     }
@@ -1913,5 +2026,263 @@ mod tests {
             }
         };
         assert!(status.success(), "shell helper failed: {status}");
+    }
+
+    fn temp_config_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "sofka-cli-launch-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn cli_filter_and_bookmark_flags_parse_including_hyphen_values() {
+        for (argv, expected_filter, expected_bookmark) in [
+            (
+                vec!["sofka", "pods", "--filter", "!running"],
+                Some("!running"),
+                None,
+            ),
+            (
+                vec![
+                    "sofka",
+                    "pods",
+                    "-A",
+                    "--filter",
+                    "-l app=api status!=Running",
+                ],
+                Some("-l app=api status!=Running"),
+                None,
+            ),
+            (
+                vec!["sofka", "pods", "--filter", "-f spec.nodeName=node-1"],
+                Some("-f spec.nodeName=node-1"),
+                None,
+            ),
+            (
+                vec!["sofka", "--bookmark", "prod-api"],
+                None,
+                Some("prod-api"),
+            ),
+            (
+                vec![
+                    "sofka",
+                    "--bookmark",
+                    "prod-api",
+                    "--context",
+                    "staging",
+                    "-A",
+                    "--filter",
+                    "!running",
+                ],
+                Some("!running"),
+                Some("prod-api"),
+            ),
+            (
+                vec!["sofka", "--bookmark", "prod-api", "--filter", ""],
+                Some(""),
+                Some("prod-api"),
+            ),
+        ] {
+            let args = Args::try_parse_from(argv.clone()).unwrap();
+            assert_eq!(args.filter.as_deref(), expected_filter, "{argv:?}");
+            assert_eq!(args.bookmark.as_deref(), expected_bookmark, "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn cli_filter_and_bookmark_conflicts_are_rejected() {
+        for argv in [
+            vec!["sofka", "--filter", "!running", "--check"],
+            vec!["sofka", "--bookmark", "prod-api", "--check"],
+            vec!["sofka", "pods", "--bookmark", "prod-api"],
+            vec!["sofka", "--resource", "pods", "--bookmark", "prod-api"],
+        ] {
+            assert!(
+                Args::try_parse_from(argv.clone()).is_err(),
+                "expected conflict for {argv:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_startup_plan_rejects_invalid_filter_and_bad_bookmarks_before_connect() {
+        let dir = temp_config_dir("errors");
+        std::fs::write(
+            dir.join("config.toml"),
+            r#"
+[[bookmarks]]
+name = "empty-resource"
+resource = "   "
+
+[[bookmarks]]
+name = "bad-filter"
+resource = "pods"
+filter = "-l app=api || worker"
+"#,
+        )
+        .unwrap();
+        let loader = config::ConfigLoader::from_dir(Some(dir.clone()));
+
+        let args =
+            Args::try_parse_from(["sofka", "pods", "--filter", "-l app=api || worker"]).unwrap();
+        let err = resolve_startup_plan(&args, &loader, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("invalid --filter"), "{err}");
+
+        let args = Args::try_parse_from(["sofka", "--bookmark", "missing"]).unwrap();
+        let err = resolve_startup_plan(&args, &loader, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("bookmark 'missing' not found"), "{err}");
+
+        let args = Args::try_parse_from(["sofka", "--bookmark", "empty-resource"]).unwrap();
+        let err = resolve_startup_plan(&args, &loader, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("has no resource"), "{err}");
+
+        let args = Args::try_parse_from(["sofka", "--bookmark", "bad-filter"]).unwrap();
+        let err = resolve_startup_plan(&args, &loader, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("has invalid filter"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_startup_plan_handles_bookmark_context_overrides_and_picker_filter() {
+        let dir = temp_config_dir("bookmarks");
+        let staging_ctx_dir = dir.join("clusters").join("staging-cluster").join("staging");
+        std::fs::create_dir_all(&staging_ctx_dir).unwrap();
+        std::fs::write(
+            dir.join("config.toml"),
+            r#"
+[[bookmarks]]
+name = "prod-api"
+resource = "pods"
+context = "prod-eu"
+namespace = "checkout"
+filter = "status!=Running -l app=api"
+sort = "RESTARTS:desc"
+view = "xray"
+layout = "images"
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            staging_ctx_dir.join("config.toml"),
+            r#"
+[[bookmarks]]
+name = "staging-only"
+resource = "deployments"
+namespace = "web"
+"#,
+        )
+        .unwrap();
+        let loader = config::ConfigLoader::from_dir(Some(dir.clone()));
+
+        let args = Args::try_parse_from(["sofka", "--bookmark", "prod-api"]).unwrap();
+        let plan = resolve_startup_plan(&args, &loader, None).unwrap();
+        assert_eq!(plan.connect_context.as_deref(), Some("prod-eu"));
+        assert!(!plan.context_picker);
+        let app::LaunchTarget::Bookmark(bm) = plan.target else {
+            panic!("expected bookmark target");
+        };
+        assert_eq!(bm.context, None);
+        assert_eq!(bm.resource, "pods");
+        assert_eq!(bm.namespace.as_deref(), Some("checkout"));
+        assert_eq!(bm.filter.as_deref(), Some("status!=Running -l app=api"));
+        assert_eq!(bm.sort.as_deref(), Some("RESTARTS:desc"));
+        assert_eq!(bm.view.as_deref(), Some("xray"));
+        assert_eq!(bm.layout.as_deref(), Some("images"));
+
+        let args = Args::try_parse_from([
+            "sofka",
+            "--bookmark",
+            "prod-api",
+            "--context",
+            "other",
+            "-A",
+            "--filter",
+            "!running",
+        ])
+        .unwrap();
+        let plan = resolve_startup_plan(&args, &loader, Some(("other", "other-cluster"))).unwrap();
+        assert_eq!(plan.connect_context.as_deref(), Some("other"));
+        let app::LaunchTarget::Bookmark(bm) = plan.target else {
+            panic!("expected bookmark target");
+        };
+        assert_eq!(bm.context, None);
+        assert_eq!(bm.namespace.as_deref(), Some(""));
+        assert_eq!(bm.filter.as_deref(), Some("!running"));
+
+        let args = Args::try_parse_from([
+            "sofka",
+            "--bookmark",
+            "prod-api",
+            "-n",
+            "canary",
+            "--filter",
+            "",
+        ])
+        .unwrap();
+        let plan = resolve_startup_plan(&args, &loader, None).unwrap();
+        let app::LaunchTarget::Bookmark(bm) = plan.target else {
+            panic!("expected bookmark target");
+        };
+        assert_eq!(bm.namespace.as_deref(), Some("canary"));
+        assert_eq!(bm.filter, None);
+
+        let args = Args::try_parse_from([
+            "sofka",
+            "--bookmark",
+            "staging-only",
+            "--context",
+            "staging",
+        ])
+        .unwrap();
+        let plan =
+            resolve_startup_plan(&args, &loader, Some(("staging", "staging-cluster"))).unwrap();
+        assert_eq!(plan.connect_context.as_deref(), Some("staging"));
+        let app::LaunchTarget::Bookmark(bm) = plan.target else {
+            panic!("expected bookmark target");
+        };
+        assert_eq!(bm.resource, "deployments");
+        assert_eq!(bm.namespace.as_deref(), Some("web"));
+
+        let args = Args::try_parse_from(["sofka", "ctx", "-A", "--filter", "!running"]).unwrap();
+        let plan = resolve_startup_plan(&args, &loader, None).unwrap();
+        assert!(plan.context_picker);
+        assert_eq!(
+            plan.target,
+            app::LaunchTarget::Resource {
+                resource: None,
+                namespace: Some(String::new()),
+                filter: Some("!running".into()),
+            }
+        );
+
+        let args = Args::try_parse_from(["sofka", "pods", "--filter", "   "]).unwrap();
+        let plan = resolve_startup_plan(&args, &loader, None).unwrap();
+        assert_eq!(
+            plan.target,
+            app::LaunchTarget::Resource {
+                resource: Some("pods".into()),
+                namespace: None,
+                filter: None,
+            }
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
