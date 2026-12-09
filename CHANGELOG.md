@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.44.0 - 2026-12-09
+
+This release lets you start sofka with a filter or a saved bookmark. It also fixes plain-text search and filter editing.
+
+### New features
+
+- The CLI has two new launch flags: `--filter EXPR` and `--bookmark NAME`. Scripts and launchers can open a filtered view or a saved bookmark directly.
+
+### Fixes
+
+- Plain-text search no longer matches the AGE, time, or metric columns, so number searches return fewer unrelated rows. The selection now stays on its row while you edit a filter.
+
 ## v0.43.0 - 2026-12-08
 
 This release adds opt-in bearer token authentication for log and metrics providers. It also adds port forwards on workloads and fixes proxy support for providers.
