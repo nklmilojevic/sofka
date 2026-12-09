@@ -803,6 +803,22 @@ impl ViewSpec {
         Some(&self.columns.get(idx)?.original_header)
     }
 
+    pub fn is_text_searchable_at(&self, idx: usize) -> bool {
+        let Some(col) = self.columns.get(idx) else {
+            return false;
+        };
+        match &col.source {
+            SpecSource::Curated(_) => {
+                curated_time_column(&self.plural, &col.original_header).is_none()
+            }
+            SpecSource::User(uc) => !matches!(
+                uc.kind,
+                crate::views::ColumnKind::Time | crate::views::ColumnKind::Metric(_)
+            ),
+            SpecSource::Server { column, .. } => column.kind != "date",
+        }
+    }
+
     pub fn is_time_sort(&self, header: &str, plural: &str) -> bool {
         let idx = match self.header_index(header) {
             Some(i) => i,
@@ -882,9 +898,9 @@ impl ViewSpec {
         helm_time: Option<i64>,
     ) -> Option<String> {
         let col = self.columns.get(idx)?;
-        if matches!(plural, "helm" | "helmhistory")
-            && col.original_header == "UPDATED"
-            && matches!(col.source, SpecSource::Curated(_))
+        if matches!(col.source, SpecSource::Curated(_))
+            && curated_time_column(plural, &col.original_header)
+                == Some(CuratedTimeColumn::HelmUpdated)
         {
             Some(helm_updated(helm_time, now))
         } else {
@@ -1002,21 +1018,40 @@ pub(crate) fn parse_leading_num(s: &str) -> f64 {
     0.0
 }
 
-pub fn volatile_cell(obj: &DynamicObject, plural: &str, header: &str, now: i64) -> Option<String> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CuratedTimeColumn {
+    Age,
+    HelmUpdated,
+    EventLastSeen,
+    JobDuration,
+    CronJobLastSchedule,
+}
+
+fn curated_time_column(plural: &str, header: &str) -> Option<CuratedTimeColumn> {
     match (plural, header) {
-        (_, "AGE") => Some(age(obj, now)),
-        ("helm" | "helmhistory", "UPDATED") => Some(helm_updated(
+        (_, "AGE") => Some(CuratedTimeColumn::Age),
+        ("helm" | "helmhistory", "UPDATED") => Some(CuratedTimeColumn::HelmUpdated),
+        ("events", "LAST-SEEN") => Some(CuratedTimeColumn::EventLastSeen),
+        ("jobs", "DURATION") => Some(CuratedTimeColumn::JobDuration),
+        ("cronjobs", "LAST-SCHEDULE") => Some(CuratedTimeColumn::CronJobLastSchedule),
+        _ => None,
+    }
+}
+
+pub fn volatile_cell(obj: &DynamicObject, plural: &str, header: &str, now: i64) -> Option<String> {
+    match curated_time_column(plural, header)? {
+        CuratedTimeColumn::Age => Some(age(obj, now)),
+        CuratedTimeColumn::HelmUpdated => Some(helm_updated(
             crate::helm::decode_summary(obj).and_then(|r| r.last_deployed_secs),
             now,
         )),
-        ("events", "LAST-SEEN") => Some(event_last_seen(obj, now)),
-        ("jobs", "DURATION") if sget(&obj.data, &["status", "completionTime"]).is_none() => {
-            Some(job_duration(&obj.data, now))
-        }
-        ("cronjobs", "LAST-SCHEDULE") => {
+        CuratedTimeColumn::EventLastSeen => Some(event_last_seen(obj, now)),
+        CuratedTimeColumn::JobDuration => sget(&obj.data, &["status", "completionTime"])
+            .is_none()
+            .then(|| job_duration(&obj.data, now)),
+        CuratedTimeColumn::CronJobLastSchedule => {
             Some(time_since(&obj.data, &["status", "lastScheduleTime"], now))
         }
-        _ => None,
     }
 }
 

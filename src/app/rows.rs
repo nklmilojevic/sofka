@@ -197,7 +197,12 @@ impl App {
             .cells
             .iter()
             .zip(&entry.cell_masks)
-            .any(|(c, &m)| m & pat_mask == pat_mask && self.pattern_matches(pat, c))
+            .enumerate()
+            .any(|(i, (c, &m))| {
+                self.spec.is_text_searchable_at(i)
+                    && m & pat_mask == pat_mask
+                    && self.pattern_matches(pat, c)
+            })
     }
 
     fn pattern_matches(&self, pat: &crate::filter::Pattern, text: &str) -> bool {
@@ -238,7 +243,17 @@ impl App {
         {
             *cell = crate::rollout::status(o, rollout_current).into();
         }
-        let cell_masks: Vec<u64> = rendered.iter().map(|c| subseq_mask(c)).collect();
+        let cell_masks: Vec<u64> = rendered
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                if self.spec.is_text_searchable_at(i) {
+                    subseq_mask(c)
+                } else {
+                    0
+                }
+            })
+            .collect();
         let row_mask = cell_masks.iter().fold(0u64, |a, m| a | m);
         let built = CellCacheEntry {
             plural: self.kind_plural.clone(),
@@ -1259,17 +1274,44 @@ impl App {
     }
 
     pub(super) fn reselect_after_filter(&mut self, key: Option<String>) {
+        self.reselect_after_filter_or(key, None);
+    }
+
+    pub(super) fn reselect_after_filter_or(
+        &mut self,
+        primary: Option<String>,
+        fallback: Option<String>,
+    ) {
         self.invalidate_rows();
-        let found = key.as_deref().and_then(|key| self.row_index(key));
-        let index = found.unwrap_or(0);
-        self.table_state.select(Some(index));
-        self.filter_reselect = key
-            .filter(|key| !self.store.synced && (found.is_some() || self.store.get(key).is_none()))
-            .map(|key| FilterReselect {
-                generation: self.generation,
-                key,
-                index,
+        let chosen = primary
+            .as_deref()
+            .and_then(|key| self.row_index(key).map(|index| (key.to_string(), index)))
+            .or_else(|| {
+                fallback
+                    .as_deref()
+                    .and_then(|key| self.row_index(key).map(|index| (key.to_string(), index)))
             });
+        match chosen {
+            Some((key, index)) => {
+                self.table_state.select(Some(index));
+                self.filter_reselect = (!self.store.synced).then_some(FilterReselect {
+                    generation: self.generation,
+                    key,
+                    index,
+                });
+            }
+            None => {
+                self.table_state.select(Some(0));
+                let key = primary.or(fallback);
+                self.filter_reselect = key
+                    .filter(|key| !self.store.synced && self.store.get(key).is_none())
+                    .map(|key| FilterReselect {
+                        generation: self.generation,
+                        key,
+                        index: 0,
+                    });
+            }
+        }
     }
 
     pub(super) fn drop_moved_filter_reselect(&mut self) {
