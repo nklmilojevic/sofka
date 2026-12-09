@@ -518,3 +518,388 @@ async fn loki_autodiscovery_fallback_detects_labels_retitles_and_streams_logs() 
         "kubernetes_namespace/kubernetes_pod_name/kubernetes_container_name"
     );
 }
+
+fn pod_lookup_client(
+    pod_name: &'static str,
+    found_port: Option<u16>,
+    missing_status: u16,
+) -> (kube::Client, Arc<AtomicUsize>) {
+    use futures_util::stream;
+    use hyper::body::{Bytes, Frame};
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&hits);
+    let expected_path = format!("/api/v1/namespaces/default/pods/{pod_name}");
+    let service = tower::service_fn(move |req: http::Request<kube::client::Body>| {
+        let path = req.uri().path().to_string();
+        let is_watch = req.uri().query().is_some_and(|q| q.contains("watch=true"));
+        let expected_path = expected_path.clone();
+        let seen = Arc::clone(&seen);
+        async move {
+            if path == expected_path {
+                seen.fetch_add(1, Ordering::SeqCst);
+                let (status, body) = match found_port {
+                    Some(port) => (
+                        200,
+                        json!({
+                            "apiVersion": "v1",
+                            "kind": "Pod",
+                            "metadata": {
+                                "name": pod_name,
+                                "namespace": "default",
+                                "uid": format!("{pod_name}-uid")
+                            },
+                            "spec": {
+                                "containers": [{
+                                    "name": "app",
+                                    "ports": [{"containerPort": port}]
+                                }]
+                            },
+                            "status": {
+                                "phase": "Running",
+                                "conditions": [{"type": "Ready", "status": "True"}]
+                            }
+                        })
+                        .to_string(),
+                    ),
+                    None if missing_status == 401 => (
+                        401,
+                        json!({
+                            "kind": "Status",
+                            "apiVersion": "v1",
+                            "status": "Failure",
+                            "reason": "Unauthorized",
+                            "message": "Unauthorized",
+                            "code": 401
+                        })
+                        .to_string(),
+                    ),
+                    None => (
+                        404,
+                        json!({
+                            "kind": "Status",
+                            "apiVersion": "v1",
+                            "status": "Failure",
+                            "reason": "NotFound",
+                            "message": format!("pods \"{pod_name}\" not found"),
+                            "code": 404
+                        })
+                        .to_string(),
+                    ),
+                };
+                let frames = stream::iter(vec![Ok::<_, std::io::Error>(Frame::data(Bytes::from(
+                    body.into_bytes(),
+                )))])
+                .boxed();
+                return Ok::<_, std::convert::Infallible>(
+                    http::Response::builder()
+                        .status(status)
+                        .header("content-type", "application/json")
+                        .body(http_body_util::StreamBody::new(frames))
+                        .unwrap(),
+                );
+            }
+            let frames = if is_watch {
+                stream::pending::<Result<Frame<Bytes>, std::io::Error>>().boxed()
+            } else {
+                let body = json!({
+                    "apiVersion": "v1",
+                    "kind": "List",
+                    "metadata": {"resourceVersion": "1"},
+                    "items": []
+                })
+                .to_string();
+                stream::iter(vec![Ok::<_, std::io::Error>(Frame::data(Bytes::from(
+                    body.into_bytes(),
+                )))])
+                .boxed()
+            };
+            Ok::<_, std::convert::Infallible>(
+                http::Response::builder()
+                    .status(200)
+                    .header("content-type", "application/json")
+                    .body(http_body_util::StreamBody::new(frames))
+                    .unwrap(),
+            )
+        }
+    });
+    (kube::Client::new(service, "default"), hits)
+}
+
+fn app_with_real_pf(cluster: Cluster) -> (App, Receiver<Msg>) {
+    let (tx, rx) = mpsc::channel(1024);
+    let mut app = App::new(cluster, tx);
+    app.update_fetcher = |_force| Box::pin(async { Err("no network in tests".to_string()) });
+    app.helm_runner = std::sync::Arc::new(|_argv| Box::pin(async { Ok(()) }));
+    (app, rx)
+}
+
+fn apply_ready_pod(app: &mut App, name: &str, port: u16) {
+    apply(
+        app,
+        json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": name,
+                "namespace": "default",
+                "resourceVersion": "1"
+            },
+            "spec": {
+                "containers": [{
+                    "name": "app",
+                    "ports": [{"containerPort": port}]
+                }]
+            },
+            "status": {
+                "phase": "Running",
+                "conditions": [{"type": "Ready", "status": "True"}]
+            }
+        }),
+    );
+}
+
+fn start_custom_port_forward_via_keys(app: &mut App, remote_port: u16) {
+    for _ in 0..5 {
+        let local_port = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        app.table_state.select(Some(0));
+        app.handle_key(press(KeyCode::Char('f'))).unwrap();
+        assert_eq!(app.mode, Mode::PortForwardPicker);
+        let custom_idx = app
+            .pf_picker_items
+            .iter()
+            .position(|item| item == "Custom…")
+            .expect("port-forward picker must contain Custom…");
+        let start_idx = app.pf_picker_state.selected().unwrap_or(0);
+        for _ in start_idx..custom_idx {
+            app.handle_key(press(KeyCode::Down)).unwrap();
+        }
+        assert_eq!(app.pf_picker_state.selected(), Some(custom_idx));
+        app.handle_key(press(KeyCode::Enter)).unwrap();
+        assert_eq!(app.mode, Mode::Prompt);
+        type_prompt(app, &remote_port.to_string());
+        app.handle_key(press(KeyCode::Enter)).unwrap();
+        assert_eq!(app.mode, Mode::Prompt);
+        type_prompt(app, &local_port.to_string());
+        app.handle_key(press(KeyCode::Enter)).unwrap();
+        if app.mode == Mode::Table && !app.port_forwards.is_empty() {
+            return;
+        }
+        for _ in 0..3 {
+            if app.mode == Mode::Table {
+                break;
+            }
+            app.handle_key(press(KeyCode::Esc)).unwrap();
+        }
+        assert_eq!(app.mode, Mode::Table);
+    }
+    panic!(
+        "failed to start port-forward via keys: mode={:?} flash={:?}",
+        app.mode, app.flash
+    );
+}
+
+async fn wait_port_forward_state(
+    app: &mut App,
+    rx: &mut Receiver<Msg>,
+) -> crate::k8s::portforward::ForwardState {
+    use crate::k8s::portforward::ForwardState;
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let state = app.port_forwards[0].state();
+            if !matches!(state, ForwardState::Connecting) {
+                return state;
+            }
+            let msg = rx.recv().await.expect("channel open");
+            let is_pf = matches!(msg, Msg::PortForwardUpdate);
+            app.handle_msg(msg);
+            if is_pf {
+                let state = app.port_forwards[0].state();
+                if !matches!(state, ForwardState::Connecting) {
+                    return state;
+                }
+            }
+        }
+    })
+    .await
+    .expect("port-forward did not transition out of Connecting")
+}
+
+#[tokio::test]
+async fn port_forward_after_context_switch_uses_new_cluster_client() {
+    use crate::k8s::portforward::ForwardState;
+
+    let (client_a, hits_a) = pod_lookup_client("argocd-server-0", None, 404);
+    let mut cluster_a = Cluster::fake_with_context("cluster-a");
+    cluster_a.client = client_a;
+    let (mut app, mut rx) = app_with_real_pf(cluster_a);
+    assert_eq!(app.pf_client.receiver_count(), 0);
+
+    let (client_b, hits_b) = pod_lookup_client("argocd-server-0", Some(8080), 404);
+    let mut cluster_b = Cluster::fake_with_context("cluster-b");
+    cluster_b.client = client_b;
+    app.handle_msg(Msg::ContextSwitched {
+        generation: app.generation,
+        name: "cluster-b".into(),
+        result: Ok(Box::new(cluster_b)),
+    });
+    assert_eq!(app.cluster.context, "cluster-b");
+
+    apply_ready_pod(&mut app, "argocd-server-0", 8080);
+    start_custom_port_forward_via_keys(&mut app, 8080);
+
+    let state = wait_port_forward_state(&mut app, &mut rx).await;
+    let a_count = hits_a.load(Ordering::SeqCst);
+    let b_count = hits_b.load(Ordering::SeqCst);
+    app.stop_all_port_forwards();
+
+    assert_eq!(
+        state,
+        ForwardState::Active {
+            pod: "argocd-server-0".into(),
+            remote_port: 8080,
+        },
+        "expected active forward on cluster-b (cluster_a_hits={a_count}, cluster_b_hits={b_count})"
+    );
+    assert!(b_count > 0, "expected pod lookup on cluster-b");
+    assert_eq!(
+        a_count, 0,
+        "cluster-a must not receive lookups after switch"
+    );
+}
+
+#[tokio::test]
+async fn context_switch_keeps_pre_switch_port_forward_receiver_on_previous_cluster() {
+    use crate::k8s::portforward::{
+        ForwardState, ForwardTarget, KubeBackend, PortForwardBackend, RemotePort,
+    };
+
+    let (client_a, hits_a) = pod_lookup_client("argocd-server-0", None, 404);
+    let mut cluster_a = Cluster::fake_with_context("cluster-a");
+    cluster_a.client = client_a;
+    let (mut app, mut rx) = app_with_real_pf(cluster_a);
+    let pre_switch_rx = app.pf_client.subscribe();
+
+    let (client_b, hits_b) = pod_lookup_client("argocd-server-0", Some(8080), 404);
+    let mut cluster_b = Cluster::fake_with_context("cluster-b");
+    cluster_b.client = client_b;
+    app.handle_msg(Msg::ContextSwitched {
+        generation: app.generation,
+        name: "cluster-b".into(),
+        result: Ok(Box::new(cluster_b)),
+    });
+
+    apply_ready_pod(&mut app, "argocd-server-0", 8080);
+    start_custom_port_forward_via_keys(&mut app, 8080);
+    let state = wait_port_forward_state(&mut app, &mut rx).await;
+    let a_before_old_resolve = hits_a.load(Ordering::SeqCst);
+    let b_after_new_forward = hits_b.load(Ordering::SeqCst);
+    app.stop_all_port_forwards();
+
+    assert_eq!(
+        state,
+        ForwardState::Active {
+            pod: "argocd-server-0".into(),
+            remote_port: 8080,
+        }
+    );
+    assert_eq!(a_before_old_resolve, 0);
+    assert!(b_after_new_forward > 0);
+
+    let old_backend = KubeBackend::from_watch(pre_switch_rx);
+    let old_resolve = old_backend
+        .resolve(
+            "default",
+            &ForwardTarget::Pod("argocd-server-0".into()),
+            &RemotePort::Number(8080),
+            None,
+        )
+        .await;
+    assert!(
+        old_resolve.is_err(),
+        "pre-switch receiver must stay pinned to cluster-a (404), got {old_resolve:?}"
+    );
+    assert_eq!(hits_a.load(Ordering::SeqCst), 1);
+    assert_eq!(hits_b.load(Ordering::SeqCst), b_after_new_forward);
+}
+
+#[tokio::test]
+async fn port_forward_after_credential_renewal_updates_with_and_without_active_receivers() {
+    use crate::k8s::portforward::{
+        ForwardState, ForwardTarget, KubeBackend, PortForwardBackend, RemotePort,
+    };
+
+    let now = Timestamp::now();
+    let mono = Instant::now();
+    let fresh = now + SignedDuration::from_hours(2);
+    let (old_client, old_hits) = pod_lookup_client("api-0", None, 401);
+    let mut cluster = Cluster::fake();
+    cluster.client = old_client;
+
+    let (mut app, mut rx) = app_with_real_pf(cluster);
+    app.switch_kind("pods");
+    assert_eq!(app.pf_client.receiver_count(), 0);
+
+    let (first_client, first_hits) = pod_lookup_client("api-0", Some(8080), 401);
+    app.credential_attempt = Some(1);
+    app.apply_renewed_credentials_at(
+        1,
+        Ok(Box::new(ExecClient::new(
+            first_client.with_valid_until(Some(fresh)),
+            b"renewed-cert-1",
+        ))),
+        now,
+        mono,
+    );
+
+    apply_ready_pod(&mut app, "api-0", 8080);
+    start_custom_port_forward_via_keys(&mut app, 8080);
+    let state = wait_port_forward_state(&mut app, &mut rx).await;
+    let old_count = old_hits.load(Ordering::SeqCst);
+    let first_count = first_hits.load(Ordering::SeqCst);
+    app.stop_all_port_forwards();
+
+    assert_eq!(
+        state,
+        ForwardState::Active {
+            pod: "api-0".into(),
+            remote_port: 8080,
+        },
+        "expected active forward after renewal (old_hits={old_count}, first_hits={first_count})"
+    );
+    assert!(first_count > 0, "expected pod lookup on renewed client");
+    assert_eq!(old_count, 0, "expired client must not receive lookups");
+
+    let existing_rx = app.pf_client.subscribe();
+    let (second_client, second_hits) = pod_lookup_client("api-0", Some(8080), 401);
+    app.credential_attempt = Some(2);
+    app.apply_renewed_credentials_at(
+        2,
+        Ok(Box::new(ExecClient::new(
+            second_client.with_valid_until(Some(fresh)),
+            b"renewed-cert-2",
+        ))),
+        now,
+        mono,
+    );
+
+    let first_before = first_hits.load(Ordering::SeqCst);
+    let resolved = KubeBackend::from_watch(existing_rx)
+        .resolve(
+            "default",
+            &ForwardTarget::Pod("api-0".into()),
+            &RemotePort::Number(8080),
+            None,
+        )
+        .await
+        .expect("existing receiver should resolve via second renewed client");
+    assert_eq!(resolved.pod_name, "api-0");
+    assert_eq!(resolved.container_port, 8080);
+    assert_eq!(second_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(first_hits.load(Ordering::SeqCst), first_before);
+}
