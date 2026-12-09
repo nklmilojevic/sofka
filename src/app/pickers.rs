@@ -905,7 +905,7 @@ impl App {
             &cluster.default_namespace,
         );
         self.cluster = *cluster;
-        let _ = self.pf_client.send(self.cluster.client.clone());
+        self.pf_client = tokio::sync::watch::channel(self.cluster.client.clone()).0;
 
         let applied = self.apply_config(resolved, ConfigApplyMode::ContextSwitch);
 

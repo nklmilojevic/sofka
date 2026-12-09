@@ -124,7 +124,7 @@ impl App {
             expires = expires.map(|t| t.to_string()).unwrap_or_default()
         );
         self.cluster.install_exec_client(*renewed);
-        let _ = self.pf_client.send(self.cluster.client.clone());
+        self.pf_client.send_replace(self.cluster.client.clone());
         self.resume_port_forwards();
         self.credential_rejected = false;
         self.credential_error = None;
