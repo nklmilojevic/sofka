@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.44.1 - 2026-12-09
+
+This release fixes port-forwards that use the wrong cluster after a context switch or credential renewal.
+
+### Fixes
+
+- Port-forwards started after a `:ctx` context switch now use the selected cluster. Before this fix, they failed with pod not found errors.
+- Renewed exec credentials now apply to new port-forwards even when no port-forward is active. Before this fix, new port-forwards used expired credentials.
+
 ## v0.44.0 - 2026-12-09
 
 This release lets you start sofka with a filter or a saved bookmark. It also fixes plain-text search and filter editing.
