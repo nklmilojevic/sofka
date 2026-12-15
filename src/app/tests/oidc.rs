@@ -112,12 +112,14 @@ async fn refresh_key_uses_a_refreshed_oidc_token() {
         }
     });
 
-    for configured_ca in [false, true] {
+    for (configured_ca, configured_issuer) in
+        [(false, issuer.clone()), (true, format!("{issuer}/"))]
+    {
         let provider = serde_json::from_value(json!({
             "name": "oidc",
             "config": {
                 "id-token": oidc_test_token(1),
-                "idp-issuer-url": issuer,
+                "idp-issuer-url": configured_issuer,
                 "client-id": "test-client",
                 "client-secret": "test-secret",
                 "refresh-token": "test-refresh-token"
