@@ -533,6 +533,18 @@ fn has_impersonation(auth: &AuthInfo) -> bool {
             .is_some_and(|extra| !extra.is_empty())
 }
 
+// kube-rs builds the OIDC discovery URL as `format!("{issuer}/.well-known/…")`
+// without trimming a trailing slash, so an `idp-issuer-url` ending in `/`
+// produces `https://host//.well-known/openid-configuration` and the IdP 404s.
+// Trim it here, matching client-go behaviour, before the auth layer is built.
+fn trim_issuer_slashes(config: &mut std::collections::HashMap<String, String>) {
+    if let Some(issuer) = config.get_mut("idp-issuer-url") {
+        while issuer.ends_with('/') {
+            issuer.pop();
+        }
+    }
+}
+
 fn ensure_trailing_newline(bytes: &[u8]) -> Vec<u8> {
     let mut out = bytes.to_vec();
     if out.last().is_some_and(|&b| b != b'\n') {
@@ -645,10 +657,14 @@ pub(crate) async fn client_builder_with_certificate(
     } else {
         let mut non_exec = config.clone();
         non_exec.auth_info.exec = None;
+        non_exec.auth_info.exec = None;
         non_exec.auth_info.token = non_exec
             .auth_info
             .token
             .filter(|token| !token.expose_secret().is_empty());
+        if let Some(provider) = non_exec.auth_info.auth_provider.as_mut() {
+            trim_issuer_slashes(&mut provider.config);
+        }
         let auth_layer = non_exec.auth_layer()?.map(Arc::new);
         let has_basic =
             non_exec.auth_info.username.is_some() && non_exec.auth_info.password.is_some();

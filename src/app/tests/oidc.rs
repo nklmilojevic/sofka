@@ -57,7 +57,8 @@ async fn refresh_key_uses_a_refreshed_oidc_token() {
     let returned_token = refreshed_token.clone();
     let server = tokio::spawn(async move {
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
-        for _ in 0..2 {
+        // One round per combo: 2 auth-layer variants x 2 kubeconfig issuers (with/without slash)
+        for _ in 0..4 {
             for path in ["/.well-known/openid-configuration", "/token"] {
                 let (socket, _) = listener.accept().await.unwrap();
                 let mut stream = acceptor.accept(socket).await.unwrap();
@@ -113,18 +114,25 @@ async fn refresh_key_uses_a_refreshed_oidc_token() {
     });
 
     for configured_ca in [false, true] {
-        let provider = serde_json::from_value(json!({
-            "name": "oidc",
-            "config": {
-                "id-token": oidc_test_token(1),
-                "idp-issuer-url": issuer,
-                "client-id": "test-client",
-                "client-secret": "test-secret",
-                "refresh-token": "test-refresh-token"
-            }
-        }))
-        .unwrap();
-        read_pods_with_tls_and_auth(configured_ca, Some(provider), Some(&refreshed_token)).await;
+        for trailing_slash in [false, true] {
+            let provider = serde_json::from_value(json!({
+                "name": "oidc",
+                "config": {
+                    "id-token": oidc_test_token(1),
+                    "idp-issuer-url": if trailing_slash {
+                        format!("{issuer}/")
+                    } else {
+                        issuer.clone()
+                    },
+                    "client-id": "test-client",
+                    "client-secret": "test-secret",
+                    "refresh-token": "test-refresh-token"
+                }
+            }))
+            .unwrap();
+            read_pods_with_tls_and_auth(configured_ca, Some(provider), Some(&refreshed_token))
+                .await;
+        }
     }
     tokio::time::timeout(Duration::from_secs(2), server)
         .await
