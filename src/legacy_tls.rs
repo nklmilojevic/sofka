@@ -657,7 +657,6 @@ pub(crate) async fn client_builder_with_certificate(
     } else {
         let mut non_exec = config.clone();
         non_exec.auth_info.exec = None;
-        non_exec.auth_info.exec = None;
         non_exec.auth_info.token = non_exec
             .auth_info
             .token
