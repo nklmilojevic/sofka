@@ -376,10 +376,40 @@ pub async fn stop(
     sent.map(|()| outcome)
 }
 
+// Views that release mouse capture rely on the terminal turning the wheel
+// into arrow keys on the alternate screen. xterm and some other terminals
+// only do that with DEC private mode 1007 set.
+pub struct EnableAlternateScroll;
+
+impl crossterm::Command for EnableAlternateScroll {
+    fn write_ansi(&self, f: &mut impl std::fmt::Write) -> std::fmt::Result {
+        f.write_str("\x1b[?1007h")
+    }
+
+    #[cfg(windows)]
+    fn execute_winapi(&self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+pub struct DisableAlternateScroll;
+
+impl crossterm::Command for DisableAlternateScroll {
+    fn write_ansi(&self, f: &mut impl std::fmt::Write) -> std::fmt::Result {
+        f.write_str("\x1b[?1007l")
+    }
+
+    #[cfg(windows)]
+    fn execute_winapi(&self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 fn release(captured: bool) {
     if captured {
         let _ = crossterm::execute!(io::stdout(), DisableMouseCapture);
     }
+    let _ = crossterm::execute!(io::stdout(), DisableAlternateScroll);
     let _ = disable_raw_mode();
     let _ = crossterm::execute!(io::stdout(), LeaveAlternateScreen, crossterm::cursor::Show);
 }
@@ -387,7 +417,7 @@ fn release(captured: bool) {
 fn restore(terminal: &mut ratatui::DefaultTerminal, captured: bool) {
     // Set the modes directly. ratatui::init would install another panic hook.
     let _ = enable_raw_mode();
-    let _ = crossterm::execute!(io::stdout(), EnterAlternateScreen);
+    let _ = crossterm::execute!(io::stdout(), EnterAlternateScreen, EnableAlternateScroll);
     if captured {
         let _ = crossterm::execute!(io::stdout(), EnableMouseCapture);
     }

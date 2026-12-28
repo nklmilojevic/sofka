@@ -667,6 +667,7 @@ async fn run_main(args: Args, proxy_warnings: Vec<String>) -> Result<()> {
             return Err(error).context("initializing terminal");
         }
     };
+    let _ = crossterm::execute!(std::io::stdout(), terminal::EnableAlternateScroll);
     if app.wants_mouse_capture() {
         let _ = crossterm::execute!(std::io::stdout(), crossterm::event::EnableMouseCapture);
     }
@@ -704,7 +705,11 @@ fn restore_terminal(terminal: ratatui::DefaultTerminal, teardown: TerminalTeardo
     }
     // Disable mouse capture before leaving the alternate screen so the shell
     // never sees mouse-report sequences (harmless if capture was never enabled).
-    let _ = crossterm::execute!(std::io::stdout(), crossterm::event::DisableMouseCapture);
+    let _ = crossterm::execute!(
+        std::io::stdout(),
+        crossterm::event::DisableMouseCapture,
+        terminal::DisableAlternateScroll
+    );
     terminal_title::clear();
     ratatui::restore();
     // `restore()` leaves the alternate screen but never re-shows the cursor
@@ -754,7 +759,11 @@ fn install_panic_hook(tx: mpsc::Sender<store::Msg>) {
             // Mouse capture must go first: ratatui's restore leaves the
             // alternate screen, and stray mouse reports would land in the
             // shell after a crash.
-            let _ = crossterm::execute!(std::io::stdout(), crossterm::event::DisableMouseCapture);
+            let _ = crossterm::execute!(
+                std::io::stdout(),
+                crossterm::event::DisableMouseCapture,
+                terminal::DisableAlternateScroll
+            );
             terminal_title::clear();
             prev(info);
             let _ = crossterm::execute!(std::io::stdout(), crossterm::cursor::Show);

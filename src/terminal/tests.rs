@@ -893,3 +893,13 @@ async fn eventstream_drop_child() {
     ratatui::restore();
     println!("ALL_DONE");
 }
+
+#[test]
+fn alternate_scroll_commands_toggle_dec_mode_1007() {
+    let mut enable = String::new();
+    crossterm::Command::write_ansi(&EnableAlternateScroll, &mut enable).unwrap();
+    let mut disable = String::new();
+    crossterm::Command::write_ansi(&DisableAlternateScroll, &mut disable).unwrap();
+    assert_eq!(enable, "\x1b[?1007h");
+    assert_eq!(disable, "\x1b[?1007l");
+}
