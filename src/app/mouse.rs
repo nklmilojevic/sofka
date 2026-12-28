@@ -64,6 +64,12 @@ impl App {
 
     pub fn handle_mouse(&mut self, m: MouseEvent) -> Result<()> {
         if self.command_failure_visible() {
+            let code = match m.kind {
+                MouseEventKind::ScrollUp => KeyCode::Up,
+                MouseEventKind::ScrollDown => KeyCode::Down,
+                _ => return Ok(()),
+            };
+            self.key_command_failure(KeyEvent::new(code, KeyModifiers::NONE));
             return Ok(());
         }
         if self.plugin_activity_visible() {

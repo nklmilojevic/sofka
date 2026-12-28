@@ -49217,3 +49217,92 @@ async fn context_picker_filtered_launch_honors_synthetic_and_layout_default_reso
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn doc_search_prompt_scrolls_with_arrow_keys_for_released_wheel() {
+    let (mut app, _rx) = test_app();
+    apply(
+        &mut app,
+        json!({"apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": "web", "namespace": "default"}}),
+    );
+    app.table_state.select(Some(0));
+    app.handle_key(press(KeyCode::Char('y'))).unwrap();
+    app.handle_key(press(KeyCode::Char('/'))).unwrap();
+    app.handle_key(press(KeyCode::Char('k'))).unwrap();
+    assert!(!app.wants_mouse_capture());
+
+    app.handle_key(press(KeyCode::Down)).unwrap();
+    app.handle_key(press(KeyCode::Down)).unwrap();
+    assert_eq!(app.detail.scroll, 2);
+    app.handle_key(press(KeyCode::Up)).unwrap();
+    assert_eq!(app.detail.scroll, 1);
+    assert_eq!(app.mode, Mode::DocFilter);
+    assert_eq!(app.detail.filter, "k");
+
+    app.handle_key(press(KeyCode::Esc)).unwrap();
+    app.handle_key(press(KeyCode::Esc)).unwrap();
+    app.handle_key(press(KeyCode::Char('?'))).unwrap();
+    app.help_max_scroll = 5;
+    app.handle_key(press(KeyCode::Char('/'))).unwrap();
+    assert_eq!(app.mode, Mode::DocFilter);
+    for _ in 0..7 {
+        app.handle_key(press(KeyCode::Down)).unwrap();
+    }
+    assert_eq!(app.help_scroll, 5);
+    app.handle_key(press(KeyCode::Up)).unwrap();
+    assert_eq!(app.help_scroll, 4);
+    assert!(app.help_filter.is_empty());
+}
+
+#[tokio::test]
+async fn log_search_prompt_scrolls_with_arrow_keys_for_released_wheel() {
+    let (mut app, _rx) = test_app();
+    app.mode = Mode::Logs;
+    app.return_mode = Mode::Table;
+    app.handle_msg(Msg::LogLines {
+        generation: app.log_gen,
+        lines: (0..100).map(|i| format!("line {i}")).collect(),
+    });
+    app.logs.viewport_rows = 100;
+    app.logs.viewport_h = 40;
+    app.logs.follow = true;
+    app.logs.view.scroll = 60;
+
+    app.handle_key(press(KeyCode::Char('/'))).unwrap();
+    assert_eq!(app.mode, Mode::LogFilter);
+    assert!(!app.wants_mouse_capture());
+
+    app.handle_key(press(KeyCode::Up)).unwrap();
+    assert!(!app.logs.follow);
+    assert_eq!(app.logs.view.scroll, 59);
+    app.handle_key(press(KeyCode::Down)).unwrap();
+    assert_eq!(app.logs.view.scroll, 60);
+    assert!(app.logs.follow);
+    assert_eq!(app.mode, Mode::LogFilter);
+    assert!(app.logs.filter.is_empty());
+}
+
+#[tokio::test]
+async fn wheel_scrolls_command_failure_popup_while_capture_is_on() {
+    use crossterm::event::{MouseEvent, MouseEventKind};
+    let (mut app, _rx) = test_app();
+    palette(&mut app, "mouse");
+    app.handle_command_result(None, Err(std::io::Error::other("boom")), None);
+    assert!(app.command_failure_visible());
+    assert!(app.wants_mouse_capture());
+    app.popup_viewport = 3;
+    app.popup_max_scroll = 10;
+    let wheel = |kind| MouseEvent {
+        kind,
+        column: 0,
+        row: 0,
+        modifiers: KeyModifiers::NONE,
+    };
+
+    app.handle_mouse(wheel(MouseEventKind::ScrollDown)).unwrap();
+    assert_eq!(app.popup_scroll, 3);
+    app.handle_mouse(wheel(MouseEventKind::ScrollUp)).unwrap();
+    assert_eq!(app.popup_scroll, 0);
+    assert!(app.command_failure_visible());
+}

@@ -450,6 +450,8 @@ for those operations.
 | `accept`    | `enter`               |
 | `back`      | `esc`                 |
 | `backspace` | `backspace`, `ctrl-h` |
+| `down`      | `down`                |
+| `up`        | `up`                  |
 
 ### `[keys.drain]`
 
@@ -595,6 +597,8 @@ for those operations.
 | `accept`    | `enter`               |
 | `back`      | `esc`                 |
 | `backspace` | `backspace`, `ctrl-h` |
+| `down`      | `down`                |
+| `up`        | `up`                  |
 
 ### `[keys.logs]`
 
