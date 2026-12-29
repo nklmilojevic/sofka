@@ -109,6 +109,9 @@ tokio-rustls = { version = "0.26.4", default-features = false, features = ["aws-
 bench = []
 # Heap profiling: `cargo run --features dhat-heap` writes dhat-heap.json.
 dhat-heap = ["dep:dhat"]
+# Disables the daily startup update check by default for distro/package-manager
+# builds where upgrades are managed externally.
+no-update-check = []
 
 [[bench]]
 name = "hot_paths"

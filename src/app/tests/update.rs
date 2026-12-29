@@ -191,3 +191,44 @@ async fn compact_header_keeps_the_update_after_the_notice_expires() {
     let warning = line.find("watch failed").expect(&line);
     assert!(warning < line.find("v999.0.0 available").expect(&line));
 }
+
+#[tokio::test]
+async fn update_check_default_follows_build_feature_and_allows_config_override() {
+    let _theme = crate::theme::test_guard();
+    let dir =
+        std::env::temp_dir().join(format!("sofka-update-check-default-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    write_config(&dir, "");
+
+    let (mut app, _rx) = test_app();
+    app.config = crate::config::ConfigLoader::from_dir(Some(dir.clone()));
+    let resolved = app.config.resolve("test", "test-cluster");
+    app.apply_config(resolved, ConfigApplyMode::Startup);
+
+    assert_eq!(app.update_check, !cfg!(feature = "no-update-check"));
+    assert_eq!(app.update_check, crate::update::DEFAULT_CHECK_ENABLED);
+
+    palette(&mut app, "info");
+    let expected_checks = if cfg!(feature = "no-update-check") {
+        "  checks:   off (update_check = false)"
+    } else {
+        "  checks:   daily (update_check = true)"
+    };
+    assert!(
+        app.detail
+            .lines
+            .iter()
+            .any(|line| line.as_str() == expected_checks)
+    );
+    app.handle_key(press(KeyCode::Esc)).unwrap();
+
+    write_config(&dir, "update_check = true\n");
+    palette(&mut app, "reload");
+    assert!(app.update_check);
+
+    write_config(&dir, "update_check = false\n");
+    palette(&mut app, "reload");
+    assert!(!app.update_check);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

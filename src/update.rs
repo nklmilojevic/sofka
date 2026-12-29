@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 const LATEST_URL: &str = "https://api.github.com/repos/nklmilojevic/sofka/releases/latest";
 pub const RELEASES_URL: &str = "https://github.com/nklmilojevic/sofka/releases";
+pub const DEFAULT_CHECK_ENABLED: bool = !cfg!(feature = "no-update-check");
 const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 const RESPONSE_LIMIT: usize = 1024 * 1024;
 const MAX_RELEASE_URL_LEN: usize = 512;
