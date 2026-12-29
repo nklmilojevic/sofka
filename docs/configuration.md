@@ -287,7 +287,7 @@ mouse_scroll_lines = 3 # steps per wheel event in captured views; 1 for one step
 terminal_title = true # false disables terminal title changes
 remember_sort = true # save and restore sort choices per resource kind
 # false makes sort changes temporary
-update_check = true # false turns off the daily check for a newer release
+# update_check = true # uncomment to opt in; leave unset to use the build default
 save_dir = "~/k8s/saves" # ctrl-s target for logs and documents; default: temp dir
 
 # Namespaces pinned to the top of the `n` switcher (★); session recents (·)
