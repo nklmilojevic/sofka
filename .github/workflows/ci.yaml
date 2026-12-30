@@ -24,9 +24,13 @@ jobs:
         uses: $/.github/actions/setup-nix
 
       - name: Check flake outputs on all supported systems
+        env:
+          NIX_CONFIG: access-tokens = github.com=${{ github.token }}
         run: nix flake check --no-build --all-systems
 
       - name: Test Home Manager module
+        env:
+          NIX_CONFIG: access-tokens = github.com=${{ github.token }}
         run: nix build .#checks.x86_64-linux.home-manager --no-link --print-build-logs
 
   rust:

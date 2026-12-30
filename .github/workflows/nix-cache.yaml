@@ -24,8 +24,6 @@ jobs:
           - os: ubuntu-latest
           - os: macos-latest
     runs-on: ${{ matrix.os == 'macos-latest' && fromJSON('["self-hosted","macOS","ARM64","knossos-mac"]') || matrix.os }}
-    env:
-      CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -35,5 +33,15 @@ jobs:
       - name: Setup Nix
         uses: $/.github/actions/setup-nix
 
-      - name: Build and cache
+      - name: Build
+        env:
+          NIX_CONFIG: access-tokens = github.com=${{ github.token }}
         run: nix build .#sofka --print-build-logs
+
+      - name: Push to Cachix
+        env:
+          CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
+        run: |
+          if [[ -n "$CACHIX_AUTH_TOKEN" ]]; then
+            cachix push nkl-sofka ./result
+          fi
