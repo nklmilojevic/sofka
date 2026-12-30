@@ -61,6 +61,11 @@ jobs:
       - name: Test
         run: cargo test --locked
 
+      - name: Test (no-update-check feature)
+        run: |
+          cargo test --locked --features no-update-check --lib app::tests::update
+          cargo test --locked --features no-update-check --test startup info_offline_reports_update_check_default_and_overrides
+
   platforms:
     strategy:
       fail-fast: false

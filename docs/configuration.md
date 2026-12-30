@@ -287,7 +287,7 @@ mouse_scroll_lines = 3 # steps per wheel event in captured views; 1 for one step
 terminal_title = true # false disables terminal title changes
 remember_sort = true # save and restore sort choices per resource kind
 # false makes sort changes temporary
-update_check = true # false turns off the daily check for a newer release
+# update_check = true # uncomment to opt in; leave unset to use the build default
 save_dir = "~/k8s/saves" # ctrl-s target for logs and documents; default: temp dir
 
 # Namespaces pinned to the top of the `n` switcher (★); session recents (·)
@@ -306,8 +306,10 @@ on a fatal main-thread panic. It does not restore the title from before startup.
 Set `terminal_title = false` to keep your shell or terminal in control of the
 title. Headless modes do not change the title.
 
-`update_check` is enabled by default. At startup, sofka asks the GitHub API for
-the latest release at most once a day and keeps the answer in
+`update_check` is enabled by default (unless built with the `no-update-check`
+Cargo feature, which defaults it to `false` for package-manager builds; setting
+`update_check = true` still opts back in). At startup, sofka asks the GitHub API
+for the latest release at most once a day and keeps the answer in
 `update-check.toml` under the state directory. When a newer release exists,
 the header, including the compact header, shows `vX.Y.Z available` and the
 status bar shows the upgrade command. A failed check is logged and otherwise

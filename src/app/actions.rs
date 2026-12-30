@@ -1812,7 +1812,9 @@ impl App {
         self.remember_sort = cfg.remember_sort.unwrap_or(true);
         self.hide_header = cfg.hide_header;
         self.terminal_title = cfg.terminal_title.unwrap_or(true);
-        self.update_check = cfg.update_check.unwrap_or(true);
+        self.update_check = cfg
+            .update_check
+            .unwrap_or(crate::update::DEFAULT_CHECK_ENABLED);
         self.save_dir = cfg.save_dir;
         self.plugins = cfg.plugins;
         self.bookmarks = cfg.bookmarks;

@@ -987,7 +987,8 @@ async fn run_info(
     lines.push(String::new());
     lines.extend(sofka::update::report_lines(
         sofka::update::cached(&sofka::update::cache_path()).as_ref(),
-        cfg.update_check.unwrap_or(true),
+        cfg.update_check
+            .unwrap_or(sofka::update::DEFAULT_CHECK_ENABLED),
         sofka::update::InstallMethod::current(),
     ));
 

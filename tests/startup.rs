@@ -80,6 +80,75 @@ fn missing_kubeconfig_flag_exits_before_connecting() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn info_offline_reports_update_check_default_and_overrides() {
+    let dir = std::env::temp_dir().join(format!("sofka-info-update-check-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let config_dir = dir.join("config");
+    let xdg_dirs = dir.join("xdg");
+    let kubeconfig = dir.join("kubeconfig");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::create_dir_all(&xdg_dirs).unwrap();
+
+    let run_info = || {
+        let output = Command::new(env!("CARGO_BIN_EXE_sofka"))
+            .arg("--kubeconfig")
+            .arg(&kubeconfig)
+            .args(["info", "--offline"])
+            .env("HOME", &dir)
+            .env("USERPROFILE", &dir)
+            .env("SOFKA_CONFIG_DIR", &config_dir)
+            .env("XDG_CONFIG_HOME", &dir)
+            .env("XDG_CONFIG_DIRS", &xdg_dirs)
+            .env("XDG_DATA_DIRS", &xdg_dirs)
+            .env("XDG_STATE_HOME", dir.join("state"))
+            .env("XDG_CACHE_HOME", dir.join("cache"))
+            .env_remove("KUBECONFIG")
+            .env_remove("SOFKA_COMPLETE")
+            .env_remove("KUBERNETES_SERVICE_HOST")
+            .env_remove("KUBERNETES_SERVICE_PORT")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    let expected_default = if cfg!(feature = "no-update-check") {
+        "  checks:   off (update_check = false)"
+    } else {
+        "  checks:   daily (update_check = true)"
+    };
+    let stdout = run_info();
+    assert!(
+        stdout.lines().any(|line| line == expected_default),
+        "{stdout}"
+    );
+
+    std::fs::write(config_dir.join("config.toml"), "update_check = true\n").unwrap();
+    let stdout = run_info();
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line == "  checks:   daily (update_check = true)"),
+        "{stdout}"
+    );
+
+    std::fs::write(config_dir.join("config.toml"), "update_check = false\n").unwrap();
+    let stdout = run_info();
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line == "  checks:   off (update_check = false)"),
+        "{stdout}"
+    );
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// A kubeconfig whose only user runs `script` through `sh` as its exec plugin.
 #[cfg(unix)]
 fn exec_kubeconfig(script: &str, env: &[(&str, &str)]) -> String {
