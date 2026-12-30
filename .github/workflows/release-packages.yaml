@@ -61,7 +61,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.licenses.outputs.matrix) }}
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ (matrix.os == 'macos-latest' && matrix.target == 'aarch64-apple-darwin' && github.event_name != 'pull_request') && fromJSON('["self-hosted","macOS","ARM64","knossos-mac"]') || matrix.os }}
     defaults:
       run:
         shell: bash

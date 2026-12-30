@@ -23,7 +23,7 @@ jobs:
         include:
           - os: ubuntu-latest
           - os: macos-latest
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.os == 'macos-latest' && fromJSON('["self-hosted","macOS","ARM64","knossos-mac"]') || matrix.os }}
     env:
       CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
     steps:
