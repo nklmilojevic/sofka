@@ -61,7 +61,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.licenses.outputs.matrix) }}
-    runs-on: ${{ (matrix.os == 'macos-latest' && matrix.target == 'aarch64-apple-darwin' && github.event_name != 'pull_request') && fromJSON('["self-hosted","macOS","ARM64","knossos-mac"]') || matrix.os }}
+    # macOS builds use the self-hosted runner (a clean VM per job), except pull requests from forks.
+    runs-on: ${{ (matrix.os == 'macos-latest' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","macOS","ARM64","knossos-mac"]') || matrix.os }}
     defaults:
       run:
         shell: bash
