@@ -176,9 +176,7 @@ jobs:
           - os: ubuntu-latest
           - os: ubuntu-24.04-arm
           - os: macos-latest
-    runs-on: ${{ matrix.os }}
-    env:
-      CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
+    runs-on: ${{ matrix.os == 'macos-latest' && fromJSON('["self-hosted","macOS","ARM64","knossos-mac"]') || matrix.os }}
     steps:
       - name: Checkout release tag
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -192,7 +190,19 @@ jobs:
       # CI runs flake and Home Manager checks, not the sofka package build,
       # so Nix package build breakage can still first surface here.
       - name: Flake check
+        env:
+          NIX_CONFIG: access-tokens = github.com=${{ github.token }}
         run: nix flake check --no-build
 
-      - name: Build and cache
+      - name: Build
+        env:
+          NIX_CONFIG: access-tokens = github.com=${{ github.token }}
         run: nix build .#sofka --print-build-logs
+
+      - name: Push to Cachix
+        env:
+          CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
+        run: |
+          if [[ -n "$CACHIX_AUTH_TOKEN" ]]; then
+            cachix push nkl-sofka ./result
+          fi

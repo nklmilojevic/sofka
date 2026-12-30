@@ -24,9 +24,13 @@ jobs:
         uses: $/.github/actions/setup-nix
 
       - name: Check flake outputs on all supported systems
+        env:
+          NIX_CONFIG: access-tokens = github.com=${{ github.token }}
         run: nix flake check --no-build --all-systems
 
       - name: Test Home Manager module
+        env:
+          NIX_CONFIG: access-tokens = github.com=${{ github.token }}
         run: nix build .#checks.x86_64-linux.home-manager --no-link --print-build-logs
 
   rust:
@@ -66,7 +70,8 @@ jobs:
             run: cargo test --locked
           - os: windows-latest
             run: cargo test --locked
-    runs-on: ${{ matrix.os }}
+    # macOS uses the self-hosted runner (a clean VM per job), except pull requests from forks.
+    runs-on: ${{ (matrix.os == 'macos-latest' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","macOS","ARM64","knossos-mac"]') || matrix.os }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -78,6 +83,9 @@ jobs:
 
       - name: Cache cargo registry/build
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Hosted and self-hosted runners lay out their home and work directories differently.
+          key: ${{ runner.environment }}
 
       - name: Build and test
         run: ${{ matrix.run }}
