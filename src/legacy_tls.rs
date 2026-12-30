@@ -541,10 +541,8 @@ fn normalize_oidc_issuer(auth: &mut AuthInfo) {
         return;
     }
     if let Some(issuer) = provider.config.get_mut("idp-issuer-url") {
-        let trimmed = issuer.trim_end_matches('/').to_string();
-        if trimmed != *issuer {
-            *issuer = trimmed;
-        }
+        let trimmed_len = issuer.trim_end_matches('/').len();
+        issuer.truncate(trimmed_len);
     }
 }
 
