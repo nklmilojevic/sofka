@@ -1770,8 +1770,9 @@ impl App {
     }
 
     fn scroll_logs_up(&mut self, step: usize) {
+        let max = self.log_max_scroll();
         self.logs.follow = false;
-        self.logs.view.scroll = self.logs.view.scroll.saturating_sub(step);
+        self.logs.view.scroll = self.logs.view.scroll.min(max).saturating_sub(step);
     }
 
     pub(super) fn key_log_filter(&mut self, key: KeyInput) {
@@ -1786,7 +1787,10 @@ impl App {
                 self.mode = Mode::Logs;
             }
             (Some(Action::Accept), _) => self.mode = Mode::Logs,
-            (Some(Action::Down), _) => self.scroll_logs_down(1),
+            (Some(Action::Down), _) if !self.logs.follow => {
+                let max = self.log_max_scroll();
+                self.logs.view.scroll = self.logs.view.scroll.saturating_add(1).min(max);
+            }
             (Some(Action::Up), _) => self.scroll_logs_up(1),
             (Some(Action::Backspace), _) => {
                 let mut f = self.logs.filter.clone();

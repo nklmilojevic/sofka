@@ -359,7 +359,8 @@ default is `3`. Set it to `1` if your terminal or trackpad already sends several
 wheel events per gesture and scrolling overshoots. `0` is treated as `1` and
 values above `100` are capped at `100`, each reported as a config warning. Logs and document views release mouse capture and
 receive terminal-generated arrow keys instead, so this setting does not control
-their scroll speed. The option supports cluster and context overrides and
+their scroll speed. The command-failure popup also ignores it and scrolls
+one page per wheel event. The option supports cluster and context overrides and
 `:reload`.
 
 `remember_sort` is enabled by default. Set it to `false` to stop saving and

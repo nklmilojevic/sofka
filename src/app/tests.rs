@@ -49221,6 +49221,8 @@ async fn context_picker_filtered_launch_honors_synthetic_and_layout_default_reso
 #[tokio::test]
 async fn doc_search_prompt_scrolls_with_arrow_keys_for_released_wheel() {
     let (mut app, _rx) = test_app();
+    app.mouse_enabled = true;
+    assert!(app.wants_mouse_capture());
     apply(
         &mut app,
         json!({"apiVersion": "v1", "kind": "Pod",
@@ -49258,6 +49260,8 @@ async fn doc_search_prompt_scrolls_with_arrow_keys_for_released_wheel() {
 #[tokio::test]
 async fn log_search_prompt_scrolls_with_arrow_keys_for_released_wheel() {
     let (mut app, _rx) = test_app();
+    app.mouse_enabled = true;
+    assert!(app.wants_mouse_capture());
     app.mode = Mode::Logs;
     app.return_mode = Mode::Table;
     app.handle_msg(Msg::LogLines {
@@ -49278,9 +49282,49 @@ async fn log_search_prompt_scrolls_with_arrow_keys_for_released_wheel() {
     assert_eq!(app.logs.view.scroll, 59);
     app.handle_key(press(KeyCode::Down)).unwrap();
     assert_eq!(app.logs.view.scroll, 60);
-    assert!(app.logs.follow);
+    assert!(!app.logs.follow);
     assert_eq!(app.mode, Mode::LogFilter);
     assert!(app.logs.filter.is_empty());
+}
+
+#[tokio::test]
+async fn log_search_prompt_arrows_keep_paused_history_and_clamp_to_matches() {
+    let (mut app, _rx) = test_app();
+    app.logs_cfg.buffer = 50;
+    app.mode = Mode::Logs;
+    app.return_mode = Mode::Table;
+    app.handle_msg(Msg::LogLines {
+        generation: app.log_gen,
+        lines: (0..50).map(|i| format!("line {i}")).collect(),
+    });
+    app.logs.viewport_h = 10;
+    app.logs.follow = true;
+    app.logs.view.scroll = 40;
+    app.handle_key(press(KeyCode::Up)).unwrap();
+    assert!(!app.logs.follow);
+    app.handle_msg(Msg::LogLines {
+        generation: app.log_gen,
+        lines: (0..30).map(|i| format!("paused {i}")).collect(),
+    });
+    assert_eq!(app.logs.view.lines.len(), 80);
+    app.logs.view.scroll = 60;
+
+    app.handle_key(press(KeyCode::Char('/'))).unwrap();
+    for c in "paused".chars() {
+        app.handle_key(press(KeyCode::Char(c))).unwrap();
+    }
+    app.handle_key(press(KeyCode::Up)).unwrap();
+    assert_eq!(app.logs.view.scroll, 19);
+
+    for c in " 7".chars() {
+        app.handle_key(press(KeyCode::Char(c))).unwrap();
+    }
+    app.handle_key(press(KeyCode::Down)).unwrap();
+    assert_eq!(app.logs.view.scroll, 0);
+    assert!(!app.logs.follow);
+    assert_eq!(app.logs.view.lines.len(), 80);
+    assert_eq!(app.mode, Mode::LogFilter);
+    assert_eq!(app.logs.filter, "paused 7");
 }
 
 #[tokio::test]
