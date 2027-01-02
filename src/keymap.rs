@@ -439,6 +439,8 @@ const DEFAULTS: &[(&str, Action, &[&str])] = &[
     ("diff", Action::SelectionOtherEnd, &["o"]),
     ("diff", Action::Up, &["k", "up"]),
     ("diff", Action::Wrap, &["w"]),
+    ("doc_filter", Action::Down, &["down"]),
+    ("doc_filter", Action::Up, &["up"]),
     ("dir", Action::Accept, &["enter"]),
     ("dir", Action::Apply, &["a"]),
     ("dir", Action::Back, &["esc"]),
@@ -544,6 +546,8 @@ const DEFAULTS: &[(&str, Action, &[&str])] = &[
     ("help", Action::PageUp, &["pageup", "ctrl-b"]),
     ("help", Action::PreviousSection, &["["]),
     ("help", Action::Up, &["k", "up"]),
+    ("log_filter", Action::Down, &["down"]),
+    ("log_filter", Action::Up, &["up"]),
     ("logs", Action::AllContainers, &["a"]),
     ("logs", Action::Anchor0, &["0"]),
     ("logs", Action::Anchor1, &["1"]),
@@ -950,6 +954,26 @@ impl Keymap {
                 bindings.insert(action, kept);
             }
         }
+        for scope in ["doc_filter", "log_filter"] {
+            let bindings = map.bindings.get_mut(scope).unwrap();
+            for action in [Action::Up, Action::Down] {
+                if overrides
+                    .values()
+                    .any(|(targets, _)| targets.contains(&(scope, action)))
+                {
+                    continue;
+                }
+                let taken: Vec<KeyChord> = bindings
+                    .iter()
+                    .filter(|&(&other, _)| other != action)
+                    .flat_map(|(_, chords)| chords.iter().copied())
+                    .collect();
+                bindings
+                    .get_mut(&action)
+                    .unwrap()
+                    .retain(|c| !taken.iter().any(|o| overlaps(c, o)));
+            }
+        }
         let ctrl_h = KeyChord::parse("ctrl-h").unwrap();
         for &scope in TEXT_SCOPES {
             let explicit_backspace = overrides
@@ -1207,6 +1231,22 @@ mod tests {
     #[test]
     fn defaults_have_no_conflicts() {
         assert_eq!(compile("").unwrap(), Keymap::default());
+    }
+
+    #[test]
+    fn search_prompt_scroll_defaults_yield_to_explicit_bindings() {
+        for scope in ["doc_filter", "log_filter"] {
+            let map = compile(&format!("[keys.{scope}]\nback = 'down'\naccept = 'up'")).unwrap();
+            let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+            assert_eq!(map.action(scope, &key(KeyCode::Down)), Some(Action::Back));
+            assert_eq!(map.action(scope, &key(KeyCode::Up)), Some(Action::Accept));
+            assert_eq!(
+                compile(&format!("[keys.{scope}]\nback = 'down'\ndown = 'down'")).unwrap_err(),
+                vec![format!(
+                    "keys.{scope}: down conflicts between back and down"
+                )]
+            );
+        }
     }
 
     #[test]

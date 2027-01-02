@@ -128,6 +128,9 @@ reports a conflict. Unknown scopes, unknown actions, invalid key combinations,
 and incorrect value types report errors. Equivalent spellings,
 such as `shift-tab` and `backtab`, count as the same binding.
 
+The default `up` and `down` bindings of `doc_filter` and `log_filter` give way
+to a key you bind to another action in the same prompt instead of conflicting.
+
 At startup, invalid bindings leave the default keymap active. On reload or a
 context switch, they leave the previous keymap active. Other valid configuration
 settings still apply, including plugins, bookmarks, skins, and views. Custom
@@ -450,6 +453,8 @@ for those operations.
 | `accept`    | `enter`               |
 | `back`      | `esc`                 |
 | `backspace` | `backspace`, `ctrl-h` |
+| `down`      | `down`                |
+| `up`        | `up`                  |
 
 ### `[keys.drain]`
 
@@ -595,6 +600,8 @@ for those operations.
 | `accept`    | `enter`               |
 | `back`      | `esc`                 |
 | `backspace` | `backspace`, `ctrl-h` |
+| `down`      | `down`                |
+| `up`        | `up`                  |
 
 ### `[keys.logs]`
 

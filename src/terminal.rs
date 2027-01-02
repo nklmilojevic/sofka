@@ -1,5 +1,6 @@
 use std::io::{self, Write};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
 use crossterm::terminal::{
@@ -139,12 +140,12 @@ pub async fn suspend_and_await<T>(
 ) -> io::Result<T> {
     #[cfg(unix)]
     let _signals = SignalGuard::new()?;
-    release(captured);
+    let alternate_scroll = release(captured);
     let result = run(termination).await;
     if !termination.requested() {
         #[cfg(windows)]
         termination.drain_ctrl_c();
-        restore(terminal, captured);
+        restore(terminal, captured, alternate_scroll);
     }
     Ok(result)
 }
@@ -340,7 +341,7 @@ pub async fn stop(
     // streams are redirected. Without one there is no `fg` to wait for.
     let controlling = std::fs::File::open("/dev/tty").ok();
     let signals = SignalGuard::new()?;
-    release(captured);
+    let alternate_scroll = release(captured);
     // SAFETY: kill has no memory preconditions. Process group 0 is this
     // process's own group.
     let sent = if unsafe { libc::kill(0, libc::SIGTSTP) } == 0 {
@@ -369,25 +370,58 @@ pub async fn stop(
     let outcome = if termination.requested() {
         StopOutcome::TerminatedReleased
     } else {
-        restore(terminal, captured);
+        restore(terminal, captured, alternate_scroll);
         StopOutcome::Resumed
     };
     drop(signals);
     sent.map(|()| outcome)
 }
 
-fn release(captured: bool) {
+// Views that release mouse capture rely on the terminal turning the wheel
+// into arrow keys on the alternate screen. xterm and some other terminals
+// only do that with DEC private mode 1007 set. XTSAVE/XTRESTORE (`s`/`r`)
+// hand the user's own 1007 setting back; terminals without them keep it reset.
+struct AlternateScroll(bool);
+
+impl crossterm::Command for AlternateScroll {
+    fn write_ansi(&self, f: &mut impl std::fmt::Write) -> std::fmt::Result {
+        f.write_str(if self.0 {
+            "\x1b[?1007s\x1b[?1007h"
+        } else {
+            "\x1b[?1007l\x1b[?1007r"
+        })
+    }
+
+    #[cfg(windows)]
+    fn execute_winapi(&self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+static ALTERNATE_SCROLL: AtomicBool = AtomicBool::new(false);
+
+pub fn set_alternate_scroll(on: bool) {
+    if ALTERNATE_SCROLL.swap(on, Ordering::Relaxed) != on {
+        let _ = crossterm::execute!(io::stdout(), AlternateScroll(on));
+    }
+}
+
+fn release(captured: bool) -> bool {
     if captured {
         let _ = crossterm::execute!(io::stdout(), DisableMouseCapture);
     }
+    let alternate_scroll = ALTERNATE_SCROLL.load(Ordering::Relaxed);
+    set_alternate_scroll(false);
     let _ = disable_raw_mode();
     let _ = crossterm::execute!(io::stdout(), LeaveAlternateScreen, crossterm::cursor::Show);
+    alternate_scroll
 }
 
-fn restore(terminal: &mut ratatui::DefaultTerminal, captured: bool) {
+fn restore(terminal: &mut ratatui::DefaultTerminal, captured: bool, alternate_scroll: bool) {
     // Set the modes directly. ratatui::init would install another panic hook.
     let _ = enable_raw_mode();
     let _ = crossterm::execute!(io::stdout(), EnterAlternateScreen);
+    set_alternate_scroll(alternate_scroll);
     if captured {
         let _ = crossterm::execute!(io::stdout(), EnableMouseCapture);
     }

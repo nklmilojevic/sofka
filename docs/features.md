@@ -542,10 +542,14 @@ include those conditions. Row filters can search the route paths.
   steps of that view's own up/down; `mouse_scroll_lines` tunes this in views
   with mouse capture), clicking a row selects it, clicking a column header
   sorts by it (click again to flip). Document views (YAML/describe, diff,
-  events, logs, help) release the mouse automatically so click-drag selects
-  text natively; the wheel still scrolls them in terminals that translate it to
-  arrow keys in the alternate screen (kitty, Ghostty, iTerm2, ...), at the
-  terminal's own speed, not `mouse_scroll_lines`. Set
+  events, logs, help) and their `/` search prompts release the mouse
+  automatically so click-drag selects text natively. While mouse support is
+  on, sofka turns on the terminal's alternate scroll mode, so the wheel still
+  scrolls them as arrow keys (xterm, kitty, Ghostty, iTerm2, ...), at the
+  terminal's own speed, not `mouse_scroll_lines`. On exit or `:mouse` off, it
+  hands the mode back with XTRESTORE, so xterm keeps your own alternate scroll
+  setting; terminals without XTRESTORE are left with it off. One wheel event scrolls
+  the command-failure popup by one page, whatever `mouse_scroll_lines` says. Set
   `mouse = false` to start with the terminal's native mouse behavior everywhere.
   Use `:mouse` to switch capture on or off for the current session. With capture
   off, drag to select text. This command does not change the configuration file.

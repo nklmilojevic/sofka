@@ -179,25 +179,40 @@ fn terminal_plugin_restores_tui_after_exit_interrupt_quit_and_spawn_error() {
         "missing",
     ] {
         let mut session = Session::start(case);
-        for _ in 0..2 {
-            session.expect("TUI_READY");
+        assert!(position(&session.expect("TUI_READY"), TAKE_ALTERNATE_SCROLL).is_some());
+        for round in 0..2 {
+            if round > 0 {
+                session.expect("TUI_READY");
+            }
             session.send(b"\x1bg");
+            let mut handoff = Vec::new();
             if case != "missing" {
-                session.expect("PLUGIN_READY");
+                handoff = session.expect("PLUGIN_READY");
+                assert!(position(&handoff, TAKE_ALTERNATE_SCROLL).is_none());
                 session.send(match case {
                     "interrupt" => b"\x03",
                     "quit" => b"\x1c",
                     _ => b"done\n",
                 });
             }
-            session.expect("TUI_RESUMED");
+            handoff.extend(session.expect("TUI_RESUMED"));
+            let released = position(&handoff, RETURN_ALTERNATE_SCROLL)
+                .expect("handoff did not return alternate scroll");
+            assert!(position(&handoff[released..], TAKE_ALTERNATE_SCROLL).is_some());
             session.send(b"?");
             session.expect("INPUT_OK");
             session.send(b"\x1b");
         }
-        session.expect("ALL_DONE");
+        assert!(position(&session.expect("ALL_DONE"), RETURN_ALTERNATE_SCROLL).is_some());
         session.finish();
     }
+}
+
+const TAKE_ALTERNATE_SCROLL: &[u8] = b"\x1b[?1007s\x1b[?1007h";
+const RETURN_ALTERNATE_SCROLL: &[u8] = b"\x1b[?1007l\x1b[?1007r";
+
+fn position(output: &[u8], bytes: &[u8]) -> Option<usize> {
+    output.windows(bytes.len()).position(|w| w == bytes)
 }
 
 fn read_key() -> KeyEvent {
@@ -265,6 +280,7 @@ async fn terminal_plugin_child() {
         ..Default::default()
     }];
     let mut terminal = ratatui::init();
+    set_alternate_scroll(true);
     let mut termination = Termination::new().unwrap();
     let before = [
         signal_action(libc::SIGINT).unwrap(),
@@ -318,6 +334,7 @@ async fn terminal_plugin_child() {
         assert_eq!(app.mode, Mode::Table);
     }
     crossterm::execute!(io::stdout(), DisableMouseCapture).unwrap();
+    set_alternate_scroll(false);
     ratatui::restore();
     println!("ALL_DONE");
 }
@@ -426,6 +443,7 @@ async fn exec_auth_child() {
     let mut app = App::new(Cluster::fake(), tx);
     app.switch_kind("pods");
     let mut terminal = ratatui::init();
+    set_alternate_scroll(true);
     let mut termination = Termination::new().unwrap();
     let before = [
         signal_action(libc::SIGINT).unwrap(),
@@ -628,6 +646,7 @@ async fn job_control_child() {
         toml::from_str("[keys.global]\nsuspend = 'ctrl-z'\n[keys.table]\nfaults = 'Z'\n[keys.logs]\nlog_warnings = 'Z'\n[keys.events]\nfaults = 'Z'").unwrap();
     app.keymap = crate::keymap::Keymap::compile(&config.keys).unwrap();
     let mut terminal = ratatui::init();
+    set_alternate_scroll(true);
     let mut termination = Termination::new().unwrap();
     let before = [
         signal_action(libc::SIGINT).unwrap(),

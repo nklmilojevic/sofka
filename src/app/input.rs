@@ -1703,7 +1703,6 @@ impl App {
             _ => {}
         }
         let page = self.logs.viewport_h.max(1);
-        let cur = self.logs.view.scroll;
         match (key.action, key.code) {
             (Some(Action::Back), _) | (Some(Action::Close), _) => {
                 self.stop_log_stream();
@@ -1713,28 +1712,15 @@ impl App {
                 }
             }
             (Some(a @ (Action::Down | Action::PageDown | Action::HalfPageDown)), _) => {
-                let max = self.log_max_scroll();
-                if self.logs.follow {
-                    self.logs.view.scroll = max;
-                } else {
-                    let step = match a {
-                        Action::Down => 1,
-                        _ => a.page_size(page),
-                    };
-                    let next = cur.saturating_add(step).min(max);
-                    self.logs.view.scroll = next;
-                    if next >= max {
-                        self.resume_log_follow();
-                    }
-                }
+                let step = match a {
+                    Action::Down => 1,
+                    _ => a.page_size(page),
+                };
+                self.scroll_logs_down(step);
             }
-            (Some(Action::Up), _) => {
-                self.logs.follow = false;
-                self.logs.view.scroll = cur.saturating_sub(1);
-            }
+            (Some(Action::Up), _) => self.scroll_logs_up(1),
             (Some(a @ (Action::PageUp | Action::HalfPageUp)), _) => {
-                self.logs.follow = false;
-                self.logs.view.scroll = cur.saturating_sub(a.page_size(page));
+                self.scroll_logs_up(a.page_size(page));
             }
             (Some(Action::Left), _) => {
                 self.logs.view.hscroll = self.logs.view.hscroll.saturating_sub(5);
@@ -1768,6 +1754,25 @@ impl App {
         self.logs.view.scroll = self.log_max_scroll();
     }
 
+    fn scroll_logs_down(&mut self, step: usize) {
+        let max = self.log_max_scroll();
+        if self.logs.follow {
+            self.logs.view.scroll = max;
+            return;
+        }
+        let next = self.logs.view.scroll.saturating_add(step).min(max);
+        self.logs.view.scroll = next;
+        if next >= max {
+            self.resume_log_follow();
+        }
+    }
+
+    fn scroll_logs_up(&mut self, step: usize) {
+        let max = self.log_max_scroll();
+        self.logs.follow = false;
+        self.logs.view.scroll = self.logs.view.scroll.min(max).saturating_sub(step);
+    }
+
     pub(super) fn key_log_filter(&mut self, key: KeyInput) {
         let mut edited = self.logs.filter.clone();
         if edit_action(key.action, &mut edited) {
@@ -1780,6 +1785,11 @@ impl App {
                 self.mode = Mode::Logs;
             }
             (Some(Action::Accept), _) => self.mode = Mode::Logs,
+            (Some(Action::Down), _) if !self.logs.follow => {
+                let max = self.log_max_scroll();
+                self.logs.view.scroll = self.logs.view.scroll.saturating_add(1).min(max);
+            }
+            (Some(Action::Up), _) => self.scroll_logs_up(1),
             (Some(Action::Backspace), _) => {
                 let mut f = self.logs.filter.clone();
                 f.pop();
@@ -1864,6 +1874,17 @@ impl App {
                     self.detail.focus_first_match();
                 }
                 self.mode = self.doc_filter_return;
+            }
+            (Some(a @ (Action::Down | Action::Up)), _) => {
+                let delta = if a == Action::Down { 1 } else { -1 };
+                if self.doc_filter_return == Mode::Help {
+                    self.help_scroll = self
+                        .help_scroll
+                        .saturating_add_signed(delta as i16)
+                        .min(self.help_max_scroll);
+                } else {
+                    self.detail.scroll_by(delta);
+                }
             }
             (Some(Action::Backspace), _) => {
                 self.doc_filter_mut().pop();
