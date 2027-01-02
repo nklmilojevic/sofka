@@ -1795,13 +1795,14 @@ impl ProxyConnector {
     fn new() -> Result<Self, String> {
         use hyper_rustls::ConfigBuilderExt;
 
-        if rustls::crypto::CryptoProvider::get_default().is_none() {
-            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        }
-        let tls = rustls::ClientConfig::builder()
-            .with_native_roots()
-            .map_err(|e| format!("loading system TLS roots: {e}"))?
-            .with_no_client_auth();
+        let tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("configuring TLS protocol versions: {e}"))?
+        .with_native_roots()
+        .map_err(|e| format!("loading system TLS roots: {e}"))?
+        .with_no_client_auth();
         let mut http = hyper_util::client::legacy::connect::HttpConnector::new();
         http.enforce_http(false);
         Ok(Self { http, tls })

@@ -751,10 +751,14 @@ fn https_proxy_connector(
     connector: HttpConnector,
     no_tls_resumption: bool,
 ) -> Result<HttpsConnector<HttpConnector>> {
-    let mut proxy_tls = ClientConfig::builder()
-        .with_native_roots()
-        .context("loading system TLS roots for HTTPS proxy")?
-        .with_no_client_auth();
+    let mut proxy_tls = ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .context("configuring TLS protocol versions for HTTPS proxy")?
+    .with_native_roots()
+    .context("loading system TLS roots for HTTPS proxy")?
+    .with_no_client_auth();
     if no_tls_resumption {
         proxy_tls.resumption = rustls::client::Resumption::disabled();
     }
@@ -1190,6 +1194,18 @@ mod tests {
         }
     }
 
+    fn test_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+        Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+    }
+
+    fn test_server_config_builder(
+        version: &'static rustls::SupportedProtocolVersion,
+    ) -> rustls::ConfigBuilder<ServerConfig, rustls::WantsVerifier> {
+        ServerConfig::builder_with_provider(test_crypto_provider())
+            .with_protocol_versions(&[version])
+            .unwrap()
+    }
+
     async fn server(
         pem: &[u8],
         version: &'static rustls::SupportedProtocolVersion,
@@ -1202,7 +1218,7 @@ mod tests {
         version: &'static rustls::SupportedProtocolVersion,
         client_auth: bool,
     ) -> (Uri, JoinHandle<Result<String>>) {
-        let builder = ServerConfig::builder_with_protocol_versions(&[version]);
+        let builder = test_server_config_builder(version);
         let builder = if client_auth {
             builder.with_client_cert_verifier(Arc::new(PinnedClient))
         } else {
@@ -1284,7 +1300,7 @@ mod tests {
                 (PROXY, PROXY, CLIENT_V3),
             ] {
                 for disabled in [false, true] {
-                    let tls = ServerConfig::builder_with_protocol_versions(&[version])
+                    let tls = test_server_config_builder(version)
                         .with_client_cert_verifier(Arc::new(PinnedClient))
                         .with_single_cert(
                             vec![CertificateDer::from_pem_slice(server_pem).unwrap()],
@@ -1710,7 +1726,7 @@ printf '%s' '{"apiVersion":"client.authentication.k8s.io/v1","kind":"ExecCredent
             (&rustls::version::TLS12, SERVER),
             (&rustls::version::TLS13, SERVER),
         ] {
-            let provider = rustls::crypto::aws_lc_rs::default_provider();
+            let provider = test_crypto_provider();
             let wrong_key = provider
                 .key_provider
                 .load_private_key(PrivateKeyDer::from_pem_slice(KEY).unwrap())
@@ -1719,7 +1735,9 @@ printf '%s' '{"apiVersion":"client.authentication.k8s.io/v1","kind":"ExecCredent
                 vec![CertificateDer::from_pem_slice(pem).unwrap()],
                 wrong_key,
             );
-            let tls = ServerConfig::builder_with_protocol_versions(&[protocol])
+            let tls = ServerConfig::builder_with_provider(provider)
+                .with_protocol_versions(&[protocol])
+                .unwrap()
                 .with_no_client_auth()
                 .with_cert_resolver(Arc::new(SingleCertAndKey::from(cert)));
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2235,11 +2253,17 @@ printf '%s' '{"apiVersion":"client.authentication.k8s.io/v1","kind":"ExecCredent
                 roots
                     .add(CertificateDer::from_pem_slice(CA).unwrap())
                     .unwrap();
-                let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
-                    .allow_unauthenticated()
-                    .build()
-                    .unwrap();
-                let tls = ServerConfig::builder_with_protocol_versions(&[version])
+                let provider = test_crypto_provider();
+                let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+                    Arc::new(roots),
+                    Arc::clone(&provider),
+                )
+                .allow_unauthenticated()
+                .build()
+                .unwrap();
+                let tls = ServerConfig::builder_with_provider(provider)
+                    .with_protocol_versions(&[version])
+                    .unwrap()
                     .with_client_cert_verifier(verifier)
                     .with_single_cert(
                         vec![CertificateDer::from_pem_slice(SERVER).unwrap()],
@@ -2317,7 +2341,7 @@ printf '%s' '{"apiVersion":"client.authentication.k8s.io/v1","kind":"ExecCredent
     #[tokio::test]
     async fn https_proxy_does_not_inherit_cluster_root_cert_or_accept_invalid_certs() {
         for accept_invalid_certs in [false, true] {
-            let tls = ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+            let tls = test_server_config_builder(&rustls::version::TLS13)
                 .with_no_client_auth()
                 .with_single_cert(
                     vec![CertificateDer::from_pem_slice(SERVER).unwrap()],
@@ -2390,7 +2414,7 @@ printf '%s' '{"apiVersion":"client.authentication.k8s.io/v1","kind":"ExecCredent
             return;
         }
         for disabled in [false, true] {
-            let tls = ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+            let tls = test_server_config_builder(&rustls::version::TLS13)
                 .with_no_client_auth()
                 .with_single_cert(
                     vec![CertificateDer::from_pem_slice(SERVER).unwrap()],
