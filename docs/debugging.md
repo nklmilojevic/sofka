@@ -517,6 +517,9 @@ TLS connection uses a full handshake. Existing connections can still be reused.
 Server certificate and hostname checks remain enabled. This option is separate
 from `--allow-v1-client-cert` and does not permit v1 certificates by itself.
 Full handshakes add work on new connections, including later reconnects.
+Disabling resumption also disables the TLS 1.3 key-exchange hint cache.
+X25519-only API servers and HTTPS proxies then need an extra HelloRetryRequest
+round trip on every fresh connection.
 
 A 401 alone does not identify this problem. Expired or missing credentials can
 also cause it. To check session resumption, use OpenSSL with the certificate,

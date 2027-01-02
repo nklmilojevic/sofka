@@ -1368,6 +1368,89 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn x25519_only_tls13_server_interoperates_with_and_without_resumption() {
+        for disabled in [false, true] {
+            let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+            provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519];
+            let tls = ServerConfig::builder_with_provider(Arc::new(provider))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![CertificateDer::from_pem_slice(SERVER).unwrap()],
+                    PrivateKeyDer::from_pem_slice(SERVER_KEY).unwrap(),
+                )
+                .unwrap();
+            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut config = without_identity(&config());
+            config.cluster_url = format!("https://{}", listener.local_addr().unwrap())
+                .parse()
+                .unwrap();
+            let task = tokio::spawn(async move {
+                let mut handshakes = Vec::new();
+                for _ in 0..2 {
+                    let (socket, _) = listener.accept().await.unwrap();
+                    let mut stream = acceptor.accept(socket).await.unwrap();
+                    handshakes.push(stream.get_ref().1.handshake_kind());
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        request.push(stream.read_u8().await.unwrap());
+                        assert!(request.len() < 16384);
+                    }
+                    let body = r#"{"major":"1","minor":"35","gitVersion":"v1.35.0","gitCommit":"test","gitTreeState":"clean","buildDate":"2026-01-01T00:00:00Z","goVersion":"go1.25","compiler":"gc","platform":"linux/amd64"}"#;
+                    stream
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await
+                        .unwrap();
+                    stream.shutdown().await.unwrap();
+                }
+                handshakes
+            });
+            let client = crate::k8s::build_client(config, false, disabled)
+                .await
+                .unwrap();
+            for _ in 0..2 {
+                let version = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    client.apiserver_version(),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                assert_eq!(version.git_version, "v1.35.0");
+            }
+            let handshakes = task.await.unwrap();
+            assert_eq!(
+                handshakes[0],
+                Some(rustls::HandshakeKind::FullWithHelloRetryRequest),
+                "disabled={disabled}: {handshakes:?}"
+            );
+            if disabled {
+                assert_eq!(
+                    handshakes[1],
+                    Some(rustls::HandshakeKind::FullWithHelloRetryRequest),
+                    "disabled={disabled}: {handshakes:?}"
+                );
+            } else {
+                assert!(
+                    matches!(
+                        handshakes[1],
+                        Some(rustls::HandshakeKind::Resumed | rustls::HandshakeKind::Full)
+                    ),
+                    "disabled={disabled}: {handshakes:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn v1_and_v3_authenticate_with_tls12_and_tls13() {
         for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
             for pem in [CLIENT, CLIENT_V3] {
