@@ -533,6 +533,19 @@ fn has_impersonation(auth: &AuthInfo) -> bool {
             .is_some_and(|extra| !extra.is_empty())
 }
 
+fn normalize_oidc_issuer(auth: &mut AuthInfo) {
+    let Some(provider) = auth.auth_provider.as_mut() else {
+        return;
+    };
+    if provider.name != "oidc" {
+        return;
+    }
+    if let Some(issuer) = provider.config.get_mut("idp-issuer-url") {
+        let trimmed_len = issuer.trim_end_matches('/').len();
+        issuer.truncate(trimmed_len);
+    }
+}
+
 fn ensure_trailing_newline(bytes: &[u8]) -> Vec<u8> {
     let mut out = bytes.to_vec();
     if out.last().is_some_and(|&b| b != b'\n') {
@@ -645,6 +658,7 @@ pub(crate) async fn client_builder_with_certificate(
     } else {
         let mut non_exec = config.clone();
         non_exec.auth_info.exec = None;
+        normalize_oidc_issuer(&mut non_exec.auth_info);
         non_exec.auth_info.token = non_exec
             .auth_info
             .token

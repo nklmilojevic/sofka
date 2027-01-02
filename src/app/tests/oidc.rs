@@ -53,11 +53,18 @@ async fn refresh_key_uses_a_refreshed_oidc_token() {
         listener.local_addr().unwrap().port()
     );
     let token_endpoint = format!("{issuer}/token");
+    let cases = [
+        (false, issuer.clone()),
+        (false, format!("{issuer}/")),
+        (true, issuer.clone()),
+        (true, format!("{issuer}/")),
+    ];
+    let case_count = cases.len();
     let refreshed_token = oidc_test_token(4_070_908_800);
     let returned_token = refreshed_token.clone();
     let server = tokio::spawn(async move {
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
-        for _ in 0..2 {
+        for _ in 0..case_count {
             for path in ["/.well-known/openid-configuration", "/token"] {
                 let (socket, _) = listener.accept().await.unwrap();
                 let mut stream = acceptor.accept(socket).await.unwrap();
@@ -112,12 +119,12 @@ async fn refresh_key_uses_a_refreshed_oidc_token() {
         }
     });
 
-    for configured_ca in [false, true] {
+    for (configured_ca, configured_issuer) in cases {
         let provider = serde_json::from_value(json!({
             "name": "oidc",
             "config": {
                 "id-token": oidc_test_token(1),
-                "idp-issuer-url": issuer,
+                "idp-issuer-url": configured_issuer,
                 "client-id": "test-client",
                 "client-secret": "test-secret",
                 "refresh-token": "test-refresh-token"
