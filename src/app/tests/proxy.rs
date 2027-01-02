@@ -91,7 +91,7 @@ fn proxy_exclusions_apply_on_startup_and_context_switch() {
         .unwrap();
     rt.block_on(async {
         let certificate = include_bytes!("../../../tests/fixtures/tls/proxy-ca.pem");
-        let tls = rustls::ServerConfig::builder()
+        let tls = test_server_tls_builder()
             .with_no_client_auth()
             .with_single_cert(
                 vec![CertificateDer::from_pem_slice(certificate).unwrap()],
@@ -399,7 +399,7 @@ fn explicit_provider_urls_honor_https_proxy_and_no_proxy() {
         .build()
         .unwrap();
     rt.block_on(async {
-        let tls = rustls::ServerConfig::builder()
+        let tls = test_server_tls_builder()
             .with_no_client_auth()
             .with_single_cert(
                 vec![
@@ -937,7 +937,7 @@ fn explicit_provider_urls_honor_https_and_socks5_proxies_and_reject_unsupported(
     rt.block_on(async {
         let make_tls_config = || {
             Arc::new(
-                rustls::ServerConfig::builder()
+                test_server_tls_builder()
                     .with_no_client_auth()
                     .with_single_cert(
                         vec![

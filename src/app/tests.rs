@@ -37394,6 +37394,14 @@ async fn read_pods_through_a_configured_ca_server_certificate(oidc: bool) {
     read_pods_with_tls_and_auth(true, provider, oidc.then_some(token.as_str())).await;
 }
 
+fn test_server_tls_builder() -> rustls::ConfigBuilder<rustls::ServerConfig, rustls::WantsVerifier> {
+    rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+}
+
 async fn read_pods_with_tls_and_auth(
     configured_ca: bool,
     provider: Option<kube::config::AuthProviderConfig>,
@@ -37412,7 +37420,7 @@ async fn read_pods_with_tls_and_auth(
         )
     };
     let der = CertificateDer::from_pem_slice(pem).unwrap();
-    let tls = rustls::ServerConfig::builder()
+    let tls = test_server_tls_builder()
         .with_no_client_auth()
         .with_single_cert(
             vec![der.clone()],

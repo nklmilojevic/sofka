@@ -1795,44 +1795,18 @@ impl ProxyConnector {
     fn new() -> Result<Self, String> {
         use hyper_rustls::ConfigBuilderExt;
 
-        if rustls::crypto::CryptoProvider::get_default().is_none() {
-            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        }
-        let tls = rustls::ClientConfig::builder()
-            .with_native_roots()
-            .map_err(|e| format!("loading system TLS roots: {e}"))?
-            .with_no_client_auth();
+        let tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("configuring TLS protocol versions: {e}"))?
+        .with_native_roots()
+        .map_err(|e| format!("loading system TLS roots: {e}"))?
+        .with_no_client_auth();
         let mut http = hyper_util::client::legacy::connect::HttpConnector::new();
         http.enforce_http(false);
         Ok(Self { http, tls })
     }
-}
-
-fn ensure_target_port(dst: &http::Uri) -> Result<http::Uri, String> {
-    if dst.port_u16().is_some() {
-        return Ok(dst.clone());
-    }
-    let default_port = if dst.scheme() == Some(&http::uri::Scheme::HTTPS) {
-        443
-    } else {
-        80
-    };
-    let scheme = dst
-        .scheme_str()
-        .ok_or_else(|| "target URL is missing a scheme".to_string())?;
-    let host = dst
-        .host()
-        .filter(|h| !h.is_empty())
-        .ok_or_else(|| "target URL is missing a host".to_string())?;
-    let host_part = if host.contains(':') && !host.starts_with('[') {
-        format!("[{host}]")
-    } else {
-        host.to_string()
-    };
-    let path = dst.path_and_query().map_or("", |pq| pq.as_str());
-    format!("{scheme}://{host_part}:{default_port}{path}")
-        .parse::<http::Uri>()
-        .map_err(|e| format!("building target URL: {e}"))
 }
 
 impl tower::Service<http::Uri> for ProxyConnector {
@@ -1882,14 +1856,12 @@ impl tower::Service<http::Uri> for ProxyConnector {
                         &proxy,
                         SocksV5::new(normalized, http),
                     )?;
-                    // `hyper-util`'s `SocksV5::call` defaults omitted target ports to 443 even for `http://`.
-                    let target = ensure_target_port(&dst)?;
                     let connector = hyper_rustls::HttpsConnectorBuilder::new()
                         .with_tls_config(tls)
                         .https_or_http()
                         .enable_http1()
                         .wrap_connector(socks);
-                    let io = connector.oneshot(target).await?;
+                    let io = connector.oneshot(dst).await?;
                     Ok(ProviderStream::single(io, false))
                 }
                 Some(proxy)

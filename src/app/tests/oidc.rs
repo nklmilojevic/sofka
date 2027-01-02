@@ -34,7 +34,7 @@ async fn refresh_key_uses_a_refreshed_oidc_token() {
         return;
     }
 
-    let tls = rustls::ServerConfig::builder()
+    let tls = test_server_tls_builder()
         .with_no_client_auth()
         .with_single_cert(
             vec![
