@@ -1703,7 +1703,6 @@ impl App {
             _ => {}
         }
         let page = self.logs.viewport_h.max(1);
-        let cur = self.logs.view.scroll;
         match (key.action, key.code) {
             (Some(Action::Back), _) | (Some(Action::Close), _) => {
                 self.stop_log_stream();
@@ -1721,8 +1720,7 @@ impl App {
             }
             (Some(Action::Up), _) => self.scroll_logs_up(1),
             (Some(a @ (Action::PageUp | Action::HalfPageUp)), _) => {
-                self.logs.follow = false;
-                self.logs.view.scroll = cur.saturating_sub(a.page_size(page));
+                self.scroll_logs_up(a.page_size(page));
             }
             (Some(Action::Left), _) => {
                 self.logs.view.hscroll = self.logs.view.hscroll.saturating_sub(5);
